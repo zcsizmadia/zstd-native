@@ -1,6 +1,6 @@
 //! Compress one dataset in a loop (MiB/s of input), zstd-native vs libzstd.
 //!
-//! `cargo run --profile bench -p zstd-bench --example profile_encode -- <dataset> <level> <native|c|structured|native-stream|c-stream|native-flush|c-flush|native-dict|c-dict> <seconds> [chunk]`
+//! `cargo run --profile bench -p zstd-bench --example profile_encode -- <dataset> <level> <native|c|structured|native-stream|c-stream|native-ldm|c-ldm|native-flush|c-flush|native-dict|c-dict> <seconds> [chunk]`
 //!
 //! - `native-flush` / `c-flush`: one streaming frame (`StreamEncoder` /
 //!   `ZSTD_compressStream2`) with a flush (`ZSTD_e_flush`) after every
@@ -16,6 +16,10 @@
 //!   `ZSTD_BENCH_DICT` picks it: `raw:n` (default `raw:16384`, the
 //!   dataset's first n bytes), `trained:n` (ZDICT-trained on 4 KiB pieces
 //!   of the dataset's first 8 MiB, at most n bytes) or a file.
+//! - `native-ldm` / `c-ldm`: one frame with long distance matching forced
+//!   on (`StreamEncoder::set_long_distance_matching` with one `End` call /
+//!   `ZSTD_c_enableLongDistanceMatching` + `ZSTD_compress2`; window log 27
+//!   unless `ZSTD_BENCH_WLOG=n`).
 //!
 //! `ZSTD_BENCH_WORKERS=n` compresses with n worker threads (one-shot and
 //! streaming modes), and `ZSTD_BENCH_REPEAT=k` repeats the dataset k times
@@ -72,6 +76,20 @@ fn main() {
             .unwrap();
         nc.set_workers(workers);
     }
+    let wlog: u32 = std::env::var("ZSTD_BENCH_WLOG").map_or(0, |s| s.parse().unwrap());
+    let mut ldm_enc = zstd_native::StreamEncoder::new(level);
+    if lib.ends_with("-ldm") {
+        use zstd::zstd_safe::CParameter;
+        c.set_parameter(CParameter::EnableLongDistanceMatching(true))
+            .unwrap();
+        c.set_parameter(CParameter::WindowLog(if wlog == 0 { 27 } else { wlog }))
+            .unwrap();
+        ldm_enc.set_long_distance_matching(true);
+        ldm_enc.set_window_log(wlog);
+        if workers > 0 {
+            ldm_enc.set_workers(workers).unwrap();
+        }
+    }
     // Optional start offset into the data (alignment experiments).
     let off: usize = std::env::var("ZSTD_BENCH_OFFSET").map_or(0, |s| s.parse().unwrap());
     let mut n = 0u64;
@@ -92,6 +110,13 @@ fn main() {
         for p in pieces {
             size += match lib {
                 "native" => nc.compress_to_slice(p, &mut out).unwrap(),
+                "native-ldm" => {
+                    let r = ldm_enc
+                        .compress(p, &mut out, zstd_native::EndOp::End)
+                        .unwrap();
+                    assert!(r.read == p.len() && r.remaining == 0);
+                    r.written
+                }
                 // Streaming: 128 KB writes into an `io::Write` encoder.
                 "native-stream" => {
                     use std::io::Write;
