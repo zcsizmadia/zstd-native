@@ -1,5 +1,5 @@
 //! The row-based match finder of the greedy, lazy and lazy2 strategies
-//! (`windowLog > 14`): a port of libzstd 1.5.7's "(SIMD) Row-based
+//! (`windowLog > 14`): a port of libzstd 1.6.0's "(SIMD) Row-based
 //! matchfinder" (`compress/zstd_lazy.c`, `ZSTD_RowFindBestMatch` and
 //! helpers), noDict, extDict and dictMatchState paths (the attached
 //! dictionary's rows are hashed unsalted: a CDict's salt is 0). The parser

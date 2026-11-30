@@ -816,6 +816,212 @@ fn reused_across_frames() {
         );
     }
 }
+/// One call of a streaming compressor: compresses `input` with `op` into
+/// `out`, returns (bytes read, bytes written, nothing left to flush).
+type Step<'a> = dyn FnMut(&[u8], &mut [u8], EndOp) -> (usize, usize, bool) + 'a;
+
+/// `a` with `Continue` (whole jobs: every job of the frame is posted), an
+/// `End` without input into `out_size` bytes (the last job is created, the
+/// end flush begins), then `b` with `End` until done. Returns the output
+/// and the number of calls on `b` made while the first frame was still
+/// being written out (none of `b` may be taken by them).
+fn end_then_more(
+    step: &mut Step<'_>,
+    a: &[u8],
+    b: &[u8],
+    out_size: usize,
+    what: &str,
+) -> (Vec<u8>, usize) {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut out = Vec::new();
+    for piece in a.chunks(100_000) {
+        let mut pos = 0;
+        while pos < piece.len() {
+            let (r, w, _) = step(&piece[pos..], &mut buf, EndOp::Continue);
+            pos += r;
+            out.extend_from_slice(&buf[..w]);
+        }
+    }
+    let buf = &mut buf[..out_size];
+    let (_, w, mut done) = step(&[], buf, EndOp::End);
+    out.extend_from_slice(&buf[..w]);
+    let mut waiting = 0;
+    while !done {
+        let (r, w, d) = step(b, buf, EndOp::End);
+        assert_eq!(r, 0, "{what}: input taken before the frame is out");
+        out.extend_from_slice(&buf[..w]);
+        waiting += 1;
+        done = d;
+    }
+    let mut pos = 0;
+    loop {
+        let (r, w, d) = step(&b[pos..], buf, EndOp::End);
+        pos += r;
+        out.extend_from_slice(&buf[..w]);
+        if pos == b.len() && d {
+            break;
+        }
+    }
+    (out, waiting)
+}
+
+/// A libzstd context called directly, without zstd-safe: zstd-safe (8.3)
+/// refuses input given during the end flush of a multithreaded frame
+/// itself (libzstd up to 1.5.7 could hand it to a worker as a job after the
+/// last one, which waited forever), so the oracle for that case must be
+/// libzstd itself.
+struct RawCCtx(std::ptr::NonNull<zstd::zstd_safe::zstd_sys::ZSTD_CCtx>);
+
+#[allow(unsafe_code)]
+impl RawCCtx {
+    fn new(p: &Params, pledged: Option<u64>) -> Self {
+        use sys::ZSTD_cParameter::*;
+        use zstd::zstd_safe::zstd_sys as sys;
+        // SAFETY: no arguments; null (allocation failure) panics.
+        let c = RawCCtx(std::ptr::NonNull::new(unsafe { sys::ZSTD_createCCtx() }).unwrap());
+        for (param, value) in [
+            (ZSTD_c_compressionLevel, p.level),
+            (ZSTD_c_nbWorkers, p.workers as i32),
+            (ZSTD_c_jobSize, p.job_size as i32),
+            (ZSTD_c_overlapLog, p.overlap_log as i32),
+        ] {
+            // SAFETY: a valid context.
+            let r = unsafe { sys::ZSTD_CCtx_setParameter(c.0.as_ptr(), param, value) };
+            // SAFETY: a pure function.
+            assert_eq!(unsafe { sys::ZSTD_isError(r) }, 0);
+        }
+        if let Some(n) = pledged {
+            // SAFETY: a valid context.
+            let r = unsafe { sys::ZSTD_CCtx_setPledgedSrcSize(c.0.as_ptr(), n) };
+            // SAFETY: a pure function.
+            assert_eq!(unsafe { sys::ZSTD_isError(r) }, 0);
+        }
+        c
+    }
+
+    /// `ZSTD_compressStream2`: (read, written, nothing left to flush).
+    fn compress(&mut self, src: &[u8], dst: &mut [u8], op: EndOp) -> (usize, usize, bool) {
+        self.try_compress(src, dst, op)
+            .unwrap_or_else(|e| panic!("libzstd: error {e}"))
+    }
+
+    /// `ZSTD_compressStream2`, or its error code (`ZSTD_getErrorCode`).
+    fn try_compress(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        op: EndOp,
+    ) -> Result<(usize, usize, bool), u32> {
+        use zstd::zstd_safe::zstd_sys as sys;
+        let mut input = sys::ZSTD_inBuffer {
+            src: src.as_ptr().cast(),
+            size: src.len(),
+            pos: 0,
+        };
+        let mut output = sys::ZSTD_outBuffer {
+            dst: dst.as_mut_ptr().cast(),
+            size: dst.len(),
+            pos: 0,
+        };
+        // SAFETY: a valid context; libzstd reads `src` and writes at most
+        // `dst.len()` bytes into `dst` during the call.
+        let r = unsafe {
+            sys::ZSTD_compressStream2(self.0.as_ptr(), &mut output, &mut input, directive(op))
+        };
+        // SAFETY: a pure function.
+        if unsafe { sys::ZSTD_isError(r) } != 0 {
+            // SAFETY: a pure function.
+            return Err(unsafe { sys::ZSTD_getErrorCode(r) } as u32);
+        }
+        Ok((input.pos, output.pos, r == 0))
+    }
+}
+
+#[allow(unsafe_code)]
+impl Drop for RawCCtx {
+    fn drop(&mut self) {
+        // SAFETY: created by libzstd, freed once (it waits for its workers).
+        unsafe { zstd::zstd_safe::zstd_sys::ZSTD_freeCCtx(self.0.as_ptr()) };
+    }
+}
+
+/// Input given while the end of a frame is being flushed belongs to the
+/// next frame (libzstd 1.6.0, meta/zstd#4931): it is left untouched until
+/// the frame is written out, then starts a new frame (zstd-native returned
+/// `StageWrong`). Both encoders get the same calls with the same output
+/// buffer sizes; the frames must match.
+#[test]
+fn input_during_end_flush() {
+    let data = input(2 * MB, MB, 21);
+    // two whole jobs, then the next frame
+    let (a, b) = data.split_at(MB);
+    for (workers, pledged, out_size) in [(2, false, 1000), (3, true, 20_000), (2, false, 1 << 20)] {
+        let p = Params::new(3, workers, 512 * KB, 0);
+        let what = format!("workers {workers} pledged {pledged} out {out_size}");
+        let pledge = pledged.then_some(a.len() as u64);
+        let mut c = RawCCtx::new(&p, pledge);
+        let mut n = StreamEncoder::new(3);
+        set_native(&mut n, &p);
+        n.set_pledged_src_size(pledge).unwrap();
+        let (want, waiting_c) = end_then_more(
+            &mut |src: &[u8], buf: &mut [u8], op: EndOp| c.compress(src, buf, op),
+            a,
+            b,
+            out_size,
+            &format!("{what} libzstd"),
+        );
+        let (got, waiting_n) = end_then_more(
+            &mut |src: &[u8], buf: &mut [u8], op: EndOp| {
+                let p = n.compress(src, buf, op).unwrap();
+                (p.read, p.written, p.remaining == 0)
+            },
+            a,
+            b,
+            out_size,
+            &what,
+        );
+        if out_size < 1 << 20 {
+            assert!(
+                waiting_c > 0 && waiting_n > 0,
+                "{what}: end flush in one call"
+            );
+        }
+        compare(&what, &got, &want);
+        let mut d = zstd_native::Decompressor::new();
+        let out = d.decompress(&got).unwrap();
+        assert!(out == data, "{what}: round trip");
+    }
+    // `Continue` with input while the end is being flushed: an error in both
+    let p = Params::new(3, 2, 512 * KB, 0);
+    let mut c = RawCCtx::new(&p, None);
+    let mut n = StreamEncoder::new(3);
+    set_native(&mut n, &p);
+    let mut big = vec![0u8; 1 << 20];
+    for piece in a.chunks(100_000) {
+        let mut pos = 0;
+        while pos < piece.len() {
+            pos += c.compress(&piece[pos..], &mut big, EndOp::Continue).0;
+        }
+        let mut pos = 0;
+        while pos < piece.len() {
+            pos += n
+                .compress(&piece[pos..], &mut big, EndOp::Continue)
+                .unwrap()
+                .read;
+        }
+    }
+    let mut buf = vec![0u8; 100];
+    assert!(!c.compress(&[], &mut buf, EndOp::End).2);
+    assert!(n.compress(&[], &mut buf, EndOp::End).unwrap().remaining > 0);
+    assert_eq!(
+        c.try_compress(&b[..10], &mut buf, EndOp::Continue).err(),
+        Some(60)
+    ); // stage_wrong
+    assert_eq!(
+        n.compress(&b[..10], &mut buf, EndOp::Continue),
+        Err(zstd_native::Error::StageWrong)
+    );
+}
 
 #[test]
 fn abandoned_frames() {

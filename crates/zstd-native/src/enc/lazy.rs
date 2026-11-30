@@ -1,5 +1,5 @@
 //! The lazy strategies (greedy, lazy, lazy2 and btlazy2: levels 4/5 to
-//! 12/15 depending on the input size): a port of libzstd 1.5.7's
+//! 12/15 depending on the input size): a port of libzstd 1.6.0's
 //! `compress/zstd_lazy.c`, noDict, extDict and dictMatchState paths. The
 //! parser (`ZSTD_compressBlock_lazy_generic`, or `_extDict_generic`; a
 //! copy of the first for dictMatchState) is shared;

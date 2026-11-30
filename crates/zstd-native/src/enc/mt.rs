@@ -1,4 +1,4 @@
-//! Multithreaded compression (with `std`): a port of libzstd 1.5.7's
+//! Multithreaded compression (with `std`): a port of libzstd 1.6.0's
 //! `compress/zstdmt_compress.c` and of how `ZSTD_compressStream2` drives it
 //! (`nbWorkers >= 1`), whose output is byte-identical to libzstd's for the
 //! same parameters (level, worker count, job size, overlap log).
@@ -856,16 +856,30 @@ impl MtCtx {
     ///
     /// # Errors
     ///
-    /// [`Error::StageWrong`] for input or [`EndOp::Continue`] after the
-    /// frame's end was asked, [`Error::SrcSizeWrong`] for more or less input
-    /// than the pledged size, or a job's error. The frame is then
-    /// abandoned.
+    /// [`Error::StageWrong`] for [`EndOp::Continue`] after the frame's end
+    /// was asked (input given then is left for the next frame),
+    /// [`Error::SrcSizeWrong`] for more or less input than the pledged size
+    /// (checked before any input is taken), or a job's error. The frame is
+    /// then abandoned.
     pub(crate) fn compress(
         &mut self,
         input: &[u8],
         output: &mut [u8],
         op: EndOp,
     ) -> Result<CompressProgress> {
+        // `ZSTD_compressStream2` (libzstd 1.6.0) controls the source size
+        // before handing input to the workers: once a job is posted, its
+        // output can no longer be withheld. Once the frame is ended, the
+        // remaining input belongs to the next frame.
+        if !self.frame_ended
+            && let Some(p) = self.pledged
+        {
+            let total = self.consumed + input.len() as u64;
+            if total > p || (op == EndOp::End && total != p) {
+                self.abandon();
+                return Err(Error::SrcSizeWrong);
+            }
+        }
         self.run(input, Out::Slice(output), op)
     }
 
@@ -919,13 +933,15 @@ impl MtCtx {
         opos: &mut usize,
         mut op: EndOp,
     ) -> Result<usize> {
-        if self.frame_ended && (op == EndOp::Continue || *ip < input.len()) {
+        if self.frame_ended && op == EndOp::Continue {
             // current frame being ended: only flush/end are allowed
             return Err(Error::StageWrong);
         }
         let mut forward_progress = false;
-        // fill input buffer
-        if self.ready.is_none() && *ip < input.len() {
+        // fill input buffer. Once the last job of the frame is created,
+        // remaining input belongs to the next frame: it is left untouched,
+        // as the single-threaded path does (libzstd 1.6.0, meta/zstd#4931)
+        if self.ready.is_none() && !self.frame_ended && *ip < input.len() {
             if self.in_buf.is_none() {
                 self.get_input_range(input[*ip..].as_ptr() as usize);
             }
@@ -958,7 +974,12 @@ impl MtCtx {
         }
         // check for potential compressed data ready to be flushed
         let r = self.flush_produced(output, opos, !forward_progress, op)?;
-        Ok(if *ip < input.len() { r.max(1) } else { r })
+        // input not consumed: do not end flush yet
+        Ok(if *ip < input.len() && !self.frame_ended {
+            r.max(1)
+        } else {
+            r
+        })
     }
 
     /// `ZSTDMT_tryGetInputRange()`, which here always succeeds: the next

@@ -1,4 +1,4 @@
-//! Long distance matching (LDM): a port of libzstd 1.5.7's
+//! Long distance matching (LDM): a port of libzstd 1.6.0's
 //! `compress/zstd_ldm.c` and `zstd_ldm_geartab.h`, and of how
 //! `zstd_compress.c` drives it.
 //!
@@ -515,12 +515,17 @@ impl Gear {
         }
     }
 
-    /// `ZSTD_ldm_gear_reset()`: meant to feed `data` into the hash without
-    /// registering splits, but libzstd 1.5.7 never stores the hash it
-    /// computes: the state is left unchanged. So it is here (the calls are
-    /// kept where libzstd makes them).
+    /// `ZSTD_ldm_gear_reset()`: feeds `data` (`minMatchLength` bytes) into
+    /// the hash without registering splits. libzstd 1.5.7 computed the
+    /// hash but never stored it (the state was left unchanged); 1.6.0
+    /// stores it (meta/zstd#5010), which changes the split points and so
+    /// all LDM output.
     fn reset(&mut self, data: &[u8]) {
-        let _ = data;
+        let mut hash = self.rolling;
+        for &b in data {
+            hash = (hash << 1).wrapping_add(GEAR_TAB[b as usize]);
+        }
+        self.rolling = hash;
     }
 
     /// `ZSTD_ldm_gear_feed()`: appends to `splits` the split points (the

@@ -1,4 +1,4 @@
-//! Compression levels and parameter selection: libzstd 1.5.7's
+//! Compression levels and parameter selection: libzstd 1.6.0's
 //! `compress/clevels.h` table and `ZSTD_getCParams_internal`,
 //! `ZSTD_getCParamRowSize`, `ZSTD_adjustCParams_internal`,
 //! `ZSTD_dictAndWindowLog` and `ZSTD_cycleLog` (`compress/zstd_compress.c`).

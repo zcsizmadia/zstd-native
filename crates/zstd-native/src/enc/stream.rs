@@ -1,4 +1,4 @@
-//! Streaming compression: a port of libzstd 1.5.7's `ZSTD_compressStream2`
+//! Streaming compression: a port of libzstd 1.6.0's `ZSTD_compressStream2`
 //! (`ZSTD_compressStream_generic`) in its default buffered mode
 //! (`ZSTD_bm_buffered` for input and output), whose output is
 //! byte-identical to libzstd's for the same input, level and sequence of

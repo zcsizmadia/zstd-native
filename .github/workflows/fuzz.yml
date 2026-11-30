@@ -1,7 +1,7 @@
 name: Fuzz
 
 # The cargo-fuzz targets in fuzz/ (docs/PROPOSAL.md, Fuzzing), each
-# differential against C libzstd 1.5.7: a few minutes per target on every
+# differential against C libzstd 1.6.0: a few minutes per target on every
 # push and pull request, half an hour nightly or on demand. The corpus is
 # kept between runs in the Actions cache.
 on:

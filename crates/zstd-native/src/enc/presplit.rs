@@ -1,4 +1,4 @@
-//! Block pre-splitting: a port of libzstd 1.5.7's `compress/zstd_preSplit.c`
+//! Block pre-splitting: a port of libzstd 1.6.0's `compress/zstd_preSplit.c`
 //! (`ZSTD_splitBlock` and its fingerprinting) and of `ZSTD_optimalBlockSize`
 //! (`compress/zstd_compress.c`), which decides when to call it.
 //!

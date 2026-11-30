@@ -1,5 +1,5 @@
 //! The `dfast` strategy (levels 3-4, and level 2 for some input sizes): a
-//! port of libzstd 1.5.7's `compress/zstd_double_fast.c` (noDict, extDict
+//! port of libzstd 1.6.0's `compress/zstd_double_fast.c` (noDict, extDict
 //! and dictMatchState paths). It shares the match state, window and block
 //! loop with `fast` (see that module's docs); `hashTable` holds 8-byte
 //! hashes ("long") and `chainTable` `minMatch`-byte hashes ("short").

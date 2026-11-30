@@ -3,7 +3,7 @@
 //! description (NCount) writing, encoding tables, and the symbol encoder.
 //!
 //! Faithful ports: the same integer arithmetic, rounding and tie-breaking
-//! as libzstd 1.5.7, so normalized counts, headers and bitstreams are
+//! as libzstd 1.6.0, so normalized counts, headers and bitstreams are
 //! byte-identical. Error codes are mapped to [`Error::Corrupted`]
 //! (libzstd's `GENERIC` / `tableLog_tooLarge` / `maxSymbolValue_tooSmall`)
 //! and [`Error::OutputTooSmall`] (`dstSize_tooSmall`).
