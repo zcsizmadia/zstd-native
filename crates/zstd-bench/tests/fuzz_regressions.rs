@@ -30,7 +30,10 @@ fn c_stream(src: &[u8], dict: Option<&[u8]>, piece: usize) -> Result<Vec<u8>, &'
             .map_err(zstd::zstd_safe::get_error_name)?;
     }
     let mut out = Vec::new();
-    let mut buf = vec![0u8; 1 << 17];
+    // Not exactly one 128 KiB block: when a frame's last block fills the
+    // buffer exactly, libzstd 1.5.7's streaming decoder then waits for
+    // input that never comes (`raw_rle_block_larger_than_block_size_max`).
+    let mut buf = vec![0u8; (1 << 17) + 7];
     let mut last = 1;
     for chunk in src.chunks(piece) {
         let mut inb = InBuffer::around(chunk);
@@ -228,8 +231,9 @@ fn never_more_lenient_than_libzstd() {
         // stages, too short for the one-shot decoder (#3508).
         frame(&[0x00, 0x00], &[0x05, 0x00, 0x00]),
         frame(&[0x00, 0x00], &[0x04, 0x00, 0x00, 0x01, 0x00, 0x00]),
-        // RLE and raw blocks larger than a 1 KiB window: only the
-        // streaming stages check (#4832).
+        // RLE and raw blocks larger than a 1 KiB window: libzstd's
+        // one-shot decoder checks only since 1.6.0 (#4832, and
+        // `raw_rle_block_larger_than_block_size_max`).
         frame(&[0x00, 0x00], &[0x83, 0x3e, 0x00, 0x5a]),
         frame(&[0x00, 0x00], &[0x01, 0x20, 0x00]) // 1024 bytes: fits
             .into_iter()
@@ -326,4 +330,80 @@ fn compressed_block_larger_than_block_size_max() {
         d.decompress_to_slice(&src, &mut buf[..100]),
         Err(zstd_native::Error::OutputTooSmall)
     );
+}
+
+/// Raw and RLE blocks larger than `Block_Maximum_Size` (min(window,
+/// 128 KiB)). The format forbids them (spec 0.4.5: "Both the
+/// `Block_Content` and the decompressed size of any block in the frame
+/// must be no larger than `Block_Maximum_Size`"). libzstd's streaming
+/// stages reject them; its one-shot decoder accepted them up to 1.5.7
+/// (meta/zstd#4832) and rejects them since 1.6.0 (`ZSTD_decompressFrame`).
+/// zstd-native rejects them in every API; blocks of exactly the limit
+/// decode everywhere.
+#[test]
+fn raw_rle_block_larger_than_block_size_max() {
+    let c_one_shot_checks = zstd::zstd_safe::version_number() >= 10600;
+    // (window descriptor, limit): a 1 KiB window, and a 256 KiB window
+    // capped at 128 KiB (131,072 bytes, not 128,000: meta/zstd#4339).
+    for (wd, limit) in [(0x00u8, 1024usize), (0x40, 128 << 10)] {
+        for rle in [false, true] {
+            for size in [limit, limit + 1] {
+                let bh = ((size as u32) << 3) | (u32::from(rle) << 1) | 1;
+                let body: Vec<u8> = if rle {
+                    vec![0x5a]
+                } else {
+                    (0..size).map(|i| i as u8).collect()
+                };
+                let src = frame(&[0x00, wd], &[&bh.to_le_bytes()[..3], &body].concat());
+                let ok = size <= limit;
+                let what = format!("window {wd:#04x}, rle {rle}, size {size}");
+                for dict in [None, Some(&[255u8][..])] {
+                    let c_bytes = c_stream(&src, dict, 1);
+                    assert_eq!(
+                        c_bytes.is_ok(),
+                        ok,
+                        "libzstd stream, {what}: {:?}",
+                        c_bytes.as_ref().map(|v| v.len())
+                    );
+                    let c_one = c_one_shot(&src, dict);
+                    if ok || c_one_shot_checks {
+                        assert_eq!(c_one.is_ok(), ok, "libzstd one-shot, {what}");
+                    }
+                    for piece in [1, 4096, src.len()] {
+                        let n = native_stream(&src, dict, piece);
+                        assert_eq!(n.is_ok(), ok, "stream {piece}, {what}: {n:?}");
+                        if let Ok(n) = n {
+                            assert_eq!(Ok(&n), c_bytes.as_ref(), "stream {piece}, {what}");
+                        }
+                    }
+                    let r = native_read(&src, dict);
+                    assert_eq!(r.is_ok(), ok, "io::Read, {what}");
+                    let o = native_one_shot(&src, dict);
+                    assert_eq!(o.is_ok(), ok, "one-shot, {what}");
+                    if let Ok(o) = o {
+                        assert_eq!(Ok(&o), c_one.as_ref(), "one-shot, {what}");
+                    }
+                }
+                // Every one-shot entry point, whatever the room.
+                if !ok {
+                    let corrupted = Err(zstd_native::Error::Corrupted);
+                    let mut buf = vec![0u8; 1 << 20];
+                    let mut d = Decompressor::new();
+                    assert_eq!(d.decompress_to_slice(&src, &mut buf), corrupted, "{what}");
+                    assert_eq!(d.decompress(&src).map(|v| v.len()), corrupted, "{what}");
+                    assert_eq!(
+                        zstd_native::decompress(&src).map(|v| v.len()),
+                        corrupted,
+                        "{what}"
+                    );
+                    let mut v = Vec::with_capacity(1 << 20);
+                    assert_eq!(
+                        d.decompress_append(&src, &mut v).map(|_| v.len()),
+                        corrupted,
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -218,6 +218,12 @@ impl Decompressor {
             match btype {
                 0 => {
                     // Raw
+                    // Block_Maximum_Size bounds what a block regenerates
+                    // (format spec 0.4.5; libzstd 1.6.0 checks it in
+                    // one-shot mode too, `ZSTD_decompressFrame`).
+                    if bsize > block_max {
+                        return Err(Error::Corrupted);
+                    }
                     if bsize > src.len() - ip {
                         return Err(Error::Truncated);
                     }
@@ -241,6 +247,9 @@ impl Decompressor {
                 }
                 1 => {
                     // RLE: `bsize` copies of one byte.
+                    if bsize > block_max {
+                        return Err(Error::Corrupted);
+                    }
                     if ip >= src.len() {
                         return Err(Error::Truncated);
                     }
