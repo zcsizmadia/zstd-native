@@ -9,8 +9,16 @@
 //! next blocks write, wildcopy overrun included. Each frame starts at the
 //! beginning of the buffer, after all earlier output was taken.
 //!
-//! Matches must stay within the window (libzstd's streaming decoder also
-//! allows a little more after a wrap; valid encoders never produce that).
+//! Matches must stay within the window, as in libzstd 1.6.0's streaming
+//! stages (`ZSTD_checkContinuity`). The dictionary is the exception, as
+//! in libzstd: all of it is reachable, at any offset, while the frame's
+//! output is shorter than the window, and none of it after that (libzstd
+//! 1.5.7 allowed both a little more history after a wrap and the whole
+//! dictionary until the first wrap; valid encoders never produce either).
+//! libzstd's single-pass shortcut (the whole frame, with a content size,
+//! in one call's input, and room for it in the output) and the one-shot
+//! [`Decompressor`](crate::Decompressor) keep the whole dictionary for
+//! the whole frame: in that case this decoder is stricter.
 //!
 //! # Direct output
 //!
@@ -597,15 +605,18 @@ impl StreamDecoder {
         let old = self
             .old_end
             .map(|old_end| (old_end, self.window.saturating_sub(start).min(old_end)));
+        // The dictionary is out of reach once a window of output precedes
+        // the block (libzstd 1.6.0's `ZSTD_checkContinuity` clips it to
+        // `windowSize - prefixSize`, which is 0 before a wrap). Until then
+        // all of it is, at any offset (libzstd: the whole dictionary is
+        // valid while one byte of it is in the window).
+        let dict_live = self.produced < self.window as u64;
         let written = if self.direct {
             // The segment is the output's last `start` bytes, the old
             // segment's history right before it.
             debug_assert!(start as u64 <= self.produced && out.pos as u64 >= self.produced);
             let (prefix, dict): (usize, &[u8]) = match old {
-                None => (
-                    out.pos - start,
-                    self.dict.as_ref().map_or(&[][..], |d| d.content()),
-                ),
+                None => (out.pos - start, dict_content(&self.dict, dict_live)),
                 Some((_, hist)) => (out.pos - start - hist, &[]),
             };
             let pos = out.pos;
@@ -639,10 +650,7 @@ impl StreamDecoder {
             self.ensure_window()?;
             let base = self.win.as_mut_ptr();
             let (dict, cap): (&[u8], usize) = match old {
-                None => (
-                    self.dict.as_ref().map_or(&[][..], |d| d.content()),
-                    self.win_size,
-                ),
+                None => (dict_content(&self.dict, dict_live), self.win_size),
                 Some((old_end, hist)) => {
                     let from = old_end - hist;
                     // SAFETY: `from..old_end` was written by earlier blocks
@@ -765,6 +773,15 @@ impl StreamDecoder {
             self.hdr_need = frame::STARTING_INPUT_LENGTH;
             Ok(Stage::Magic)
         }
+    }
+}
+
+/// The dictionary's content as history, or none once it is out of reach
+/// (`live` false).
+fn dict_content(dict: &Option<Dictionary>, live: bool) -> &[u8] {
+    match dict {
+        Some(d) if live => d.content(),
+        _ => &[],
     }
 }
 

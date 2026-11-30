@@ -7,7 +7,7 @@
 //! shared by threads, and the first block's entropy modes the frames
 //! cover (the dictionary's tables used as they are, or partly replaced).
 
-use zstd::zstd_safe::{DCtx, DDict};
+use zstd::zstd_safe::{DCtx, DDict, InBuffer, OutBuffer};
 use zstd_bench::{Rng, log_corpus, source_corpus};
 use zstd_native::{Decompressor, Dictionary, Error, StreamDecoder};
 
@@ -296,4 +296,166 @@ fn shared_between_threads() {
             });
         }
     });
+}
+
+/// A frame with a 1 KiB window (no checksum, no dictionary ID): a raw
+/// block of `fill` bytes, then a compressed block with one sequence (no
+/// literals) whose 16-byte match starts 100 bytes before the end of the
+/// dictionary, `fill + 100` bytes back. With the content size when
+/// `with_size`.
+fn dict_match_after(fill: usize, with_size: bool) -> Vec<u8> {
+    let mut f = vec![0x28, 0xB5, 0x2F, 0xFD];
+    if with_size {
+        // 2-byte content size (stored minus 256), window 2^10.
+        let cs = (fill + 16 - 256) as u16;
+        f.extend_from_slice(&[0x40, 0x00]);
+        f.extend_from_slice(&cs.to_le_bytes());
+    } else {
+        f.extend_from_slice(&[0x00, 0x00]);
+    }
+    // Raw blocks of at most the window (Block_Maximum_Size).
+    let content: Vec<u8> = (0..fill).map(|i| b'a' + (i % 26) as u8).collect();
+    for raw in content.chunks(1024) {
+        f.extend_from_slice(&((raw.len() as u32) << 3).to_le_bytes()[..3]);
+        f.extend_from_slice(raw);
+    }
+    // The offset value (offset + 3) in `n + 1` bits: code `n`, its `n`
+    // extra bits, then the end mark. Literal length 0 and match length 16
+    // (code 13) take no extra bits, and RLE tables no state bits.
+    let ov = fill + 100 + 3;
+    assert!((256..1 << 15).contains(&ov));
+    let block = [
+        0x00, // raw literals, none
+        0x01, // one sequence
+        0x54, // RLE literal lengths, offsets and match lengths
+        0x00,
+        ov.ilog2() as u8,
+        13,
+        ov as u8,
+        (ov >> 8) as u8,
+    ];
+    f.extend_from_slice(&(((block.len() as u32) << 3) | 0b101).to_le_bytes()[..3]);
+    f.extend_from_slice(&block);
+    f
+}
+
+/// libzstd's streaming decoder with a raw content dictionary, fed `piece`
+/// bytes at a time.
+fn c_stream_dict(src: &[u8], dict: &[u8], piece: usize) -> Result<Vec<u8>, &'static str> {
+    let mut d = DCtx::create();
+    d.load_dictionary(dict)
+        .map_err(zstd::zstd_safe::get_error_name)?;
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    let mut last = 1;
+    for chunk in src.chunks(piece) {
+        let mut inb = InBuffer::around(chunk);
+        loop {
+            let mut outb = OutBuffer::around(&mut buf[..]);
+            last = d
+                .decompress_stream(&mut outb, &mut inb)
+                .map_err(zstd::zstd_safe::get_error_name)?;
+            let w = outb.pos();
+            out.extend_from_slice(&buf[..w]);
+            if inb.pos() == chunk.len() && w < buf.len() {
+                break;
+            }
+        }
+    }
+    if last == 0 {
+        Ok(out)
+    } else {
+        Err("incomplete")
+    }
+}
+
+/// zstd-native's streaming decoder fed `piece` bytes at a time into an
+/// output of `out_len` bytes.
+fn native_stream_dict(
+    src: &[u8],
+    dict: &Dictionary,
+    piece: usize,
+    out_len: usize,
+) -> Result<Vec<u8>, Error> {
+    let mut d = StreamDecoder::with_dictionary(dict.clone());
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; out_len];
+    for chunk in src.chunks(piece) {
+        let mut input = chunk;
+        loop {
+            let p = d.decode(input, &mut buf)?;
+            input = &input[p.read..];
+            out.extend_from_slice(&buf[..p.written]);
+            if input.is_empty() && p.written < buf.len() {
+                break;
+            }
+        }
+    }
+    assert!(d.at_frame_boundary());
+    Ok(out)
+}
+
+/// Once a frame's output fills its window, a match can't reach the
+/// dictionary any more in streaming (libzstd 1.6.0's `ZSTD_checkContinuity`,
+/// meta/zstd#5023). Until then all of the dictionary is reachable, at any
+/// offset. One-shot decoding (libzstd's `ZSTD_decompressDCtx`, and its
+/// streaming shortcut: the whole frame, with a content size, in one input
+/// and room for it in the output) keeps the whole dictionary.
+#[test]
+fn dictionary_out_of_reach_after_a_full_window() {
+    let raw: Vec<u8> = (0..2000u32).map(|i| (i * 7 + i / 13) as u8).collect();
+    let dict = Dictionary::raw(&raw);
+    let c160 = zstd::zstd_safe::version_number() >= 10600;
+    for with_size in [false, true] {
+        for fill in [1000, 1023, 1024, 1500] {
+            let src = dict_match_after(fill, with_size);
+            let mut want: Vec<u8> = (0..fill).map(|i| b'a' + (i % 26) as u8).collect();
+            want.extend_from_slice(&raw[raw.len() - 100..raw.len() - 84]);
+            let what = format!("fill {fill}, content size {with_size}");
+            let live = fill < 1024;
+
+            // One-shot: always the whole dictionary.
+            let mut c = DCtx::create();
+            let mut got = vec![0u8; fill + 16];
+            let n = c
+                .decompress_using_dict(&mut got[..], &src, &raw)
+                .unwrap_or_else(|e| panic!("{what}: libzstd one-shot {e}"));
+            assert_eq!(&got[..n], &want[..], "{what}: libzstd one-shot");
+            let mut dec = Decompressor::with_dictionary(dict.clone());
+            assert_eq!(dec.decompress(&src).unwrap(), want, "{what}: one-shot");
+
+            // libzstd's streaming stages (byte by byte), and its shortcut.
+            let c_bytes = c_stream_dict(&src, &raw, 1);
+            if live || !c160 {
+                assert_eq!(c_bytes.as_deref(), Ok(&want[..]), "{what}: libzstd stream");
+            } else {
+                assert!(c_bytes.is_err(), "{what}: libzstd stream");
+            }
+            let c_whole = c_stream_dict(&src, &raw, src.len());
+            if with_size || live || !c160 {
+                assert_eq!(c_whole.as_deref(), Ok(&want[..]), "{what}: libzstd whole");
+            } else {
+                assert!(c_whole.is_err(), "{what}: libzstd whole");
+            }
+
+            // zstd-native's streaming decoder, buffered (small output) or
+            // direct, in any input pieces: never more lenient than
+            // libzstd's streaming stages.
+            for piece in [1, 7, src.len()] {
+                for out_len in [100, 4096] {
+                    let n = native_stream_dict(&src, &dict, piece, out_len);
+                    let how = format!("{what}: piece {piece}, output {out_len}");
+                    if live {
+                        assert_eq!(n.as_deref(), Ok(&want[..]), "{how}");
+                    } else {
+                        assert_eq!(n, Err(Error::Corrupted), "{how}");
+                    }
+                }
+            }
+            let mut r = zstd_native::Decoder::with_dictionary(&src[..], dict.clone());
+            let mut got = Vec::new();
+            let res = std::io::Read::read_to_end(&mut r, &mut got);
+            assert_eq!(res.is_ok(), live, "{what}: io::Read {res:?}");
+        }
+    }
 }
