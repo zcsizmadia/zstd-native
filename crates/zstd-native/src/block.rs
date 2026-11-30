@@ -158,11 +158,21 @@ impl BlockDecoder {
         }
     }
 
+    /// Room for `n` literals in `lit_buf`, with the `WILDCOPY_OVERLENGTH`
+    /// bytes after them zeroed.
     fn lit_space(&mut self, n: usize) -> &mut [u8] {
         let need = n + WILDCOPY_OVERLENGTH;
         if self.lit_buf.len() < need {
             self.lit_buf.resize(need.max(LIT_BUF_MIN), 0);
         }
+        // The fast literal copy reads up to `WILDCOPY_OVERLENGTH` bytes
+        // past the literals, and a short match after the last ones may not
+        // overwrite all it wrote: those bytes can stay in the output's
+        // slack past the returned length. Zeroed, as in libzstd 1.6.0
+        // (`ZSTD_zeroLiteralsBufferPadding`, meta/zstd#5023), so the
+        // literals of an earlier frame (another call of a reused decoder)
+        // never reach a later caller's buffer.
+        self.lit_buf[n..need].fill(0);
         &mut self.lit_buf[..n]
     }
 
@@ -411,6 +421,7 @@ impl BlockDecoder {
                 } else {
                     huf::decode_4x(out, csrc, table, x2, cpu)?;
                 }
+                self.lit_buf[lit_size..need].fill(0);
                 Ok((
                     Literals {
                         ptr: self.lit_buf.as_ptr(),
