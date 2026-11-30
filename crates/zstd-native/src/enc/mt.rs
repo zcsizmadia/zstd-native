@@ -1,4 +1,4 @@
-//! Multithreaded compression (with `std`): a port of libzstd 1.5.7's
+//! Multithreaded compression (with `std`): a port of libzstd 1.6.0's
 //! `compress/zstdmt_compress.c` and of how `ZSTD_compressStream2` drives it
 //! (`nbWorkers >= 1`), whose output is byte-identical to libzstd's for the
 //! same parameters (level, worker count, job size, overlap log).
@@ -61,11 +61,13 @@ use crate::xxhash::Xxh64;
 /// `ZSTDMT_JOBSIZE_MIN`: the smallest job size, and the largest frame
 /// compressed single-threaded even with workers.
 pub(crate) const JOBSIZE_MIN: usize = 512 << 10;
-/// `ZSTDMT_JOBLOG_MAX`
-const JOBLOG_MAX: u32 = if usize::BITS == 32 { 29 } else { 30 };
-/// `ZSTDMT_JOBSIZE_MAX`
+/// `ZSTDMT_JOBLOG_MAX` (28 on 32-bit targets since libzstd 1.6.0, 29
+/// before: meta/zstd#4946, #4948)
+const JOBLOG_MAX: u32 = if usize::BITS == 32 { 28 } else { 30 };
+/// `ZSTDMT_JOBSIZE_MAX` (256 MiB on 32-bit targets since libzstd 1.6.0,
+/// 512 MiB before)
 pub(crate) const JOBSIZE_MAX: usize = if usize::BITS == 32 {
-    512 << 20
+    256 << 20
 } else {
     1 << 30
 };
@@ -217,15 +219,13 @@ impl FrameSizes {
     ///
     /// [`Error::MemoryAllocation`] if a buffer would be larger than
     /// `isize::MAX` bytes (`PTRDIFF_MAX`), which no allocation can be.
-    /// Only possible on 32-bit targets, where jobs are up to 512 MiB
-    /// (`ZSTDMT_JOBSIZE_MAX`) and workers up to 64: level 22's 512 MiB
-    /// jobs or `set_job_size(512 << 20)` need a round buffer of
-    /// `(nbWorkers + 3) * 512 MiB`, 2 GiB with one worker. libzstd computes
-    /// these sizes in `size_t` without overflow checks and `malloc`s the
-    /// round buffer up front: the allocation fails (`memory_allocation`),
-    /// or with more workers the size wraps around (to a smaller
-    /// buffer than its jobs use). zstd-native returns the error in both
-    /// cases.
+    /// Only possible on 32-bit targets, where jobs are up to 256 MiB
+    /// (`ZSTDMT_JOBSIZE_MAX`) and workers up to 64: level 22's jobs (256
+    /// MiB there) need a round buffer of `max(window, nbWorkers jobs) + 3`
+    /// jobs, 2 GiB or more from 5 workers on. libzstd 1.6.0 computes these
+    /// sizes in 64 bits and returns `memory_allocation` when they don't fit
+    /// `size_t` (1.5.7 let them wrap around) or `malloc` fails; zstd-native
+    /// returns the error before allocating anything.
     pub(crate) fn new(p: &MtParams, cp: &CParams, ldm: bool) -> Result<FrameSizes> {
         const MAX: usize = isize::MAX as usize;
         let prefix_size = overlap_size(p.overlap_log, cp, ldm);
@@ -856,16 +856,30 @@ impl MtCtx {
     ///
     /// # Errors
     ///
-    /// [`Error::StageWrong`] for input or [`EndOp::Continue`] after the
-    /// frame's end was asked, [`Error::SrcSizeWrong`] for more or less input
-    /// than the pledged size, or a job's error. The frame is then
-    /// abandoned.
+    /// [`Error::StageWrong`] for [`EndOp::Continue`] after the frame's end
+    /// was asked (input given then is left for the next frame),
+    /// [`Error::SrcSizeWrong`] for more or less input than the pledged size
+    /// (checked before any input is taken), or a job's error. The frame is
+    /// then abandoned.
     pub(crate) fn compress(
         &mut self,
         input: &[u8],
         output: &mut [u8],
         op: EndOp,
     ) -> Result<CompressProgress> {
+        // `ZSTD_compressStream2` (libzstd 1.6.0) controls the source size
+        // before handing input to the workers: once a job is posted, its
+        // output can no longer be withheld. Once the frame is ended, the
+        // remaining input belongs to the next frame.
+        if !self.frame_ended
+            && let Some(p) = self.pledged
+        {
+            let total = self.consumed + input.len() as u64;
+            if total > p || (op == EndOp::End && total != p) {
+                self.abandon();
+                return Err(Error::SrcSizeWrong);
+            }
+        }
         self.run(input, Out::Slice(output), op)
     }
 
@@ -919,13 +933,15 @@ impl MtCtx {
         opos: &mut usize,
         mut op: EndOp,
     ) -> Result<usize> {
-        if self.frame_ended && (op == EndOp::Continue || *ip < input.len()) {
+        if self.frame_ended && op == EndOp::Continue {
             // current frame being ended: only flush/end are allowed
             return Err(Error::StageWrong);
         }
         let mut forward_progress = false;
-        // fill input buffer
-        if self.ready.is_none() && *ip < input.len() {
+        // fill input buffer. Once the last job of the frame is created,
+        // remaining input belongs to the next frame: it is left untouched,
+        // as the single-threaded path does (libzstd 1.6.0, meta/zstd#4931)
+        if self.ready.is_none() && !self.frame_ended && *ip < input.len() {
             if self.in_buf.is_none() {
                 self.get_input_range(input[*ip..].as_ptr() as usize);
             }
@@ -958,7 +974,12 @@ impl MtCtx {
         }
         // check for potential compressed data ready to be flushed
         let r = self.flush_produced(output, opos, !forward_progress, op)?;
-        Ok(if *ip < input.len() { r.max(1) } else { r })
+        // input not consumed: do not end flush yet
+        Ok(if *ip < input.len() && !self.frame_ended {
+            r.max(1)
+        } else {
+            r
+        })
     }
 
     /// `ZSTDMT_tryGetInputRange()`, which here always succeeds: the next
@@ -1250,8 +1271,8 @@ mod tests {
         use super::super::params::{CParamMode, ldm_enabled};
         const MB: usize = 1 << 20;
         let unknown = u64::MAX;
-        // level 22, size unknown: windowLog 27, LDM on, 512 MiB jobs (on
-        // 32-bit targets too: ZSTDMT_JOBLOG_MAX is 29 there), the whole
+        // level 22, size unknown: windowLog 27, LDM on, 512 MiB jobs (256
+        // MiB on 32-bit targets: ZSTDMT_JOBLOG_MAX is 28 there), the whole
         // 128 MiB window as overlap
         let cp22 = get_cparams_internal(22, unknown, 0, CParamMode::NoAttachDict);
         assert!(ldm_enabled(&cp22));
@@ -1262,7 +1283,7 @@ mod tests {
         big.set_job_size(usize::MAX); // clamped to ZSTDMT_JOBSIZE_MAX
         assert_eq!(big.job_size, JOBSIZE_MAX);
         big.set_job_size(512 * MB);
-        assert_eq!(big.job_size, 512 * MB);
+        assert_eq!(big.job_size, JOBSIZE_MAX.min(512 * MB));
         let small = |workers: u32| {
             let mut s = MtParams::default();
             s.set_workers(workers);
@@ -1292,9 +1313,18 @@ mod tests {
         }
         #[cfg(target_pointer_width = "32")]
         {
-            // 8 * 512 MiB overflows usize; 1 worker needs a 2 GiB round
-            // buffer, over isize::MAX
-            for workers in [1, 4, 5, 8, NBWORKERS_MAX] {
+            // 256 MiB jobs (the overlap, with LDM at most a quarter of a
+            // job, 64 MiB): max(window, workers jobs) + 3 jobs is under
+            // isize::MAX up to 4 workers (1.75 GiB), not from 5 on (2 GiB)
+            for workers in [1, 4] {
+                let s = FrameSizes::new(&small(workers), &cp22, true).unwrap();
+                assert_eq!((s.target, s.prefix_size), (256 * MB, 64 * MB));
+                assert_eq!(s.ring_cap, (workers as usize + 3) * 256 * MB);
+                let mut b = big;
+                b.set_workers(workers);
+                assert!(FrameSizes::new(&b, &cp3, false).is_ok());
+            }
+            for workers in [5, 8, NBWORKERS_MAX] {
                 assert_eq!(
                     FrameSizes::new(&small(workers), &cp22, true),
                     Err(Error::MemoryAllocation)

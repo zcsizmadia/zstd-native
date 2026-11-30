@@ -1,6 +1,6 @@
 //! The optimal parser (btopt, btultra and btultra2: levels 16-22 for
 //! inputs over 256 KB, down to 11 for small ones): a port of libzstd
-//! 1.5.7's `compress/zstd_opt.c` (noDict, extDict and dictMatchState
+//! 1.6.0's `compress/zstd_opt.c` (noDict, extDict and dictMatchState
 //! paths).
 //!
 //! - Price model: `ZSTD_rescaleFreqs`, `ZSTD_setBasePrices`,
@@ -135,13 +135,15 @@ impl DictCosts {
         if e.huf.repeat != HufRepeat::Valid {
             return None;
         }
-        // `1 << (scaleLog - bitCost)`: libzstd asserts `bitCost <= scaleLog`
-        // (shift counts wrap like on x86 otherwise)
+        // `ZSTD_freqFromBitCost()` (libzstd 1.6.0, meta/zstd#4978): a cost
+        // at or above the scale (an absent FSE symbol costs tableLog + 1, a
+        // Huffman table may be deeper than 11 bits) keeps the minimum
+        // frequency of 1, as does a zero cost
         let freq = |bit_cost: u32, scale_log: u32| {
-            if bit_cost != 0 {
-                1u32.wrapping_shl(scale_log.wrapping_sub(bit_cost))
+            if bit_cost > 0 && bit_cost < scale_log {
+                1u32 << (scale_log - bit_cost)
             } else {
-                1 // minimum to calculate cost
+                1
             }
         };
         let mut c = alloc::boxed::Box::new(DictCosts {

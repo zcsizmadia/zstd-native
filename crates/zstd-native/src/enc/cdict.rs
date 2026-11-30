@@ -1,4 +1,4 @@
-//! Compression dictionaries: libzstd 1.5.7's `ZSTD_CDict` and how a
+//! Compression dictionaries: libzstd 1.6.0's `ZSTD_CDict` and how a
 //! compression context uses one (`compress/zstd_compress.c`).
 //!
 //! # Loading (`ZSTD_compress_insertDictionary`)
@@ -337,9 +337,12 @@ fn load_c_entropy(dict: &[u8]) -> Result<(EntropyTables, [u32; 3], usize)> {
     if ml_log > ML_FSE_LOG {
         return Err(bad);
     }
+    // the optimal parser reads every symbol's cost, including absent ones:
+    // the table covers the full alphabet (`read_ncount` zero-fills the
+    // omitted counts; libzstd 1.6.0, meta/zstd#4978)
     e.fse
         .ml
-        .build(&ml_norm, ml_max as u32, ml_log)
+        .build(&ml_norm, MAX_ML as u32, ml_log)
         .map_err(|_| bad)?;
     e.fse.ml_repeat = dict_ncount_repeat(&ml_norm, ml_max as u32, MAX_ML as u32);
     p += n;
@@ -350,9 +353,10 @@ fn load_c_entropy(dict: &[u8]) -> Result<(EntropyTables, [u32; 3], usize)> {
     if ll_log > LL_FSE_LOG {
         return Err(bad);
     }
+    // as above, costs for the full symbol range
     e.fse
         .ll
-        .build(&ll_norm, ll_max as u32, ll_log)
+        .build(&ll_norm, MAX_LL as u32, ll_log)
         .map_err(|_| bad)?;
     e.fse.ll_repeat = dict_ncount_repeat(&ll_norm, ll_max as u32, MAX_LL as u32);
     p += n;

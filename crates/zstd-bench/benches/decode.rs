@@ -1,4 +1,4 @@
-//! Decompression speed: zstd-native vs C libzstd 1.5.7 and the pure-Rust
+//! Decompression speed: zstd-native vs C libzstd 1.6.0 and the pure-Rust
 //! crates. Every library reuses its context and decodes into a
 //! preallocated buffer; each one's output is verified before timing.
 //!

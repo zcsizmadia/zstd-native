@@ -1,7 +1,7 @@
 //! Huffman encoding (libzstd's compress/huf_compress.c): the parts zstd's
 //! literal compression (`ZSTD_compressLiterals`) uses.
 //!
-//! Faithful ports of libzstd 1.5.7, so tables, headers and bitstreams are
+//! Faithful ports of libzstd 1.6.0, so tables, headers and bitstreams are
 //! byte-identical: the same bucket + quick sort (whose tie order decides
 //! the tree), tree building, height limiting, header (weights) encoding and
 //! the double-container bit writer. The 64-bit code paths are used on every

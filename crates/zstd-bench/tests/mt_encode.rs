@@ -816,6 +816,252 @@ fn reused_across_frames() {
         );
     }
 }
+/// One call of a streaming compressor: compresses `input` with `op` into
+/// `out`, returns (bytes read, bytes written, nothing left to flush).
+type Step<'a> = dyn FnMut(&[u8], &mut [u8], EndOp) -> (usize, usize, bool) + 'a;
+
+/// `a` with `Continue` (whole jobs: every job of the frame is posted), an
+/// `End` without input into `out_size` bytes (the last job is created, the
+/// end flush begins), then `b` with `End` until done. Returns the output
+/// and the number of calls on `b` made while the first frame was still
+/// being written out (none of `b` may be taken by them).
+fn end_then_more(
+    step: &mut Step<'_>,
+    a: &[u8],
+    b: &[u8],
+    out_size: usize,
+    what: &str,
+) -> (Vec<u8>, usize) {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut out = Vec::new();
+    for piece in a.chunks(100_000) {
+        let mut pos = 0;
+        while pos < piece.len() {
+            let (r, w, _) = step(&piece[pos..], &mut buf, EndOp::Continue);
+            pos += r;
+            out.extend_from_slice(&buf[..w]);
+        }
+    }
+    let buf = &mut buf[..out_size];
+    let (_, w, mut done) = step(&[], buf, EndOp::End);
+    out.extend_from_slice(&buf[..w]);
+    let mut waiting = 0;
+    while !done {
+        let (r, w, d) = step(b, buf, EndOp::End);
+        assert_eq!(r, 0, "{what}: input taken before the frame is out");
+        out.extend_from_slice(&buf[..w]);
+        waiting += 1;
+        done = d;
+    }
+    let mut pos = 0;
+    loop {
+        let (r, w, d) = step(&b[pos..], buf, EndOp::End);
+        pos += r;
+        out.extend_from_slice(&buf[..w]);
+        if pos == b.len() && d {
+            break;
+        }
+    }
+    (out, waiting)
+}
+
+/// The reference for `end_then_more`: `a` as in it (`Continue`, then an
+/// `End` into `out_size` bytes until the frame is out), then `b` with `End`
+/// as a frame of its own, never overlapping the first one's end flush.
+fn one_after_the_other(step: &mut Step<'_>, a: &[u8], b: &[u8], out_size: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut out = Vec::new();
+    for piece in a.chunks(100_000) {
+        let mut pos = 0;
+        while pos < piece.len() {
+            let (r, w, _) = step(&piece[pos..], &mut buf, EndOp::Continue);
+            pos += r;
+            out.extend_from_slice(&buf[..w]);
+        }
+    }
+    let buf = &mut buf[..out_size];
+    loop {
+        let (_, w, done) = step(&[], buf, EndOp::End);
+        out.extend_from_slice(&buf[..w]);
+        if done {
+            break;
+        }
+    }
+    let mut pos = 0;
+    loop {
+        let (r, w, done) = step(&b[pos..], buf, EndOp::End);
+        pos += r;
+        out.extend_from_slice(&buf[..w]);
+        if pos == b.len() && done {
+            break;
+        }
+    }
+    out
+}
+
+/// A libzstd context called directly, without zstd-safe: zstd-safe (8.3)
+/// refuses input given during the end flush of a multithreaded frame
+/// itself (libzstd up to 1.5.7 could hand it to a worker as a job after the
+/// last one, which waited forever), so the oracle for that case must be
+/// libzstd itself.
+struct RawCCtx(std::ptr::NonNull<zstd::zstd_safe::zstd_sys::ZSTD_CCtx>);
+
+#[allow(unsafe_code)]
+impl RawCCtx {
+    fn new(p: &Params, pledged: Option<u64>) -> Self {
+        use sys::ZSTD_cParameter::*;
+        use zstd::zstd_safe::zstd_sys as sys;
+        // SAFETY: no arguments; null (allocation failure) panics.
+        let c = RawCCtx(std::ptr::NonNull::new(unsafe { sys::ZSTD_createCCtx() }).unwrap());
+        for (param, value) in [
+            (ZSTD_c_compressionLevel, p.level),
+            (ZSTD_c_nbWorkers, p.workers as i32),
+            (ZSTD_c_jobSize, p.job_size as i32),
+            (ZSTD_c_overlapLog, p.overlap_log as i32),
+        ] {
+            // SAFETY: a valid context.
+            let r = unsafe { sys::ZSTD_CCtx_setParameter(c.0.as_ptr(), param, value) };
+            // SAFETY: a pure function.
+            assert_eq!(unsafe { sys::ZSTD_isError(r) }, 0);
+        }
+        if let Some(n) = pledged {
+            // SAFETY: a valid context.
+            let r = unsafe { sys::ZSTD_CCtx_setPledgedSrcSize(c.0.as_ptr(), n) };
+            // SAFETY: a pure function.
+            assert_eq!(unsafe { sys::ZSTD_isError(r) }, 0);
+        }
+        c
+    }
+
+    /// `ZSTD_compressStream2`: (read, written, nothing left to flush).
+    fn compress(&mut self, src: &[u8], dst: &mut [u8], op: EndOp) -> (usize, usize, bool) {
+        self.try_compress(src, dst, op)
+            .unwrap_or_else(|e| panic!("libzstd: error {e}"))
+    }
+
+    /// `ZSTD_compressStream2`, or its error code (`ZSTD_getErrorCode`).
+    fn try_compress(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        op: EndOp,
+    ) -> Result<(usize, usize, bool), u32> {
+        use zstd::zstd_safe::zstd_sys as sys;
+        let mut input = sys::ZSTD_inBuffer {
+            src: src.as_ptr().cast(),
+            size: src.len(),
+            pos: 0,
+        };
+        let mut output = sys::ZSTD_outBuffer {
+            dst: dst.as_mut_ptr().cast(),
+            size: dst.len(),
+            pos: 0,
+        };
+        // SAFETY: a valid context; libzstd reads `src` and writes at most
+        // `dst.len()` bytes into `dst` during the call.
+        let r = unsafe {
+            sys::ZSTD_compressStream2(self.0.as_ptr(), &mut output, &mut input, directive(op))
+        };
+        // SAFETY: a pure function.
+        if unsafe { sys::ZSTD_isError(r) } != 0 {
+            // SAFETY: a pure function.
+            return Err(unsafe { sys::ZSTD_getErrorCode(r) } as u32);
+        }
+        Ok((input.pos, output.pos, r == 0))
+    }
+}
+
+#[allow(unsafe_code)]
+impl Drop for RawCCtx {
+    fn drop(&mut self) {
+        // SAFETY: created by libzstd, freed once (it waits for its workers).
+        unsafe { zstd::zstd_safe::zstd_sys::ZSTD_freeCCtx(self.0.as_ptr()) };
+    }
+}
+
+/// Input given while the end of a frame is being flushed belongs to the
+/// next frame (libzstd 1.6.0, meta/zstd#4931): it is left untouched until
+/// the frame is written out, then starts a new frame (zstd-native returned
+/// `StageWrong`). Both encoders get the same calls with the same output
+/// buffer sizes; the frames must match.
+#[test]
+fn input_during_end_flush() {
+    let data = input(2 * MB, MB, 21);
+    // two whole jobs, then the next frame
+    let (a, b) = data.split_at(MB);
+    for (workers, pledged, out_size) in [(2, false, 1000), (3, true, 20_000), (2, false, 1 << 20)] {
+        let p = Params::new(3, workers, 512 * KB, 0);
+        let what = format!("workers {workers} pledged {pledged} out {out_size}");
+        let pledge = pledged.then_some(a.len() as u64);
+        let mut c = RawCCtx::new(&p, pledge);
+        let mut n = StreamEncoder::new(3);
+        set_native(&mut n, &p);
+        n.set_pledged_src_size(pledge).unwrap();
+        // libzstd gets the two frames one after the other: given `b` during
+        // the end flush, 1.6.0 still adds it to the first frame when the
+        // workers haven't taken its last job yet (a race on loaded
+        // machines, also seen as srcSize_wrong with a pledged size).
+        // zstd-native gets the overlapping calls and must write the same
+        // bytes, whatever the timing.
+        let want = one_after_the_other(
+            &mut |src: &[u8], buf: &mut [u8], op: EndOp| c.compress(src, buf, op),
+            a,
+            b,
+            out_size,
+        );
+        let (got, waiting_n) = end_then_more(
+            &mut |src: &[u8], buf: &mut [u8], op: EndOp| {
+                let p = n.compress(src, buf, op).unwrap();
+                (p.read, p.written, p.remaining == 0)
+            },
+            a,
+            b,
+            out_size,
+            &what,
+        );
+        if out_size < 1 << 20 {
+            assert!(waiting_n > 0, "{what}: end flush in one call");
+        }
+        compare(&what, &got, &want);
+        let mut d = zstd_native::Decompressor::new();
+        let out = d.decompress(&got).unwrap();
+        assert!(out == data, "{what}: round trip");
+    }
+    // `Continue` with input while the end is being flushed: an error in both
+    let p = Params::new(3, 2, 512 * KB, 0);
+    let mut c = RawCCtx::new(&p, None);
+    let mut n = StreamEncoder::new(3);
+    set_native(&mut n, &p);
+    let mut big = vec![0u8; 1 << 20];
+    for piece in a.chunks(100_000) {
+        let mut pos = 0;
+        while pos < piece.len() {
+            pos += c.compress(&piece[pos..], &mut big, EndOp::Continue).0;
+        }
+        let mut pos = 0;
+        while pos < piece.len() {
+            pos += n
+                .compress(&piece[pos..], &mut big, EndOp::Continue)
+                .unwrap()
+                .read;
+        }
+    }
+    let mut buf = vec![0u8; 100];
+    assert!(!c.compress(&[], &mut buf, EndOp::End).2);
+    assert!(n.compress(&[], &mut buf, EndOp::End).unwrap().remaining > 0);
+    // libzstd returns stage_wrong only once the frame's last job is created
+    // (`frameEnded`, zstdmt_compress.c:1886); while the workers are still
+    // busy it isn't, and the call succeeds (it may even take the input into
+    // the frame being ended). That depends on timing, so only the error
+    // code is checked. zstd-native always rejects it (stricter on a misuse).
+    if let Err(e) = c.try_compress(&b[..10], &mut buf, EndOp::Continue) {
+        assert_eq!(e, 60, "stage_wrong");
+    }
+    assert_eq!(
+        n.compress(&b[..10], &mut buf, EndOp::Continue),
+        Err(zstd_native::Error::StageWrong)
+    );
+}
 
 #[test]
 fn abandoned_frames() {
@@ -845,25 +1091,27 @@ fn abandoned_frames() {
 // libzstd's level-22 multithreaded context (round buffer of window + jobs)
 // does not fit a 32-bit address space: "Allocation error : not enough
 // memory". Both encoders fail there (the 32-bit version of this test below).
-#[cfg(target_pointer_width = "64")]
 #[test]
 fn level22_automatic_ldm() {
     // level 22 with an unknown size: 128 MiB window, LDM on by itself, the
-    // default job size (512 MiB) and overlap (the whole 128 MiB window)
+    // default job size (512 MiB, 256 MiB on 32-bit targets since libzstd
+    // 1.6.0: a 1.25 GiB round buffer there) and overlap (the whole 128 MiB
+    // window)
     let data = input(1_200_000, MB, 14);
     let f = Frame::streamed(Params::new(22, 2, 0, 0), data.len(), 300_000, 0);
     check("level 22", std::slice::from_ref(&f), &data, Dict::None);
 }
 
-// On 32-bit targets the same frame fails in both: libzstd's round buffer
-// (max(window, 2 jobs) + 3 jobs of slack = 2.5 GiB) can't be allocated
-// (`memory_allocation`), and zstd-native returns
-// `Error::MemoryAllocation` before allocating anything.
+// On 32-bit targets, with 64 workers (the most there) the same frame fails
+// in both: the round buffer (64 jobs of 256 MiB + 3 of slack, 16.75 GiB)
+// doesn't fit `size_t`. libzstd 1.6.0 computes it in 64 bits and returns
+// `memory_allocation` (1.5.7 wrapped around, meta/zstd#4946); zstd-native
+// returns `Error::MemoryAllocation` before allocating anything.
 #[cfg(target_pointer_width = "32")]
 #[test]
-fn level22_automatic_ldm() {
+fn level22_automatic_ldm_too_many_workers() {
     let data = input(1_200_000, MB, 14);
-    let p = Params::new(22, 2, 0, 0);
+    let p = Params::new(22, 64, 0, 0);
     let mut out = vec![0u8; 1 << 16];
 
     let mut c = c_context(Dict::None);

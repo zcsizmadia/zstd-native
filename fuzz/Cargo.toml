@@ -4,7 +4,7 @@ version = "0.0.0"
 publish = false
 edition = "2024"
 license = "BSD-3-Clause"
-description = "cargo-fuzz targets: zstd-native against C libzstd 1.5.7 (see docs/PROPOSAL.md, Fuzzing)"
+description = "cargo-fuzz targets: zstd-native against C libzstd 1.6.0 (see docs/PROPOSAL.md, Fuzzing)"
 
 [package.metadata]
 cargo-fuzz = true
@@ -17,7 +17,7 @@ portable = ["zstd-native/portable"]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 zstd-native = { path = "../crates/zstd-native" }
-# C libzstd 1.5.7: the oracle. Never a dependency of zstd-native.
+# C libzstd 1.6.0: the oracle. Never a dependency of zstd-native.
 zstd = { version = "0.14", default-features = false, features = ["zstdmt", "experimental", "zdict_builder"] }
 
 [[bin]]

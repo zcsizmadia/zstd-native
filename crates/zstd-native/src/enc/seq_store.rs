@@ -1,5 +1,5 @@
 //! The sequence store and the match finders' shared helpers, ported from
-//! libzstd 1.5.7's `compress/zstd_compress_internal.h` and
+//! libzstd 1.6.0's `compress/zstd_compress_internal.h` and
 //! `compress/zstd_compress.c`: `SeqStore_t`, `ZSTD_storeSeq`,
 //! `ZSTD_seqToCodes`, `ZSTD_LLcode` / `ZSTD_MLcode`, `ZSTD_count`,
 //! `ZSTD_count_2segments` and the `ZSTD_hashPtr` hashes.

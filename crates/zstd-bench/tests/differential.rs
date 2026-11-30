@@ -1,4 +1,4 @@
-//! zstd-native must decode everything C libzstd 1.5.7 produces, exactly.
+//! zstd-native must decode everything C libzstd 1.6.0 produces, exactly.
 
 use std::io::Write;
 

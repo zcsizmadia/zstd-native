@@ -1,5 +1,5 @@
 //! The `fast` strategy (levels 1-2 and negative levels): a port of libzstd
-//! 1.5.7's `compress/zstd_fast.c` (noDict, extDict and dictMatchState
+//! 1.6.0's `compress/zstd_fast.c` (noDict, extDict and dictMatchState
 //! paths), plus the
 //! parts of `ZSTD_MatchState_t` / `ZSTD_window_t`
 //! (`compress/zstd_compress_internal.h`) and of `zstd_compress.c`'s block

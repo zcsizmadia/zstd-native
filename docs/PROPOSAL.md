@@ -17,7 +17,7 @@ In priority order:
 4. **Full testing.** Differential tests against libzstd, corruption tests
    with debug assertions, fuzzing, a cross-platform CI matrix.
 
-`third_party/zstd` (git submodule, v1.5.7) is the reference for the
+`third_party/zstd` (git submodule, v1.6.0) is the reference for the
 algorithms and is never compiled into the library.
 
 ## Existing crates
@@ -46,7 +46,7 @@ crates/zstd-native/   the library (no_std + alloc; `std` for CPU detection)
   src/cpu.rs          run-time CPU feature detection
 crates/zstd-bench/    criterion benchmarks, differential and corruption
                       tests (C libzstd via the `zstd` crate), profiling driver
-third_party/zstd/     zstd 1.5.7 source (reference only)
+third_party/zstd/     zstd 1.6.0 source (reference only)
 ```
 
 ## Implementation notes (decoder)
