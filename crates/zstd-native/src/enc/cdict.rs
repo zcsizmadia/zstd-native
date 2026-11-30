@@ -170,6 +170,17 @@ impl CDict {
         };
         if let Some(s) = load_start {
             load_dictionary_content(&mut ms, data, s, data.len(), TableLoadMethod::Full, true);
+            if s != 0 {
+                // A zstd-format dictionary (ZSTD_loadZstdDictionary with
+                // ZSTD_tfp_forCDict, libzstd 1.6.0): the match finder may
+                // retain only a suffix of a large dictionary (short-cache
+                // CDicts at most (1 << 24) - 2 bytes). Recheck the repcodes
+                // against the actual window so that dictMatchState searches
+                // cannot underflow their match indices.
+                let w = &ms.window;
+                let loaded_dict_size = w.index(w.next_src) - w.low_limit;
+                check_dictionary_rep_codes(&rep, loaded_dict_size as usize)?;
+            }
         }
         let level = if local {
             0
@@ -366,14 +377,26 @@ fn load_c_entropy(dict: &[u8]) -> Result<(EntropyTables, [u32; 3], usize)> {
     };
     e.fse.of_repeat = dict_ncount_repeat(&of_norm, of_max as u32, offcode_max.min(MAX_OFF as u32));
 
-    // All repCodes must be <= dictContentSize and != 0
+    // The format permits nonzero repcodes up to the full content size.
+    check_dictionary_rep_codes(&rep, dict_content_size)?;
+    Ok((e, rep, p))
+}
+
+/// `ZSTD_checkDictionaryRepCodes()` (libzstd 1.6.0): every repcode is
+/// nonzero and at most `dict_content_size`, the addressable content, which
+/// may be smaller than the full dictionary when only a suffix is loaded.
+///
+/// # Errors
+///
+/// [`Error::InvalidDictionary`] otherwise.
+pub(crate) fn check_dictionary_rep_codes(rep: &[u32; 3], dict_content_size: usize) -> Result<()> {
     if rep
         .iter()
         .any(|&r| r == 0 || r as usize > dict_content_size)
     {
-        return Err(bad);
+        return Err(Error::InvalidDictionary);
     }
-    Ok((e, rep, p))
+    Ok(())
 }
 
 /// `ZSTD_CDictIndicesAreTagged()`.

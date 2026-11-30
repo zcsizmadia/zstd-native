@@ -619,3 +619,113 @@ fn frame_flags() {
         round_trip(name, &got, dict, &data);
     }
 }
+
+/// The content a short-cache (`fast`, `dfast`) CDict keeps of a larger
+/// dictionary: `(1 << (32 - ZSTD_SHORT_CACHE_TAG_BITS)) - ZSTD_WINDOW_START_INDEX`.
+const SHORT_CACHE_MAX_DICT: usize = (1 << 24) - 2;
+
+/// A zstd-format dictionary with a trained dictionary's header, `content`
+/// as its content and `rep1` as its first repcode.
+fn with_content_and_rep(content: &[u8], rep1: u32) -> Vec<u8> {
+    let t = trained(4 << 10, 31);
+    // ZDICT writes the repcodes {1, 4, 8} right before the content
+    let reps: Vec<u8> = [1u32, 4, 8].iter().flat_map(|r| r.to_le_bytes()).collect();
+    let at = (8..t.len() - 12)
+        .find(|&i| t[i..i + 12] == reps[..])
+        .expect("repcodes in the trained dictionary");
+    let mut d = t[..at].to_vec();
+    d.extend_from_slice(&rep1.to_le_bytes());
+    d.extend_from_slice(&reps[4..]);
+    d.extend_from_slice(content);
+    d
+}
+
+/// Issue #104 (libzstd 1.6.0, meta/zstd#4915): a dictionary over 16 MiB
+/// whose repcode points beyond the content a `fast` / `dfast` CDict keeps
+/// is rejected (`dictionary_corrupted`) when the CDict is made, rather
+/// than panicking in the dictMatchState loops (attach) or compressing
+/// with it (copy). Lazy CDicts keep the whole content and accept it.
+#[test]
+fn repcode_beyond_retained_dictionary_content() {
+    let content = log_corpus(SHORT_CACHE_MAX_DICT + (1 << 20));
+    let c160 = zstd::zstd_safe::version_number() >= 10600;
+    let small = input(8_000, 41); // attached
+    let large = input(300_000, 42); // copied
+    let bad = with_content_and_rep(&content, content.len() as u32);
+    let edge = with_content_and_rep(&content, SHORT_CACHE_MAX_DICT as u32);
+    let over = with_content_and_rep(&content, SHORT_CACHE_MAX_DICT as u32 + 1);
+    let err = |r: Result<Vec<u8>, zstd_native::Error>, what: &str| match r {
+        Err(zstd_native::Error::InvalidDictionary) => {}
+        r => panic!(
+            "{what}: expected InvalidDictionary, got {:?}",
+            r.map(|v| v.len())
+        ),
+    };
+    for level in 1..=4 {
+        for (name, d) in [("bad", &bad), ("over", &over)] {
+            let what = format!("level {level} {name}");
+            for data in [&small, &large] {
+                err(
+                    zstd_native::compress_with_dictionary(data, d, level),
+                    &format!("{what} one-shot {}", data.len()),
+                );
+                let mut c = Compressor::with_dictionary(level, d).unwrap();
+                err(c.compress(data), &format!("{what} reused {}", data.len()));
+                let mut s = StreamEncoder::with_dictionary(level, d).unwrap();
+                let mut out = vec![0u8; 1 << 20];
+                assert!(
+                    matches!(
+                        s.compress(data, &mut out, EndOp::End),
+                        Err(zstd_native::Error::InvalidDictionary)
+                    ),
+                    "{what} streaming {}",
+                    data.len()
+                );
+            }
+            assert!(
+                matches!(
+                    EncoderDictionary::new(d, level),
+                    Err(zstd_native::Error::InvalidDictionary)
+                ),
+                "{what}: prepared"
+            );
+            // libzstd 1.5.7 accepts the dictionary, then reads outside
+            // the retained content when attaching it: only 1.6.0 can be
+            // asked
+            if c160 {
+                assert!(zstd::dict::EncoderDictionary::try_copy(d, level).is_err());
+                assert!(
+                    zstd::bulk::Compressor::with_dictionary(level, d)
+                        .and_then(|mut c| c.compress(&small))
+                        .is_err()
+                );
+            }
+        }
+        // a repcode within the retained content is fine
+        let what = format!("level {level} edge");
+        for data in [&small, &large] {
+            let got = zstd_native::compress_with_dictionary(data, &edge, level).unwrap();
+            compare(&what, &got, &c_loaded(level, &edge, data));
+            round_trip(&what, &got, &edge, data);
+        }
+    }
+    // lazy levels keep the whole content: the repcode is valid
+    for level in [6, 12] {
+        let what = format!("level {level} bad");
+        let prepared = EncoderDictionary::new(&bad, level).unwrap();
+        for data in [&small, &large] {
+            let got = zstd_native::compress_with_dictionary(data, &bad, level).unwrap();
+            compare(&what, &got, &c_loaded(level, &bad, data));
+            round_trip(&what, &got, &bad, data);
+            let p = Compressor::with_prepared_dictionary(&prepared)
+                .compress(data)
+                .unwrap();
+            round_trip(&what, &p, &bad, data);
+            let mut s = StreamEncoder::with_dictionary(level, &bad).unwrap();
+            let mut out = vec![0u8; 1 << 20];
+            let r = s.compress(data, &mut out, EndOp::End).unwrap();
+            assert_eq!(r.remaining, 0);
+            round_trip(&what, &out[..r.written], &bad, data);
+        }
+    }
+}
