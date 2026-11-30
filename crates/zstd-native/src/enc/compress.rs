@@ -703,6 +703,18 @@ impl FrameCompressor {
         if cd.has_window_content() {
             let w = &cd.ms.window;
             let cdict_end = w.index(w.next_src);
+            // Enforce the dictMatchState block compressors' repcode bounds
+            // before allowing them to search this dictionary (libzstd
+            // 1.6.0 checks here, returning dictionary_corrupted): CDict::new
+            // already rejects a dictionary whose repcodes exceed the
+            // content its tables keep, and a CDict doesn't change.
+            debug_assert!(
+                super::cdict::check_dictionary_rep_codes(
+                    &cd.rep,
+                    (cdict_end - w.dict_limit) as usize
+                )
+                .is_ok()
+            );
             let ms = &mut self.ms;
             ms.dict = Some(cd.clone());
             ms.dms = true;
