@@ -739,6 +739,10 @@ mod tests {
     /// zstd-native has no sequence producer API, so the sequences are
     /// stored directly.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "38,400 sequences at level 19: over 10 minutes; the splitter has no unsafe"
+    )]
     fn split_limit() {
         fn hash(mut x: u32) -> u32 {
             x ^= x >> 16;
