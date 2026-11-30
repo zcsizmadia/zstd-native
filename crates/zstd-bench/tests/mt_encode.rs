@@ -1013,10 +1013,15 @@ fn input_during_end_flush() {
     let mut buf = vec![0u8; 100];
     assert!(!c.compress(&[], &mut buf, EndOp::End).2);
     assert!(n.compress(&[], &mut buf, EndOp::End).unwrap().remaining > 0);
-    assert_eq!(
-        c.try_compress(&b[..10], &mut buf, EndOp::Continue).err(),
-        Some(60)
-    ); // stage_wrong
+    // libzstd returns stage_wrong only once the frame's last job is created
+    // (`frameEnded`, zstdmt_compress.c:1886); while the workers are still
+    // busy it isn't, and the call succeeds without taking input. That
+    // depends on timing, so only the error code is checked. zstd-native
+    // always rejects it (stricter on a misuse).
+    match c.try_compress(&b[..10], &mut buf, EndOp::Continue) {
+        Err(e) => assert_eq!(e, 60, "stage_wrong"),
+        Ok((read, _, _)) => assert_eq!(read, 0, "input taken during the end flush"),
+    }
     assert_eq!(
         n.compress(&b[..10], &mut buf, EndOp::Continue),
         Err(zstd_native::Error::StageWrong)
