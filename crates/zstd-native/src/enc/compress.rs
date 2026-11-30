@@ -82,8 +82,8 @@ pub(crate) struct SeqChunk {
     /// The literals `lit_start..lit_end` of the literal buffer.
     pub(crate) lit_start: usize,
     pub(crate) lit_end: usize,
-    /// The long length, relative to `seq_start` (it may be `seq_end -
-    /// seq_start`, just past the chunk, as in libzstd).
+    /// The long length, relative to `seq_start` (inside the chunk: libzstd
+    /// 1.6.0 no longer keeps one just past it, meta/zstd#5013).
     pub(crate) long_length_type: LongLengthType,
     pub(crate) long_length_pos: u32,
 }
@@ -119,12 +119,11 @@ pub(crate) fn chunk_to_codes(ss: &mut SeqStore, ch: &SeqChunk) -> bool {
         &mut ss.of_code[s..e],
         &mut ss.ml_code[s..e],
     );
-    // The long length may be just past a partition (libzstd writes its code
-    // there too; it is the right code for that sequence).
     let p = s + ch.long_length_pos as usize;
+    debug_assert!(ch.long_length_type == LongLengthType::None || p < e);
     match ch.long_length_type {
-        LongLengthType::LiteralLength if p < ss.ll_code.len() => ss.ll_code[p] = MAX_LL,
-        LongLengthType::MatchLength if p < ss.ml_code.len() => ss.ml_code[p] = MAX_ML,
+        LongLengthType::LiteralLength => ss.ll_code[p] = MAX_LL,
+        LongLengthType::MatchLength => ss.ml_code[p] = MAX_ML,
         _ => {}
     }
     long_offsets

@@ -43,7 +43,9 @@ use crate::fse::{
 
 /// `MIN_SEQUENCES_BLOCK_SPLITTING`: no split of fewer sequences.
 const MIN_SEQUENCES_BLOCK_SPLITTING: usize = 300;
-/// `ZSTD_MAX_NB_BLOCK_SPLITS`.
+/// `ZSTD_MAX_NB_BLOCK_SPLITS`. A 128 KiB block of 3-byte matches has
+/// enough sequences to reach it; the partition array has one more entry,
+/// for the block end.
 const MAX_NB_BLOCK_SPLITS: usize = 196;
 /// `ZSTD_MAX_HUF_HEADER_SIZE`: `hufDesBuffer`'s size.
 const MAX_HUF_HEADER_SIZE: usize = 128;
@@ -95,11 +97,12 @@ fn derive_chunk(ss: &SeqStore, start_idx: usize, end_idx: usize) -> SeqChunk {
             },
         );
     }
-    // Move the long length into the chunk's numbering if it is inside (or
-    // just past) it.
+    // Move the long length into the chunk's numbering if it is inside it
+    // (libzstd 1.6.0 also drops one at `end_idx`, the next chunk's first
+    // sequence: meta/zstd#5013).
     let (mut llt, mut llpos) = (full.long_length_type, full.long_length_pos);
     if llt != LongLengthType::None {
-        if (llpos as usize) < start_idx || (llpos as usize) > end_idx {
+        if (llpos as usize) < start_idx || (llpos as usize) >= end_idx {
             llt = LongLengthType::None;
         } else {
             llpos -= start_idx as u32;
@@ -426,7 +429,7 @@ impl FrameCompressor {
     /// the whole.
     fn derive_block_splits_helper(
         &mut self,
-        splits: &mut [u32; MAX_NB_BLOCK_SPLITS],
+        splits: &mut [u32; MAX_NB_BLOCK_SPLITS + 1],
         nb_splits: &mut usize,
         start_idx: usize,
         end_idx: usize,
@@ -448,6 +451,11 @@ impl FrameCompressor {
         };
         if first + second < original {
             self.derive_block_splits_helper(splits, nb_splits, start_idx, mid_idx);
+            // The left half may have used up the budget (libzstd 1.6.0,
+            // meta/zstd#4918).
+            if *nb_splits >= MAX_NB_BLOCK_SPLITS {
+                return;
+            }
             splits[*nb_splits] = mid_idx as u32;
             *nb_splits += 1;
             self.derive_block_splits_helper(splits, nb_splits, mid_idx, end_idx);
@@ -459,7 +467,7 @@ impl FrameCompressor {
     /// of splits.
     fn derive_block_splits(
         &mut self,
-        partitions: &mut [u32; MAX_NB_BLOCK_SPLITS],
+        partitions: &mut [u32; MAX_NB_BLOCK_SPLITS + 1],
         nb_seq: usize,
     ) -> usize {
         if nb_seq <= 4 {
@@ -467,6 +475,7 @@ impl FrameCompressor {
         }
         let mut nb_splits = 0;
         self.derive_block_splits_helper(partitions, &mut nb_splits, 0, nb_seq);
+        debug_assert!(nb_splits <= MAX_NB_BLOCK_SPLITS);
         partitions[nb_splits] = nb_seq as u32;
         nb_splits
     }
@@ -562,7 +571,7 @@ impl FrameCompressor {
         next_rep: &[u32; 3],
     ) -> Result<usize> {
         let block_size = block.len();
-        let mut partitions = [0u32; MAX_NB_BLOCK_SPLITS];
+        let mut partitions = [0u32; MAX_NB_BLOCK_SPLITS + 1]; // splits, then the block end
         let num_splits = self.derive_block_splits(&mut partitions, nb_seq);
 
         // Partitions emitted raw or RLE may invalidate the repcode history:
@@ -642,9 +651,8 @@ mod tests {
         assert_eq!(ss.long_length_pos, 2);
         let a = derive_chunk(&ss, 0, 2);
         assert_eq!((a.lit_start, a.lit_end), (0, 5));
-        // long length just past the chunk: kept (as in libzstd), not counted
-        assert_eq!(a.long_length_type, LongLengthType::LiteralLength);
-        assert_eq!(a.long_length_pos, 2);
+        // long length just past the chunk: dropped (libzstd 1.6.0)
+        assert_eq!(a.long_length_type, LongLengthType::None);
         assert_eq!(count_match_bytes(&ss, &a), 7);
         let b = derive_chunk(&ss, 2, 4);
         assert_eq!((b.lit_start, b.lit_end), (5, 5 + 70_007 + 9));
@@ -676,5 +684,126 @@ mod tests {
         assert_eq!(offs, [203, 103, 3]);
         assert_eq!(d, c);
         assert_eq!(c, [99, 100, 200]);
+    }
+
+    /// libzstd 1.6.0's `test_blockSplitter_longLengthBoundaries`
+    /// (meta/zstd#5013): a chunk keeps the long length only if it contains
+    /// it, and computing its codes writes nothing outside it.
+    #[test]
+    fn long_length_chunk_boundaries() {
+        // 4 sequences (offset 1, ll 4, ml 4), the long length at #2
+        for llt in [LongLengthType::LiteralLength, LongLengthType::MatchLength] {
+            let mut ss = store(&[(4, 4, 4); 4], 0);
+            ss.long_length_type = llt;
+            ss.long_length_pos = 2;
+            for start in 0..=4 {
+                for end in start..=4 {
+                    let ch = derive_chunk(&ss, start, end);
+                    if (start..end).contains(&2) {
+                        assert_eq!(ch.long_length_type, llt);
+                        assert_eq!(ch.long_length_pos as usize, 2 - start);
+                    } else {
+                        assert_eq!(ch.long_length_type, LongLengthType::None);
+                    }
+                    ss.ll_code[..5].fill(0xA5);
+                    ss.ml_code[..5].fill(0xA5);
+                    ss.of_code[..5].fill(0xA5);
+                    crate::enc::compress::chunk_to_codes(&mut ss, &ch);
+                    for i in 0..5 {
+                        let long = i == 2;
+                        let expected = if !(start..end).contains(&i) {
+                            (0xA5, 0xA5, 0xA5)
+                        } else if long && llt == LongLengthType::LiteralLength {
+                            (MAX_LL as u8, 1, 2)
+                        } else if long {
+                            (4, MAX_ML as u8, 2)
+                        } else {
+                            (4, 1, 2)
+                        };
+                        assert_eq!(
+                            (ss.ll_code[i], ss.ml_code[i], ss.of_code[i]),
+                            expected,
+                            "{llt:?} {start}..{end} at {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// libzstd 1.6.0's `test_blockSplitLimit` (meta/zstd#4918): 38,400
+    /// 3-byte matches in a 128,000-byte block, in groups of 150 with
+    /// distinct offset codes, make enough splits worthwhile to use up the
+    /// budget of 196. Before the fix the left recursion could fill the
+    /// partition array and the block end was written past it (a panic).
+    /// zstd-native has no sequence producer API, so the sequences are
+    /// stored directly.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "38,400 sequences at level 19: over 10 minutes; the splitter has no unsafe"
+    )]
+    fn split_limit() {
+        fn hash(mut x: u32) -> u32 {
+            x ^= x >> 16;
+            x = x.wrapping_mul(0x7feb_352d);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x846c_a68b);
+            x ^ (x >> 16)
+        }
+        const SRC_SIZE: usize = 128_000;
+        const NB_SEQ: usize = 38_400;
+        let src = alloc::vec![0u8; SRC_SIZE];
+        let mut fc = FrameCompressor::new(19, SRC_SIZE);
+        let mut next_rep = fc.rep;
+        let mut pos = 0;
+        for i in 0..NB_SEQ {
+            let code = 3 + hash((i / 150) as u32) % 10;
+            let off_base = crate::enc::seq_store::offset_to_offbase((1 << code) + (i % 4) as u32);
+            let ll = if i == 0 { 12_800 } else { 0 };
+            fc.ss.store_seq(&src, pos, ll, SRC_SIZE, off_base, 3);
+            update_rep(&mut next_rep, off_base, ll == 0);
+            pos += ll + 3;
+        }
+        assert_eq!(pos, SRC_SIZE);
+        assert_eq!(fc.ss.nb_seq, NB_SEQ);
+
+        // The splits alone, on a copy (the estimates update the entropy
+        // tables).
+        let mut probe = FrameCompressor::new(19, SRC_SIZE);
+        core::mem::swap(&mut probe.ss, &mut fc.ss);
+        let mut partitions = [0u32; MAX_NB_BLOCK_SPLITS + 1];
+        assert_eq!(
+            probe.derive_block_splits(&mut partitions, NB_SEQ),
+            MAX_NB_BLOCK_SPLITS
+        );
+        assert_eq!(partitions[MAX_NB_BLOCK_SPLITS], NB_SEQ as u32);
+        core::mem::swap(&mut probe.ss, &mut fc.ss);
+
+        // The whole block, in a frame: 197 blocks that decode to the input.
+        let mut frame = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, (17 - 10) << 3];
+        let hdr = frame.len();
+        frame.resize(hdr + SRC_SIZE + 1024, 0);
+        let c_size = fc
+            .split_block_internal(&mut frame[hdr..], &src, 1, NB_SEQ, &next_rep)
+            .unwrap();
+        frame.truncate(hdr + c_size);
+        let (mut p, mut nb_blocks) = (hdr, 0);
+        loop {
+            let bh = u32::from_le_bytes([frame[p], frame[p + 1], frame[p + 2], 0]);
+            p += BLOCK_HEADER_SIZE;
+            p += if (bh >> 1) & 3 == 1 {
+                1
+            } else {
+                (bh >> 3) as usize
+            };
+            nb_blocks += 1;
+            if bh & 1 != 0 {
+                break;
+            }
+        }
+        assert_eq!(p, frame.len());
+        assert_eq!(nb_blocks, MAX_NB_BLOCK_SPLITS + 1);
+        assert_eq!(crate::decompress(&frame).unwrap(), src);
     }
 }
