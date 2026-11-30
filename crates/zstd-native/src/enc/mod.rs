@@ -294,8 +294,9 @@ impl Compressor {
     /// On 32-bit targets, large jobs and many workers can need more memory
     /// than the address space has: libzstd's round buffer of the input is
     /// `workers + 3` jobs (`+ 2` without overlap; at least the window plus
-    /// the slack jobs with long distance matching), so level 22's 512 MiB jobs, or a 512 MiB job size, need
-    /// 2 GiB with one worker. Compressing a frame then fails with
+    /// the slack jobs with long distance matching), so with level 22's
+    /// 256 MiB jobs (the largest there) it reaches 2 GiB from 5 workers on.
+    /// Compressing a frame then fails with
     /// [`Error::MemoryAllocation`](crate::Error::MemoryAllocation), as
     /// libzstd fails to allocate it (`memory_allocation`).
     #[cfg(feature = "std")]
@@ -311,7 +312,7 @@ impl Compressor {
 
     /// Sets the job size of multithreaded compression (libzstd's
     /// `ZSTD_c_jobSize`: 0 is automatic, other sizes are raised to 512 KiB
-    /// and lowered to 1 GiB, 512 MiB on 32-bit targets). For tests.
+    /// and lowered to 1 GiB, 256 MiB on 32-bit targets). For tests.
     #[cfg(feature = "std")]
     #[doc(hidden)]
     pub fn set_job_size(&mut self, size: usize) {

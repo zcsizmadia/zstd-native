@@ -1091,25 +1091,27 @@ fn abandoned_frames() {
 // libzstd's level-22 multithreaded context (round buffer of window + jobs)
 // does not fit a 32-bit address space: "Allocation error : not enough
 // memory". Both encoders fail there (the 32-bit version of this test below).
-#[cfg(target_pointer_width = "64")]
 #[test]
 fn level22_automatic_ldm() {
     // level 22 with an unknown size: 128 MiB window, LDM on by itself, the
-    // default job size (512 MiB) and overlap (the whole 128 MiB window)
+    // default job size (512 MiB, 256 MiB on 32-bit targets since libzstd
+    // 1.6.0: a 1.25 GiB round buffer there) and overlap (the whole 128 MiB
+    // window)
     let data = input(1_200_000, MB, 14);
     let f = Frame::streamed(Params::new(22, 2, 0, 0), data.len(), 300_000, 0);
     check("level 22", std::slice::from_ref(&f), &data, Dict::None);
 }
 
-// On 32-bit targets the same frame fails in both: libzstd's round buffer
-// (max(window, 2 jobs) + 3 jobs of slack = 2.5 GiB) can't be allocated
-// (`memory_allocation`), and zstd-native returns
-// `Error::MemoryAllocation` before allocating anything.
+// On 32-bit targets, with 64 workers (the most there) the same frame fails
+// in both: the round buffer (64 jobs of 256 MiB + 3 of slack, 16.75 GiB)
+// doesn't fit `size_t`. libzstd 1.6.0 computes it in 64 bits and returns
+// `memory_allocation` (1.5.7 wrapped around, meta/zstd#4946); zstd-native
+// returns `Error::MemoryAllocation` before allocating anything.
 #[cfg(target_pointer_width = "32")]
 #[test]
-fn level22_automatic_ldm() {
+fn level22_automatic_ldm_too_many_workers() {
     let data = input(1_200_000, MB, 14);
-    let p = Params::new(22, 2, 0, 0);
+    let p = Params::new(22, 64, 0, 0);
     let mut out = vec![0u8; 1 << 16];
 
     let mut c = c_context(Dict::None);
