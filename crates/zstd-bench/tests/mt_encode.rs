@@ -865,6 +865,40 @@ fn end_then_more(
     (out, waiting)
 }
 
+/// The reference for `end_then_more`: `a` as in it (`Continue`, then an
+/// `End` into `out_size` bytes until the frame is out), then `b` with `End`
+/// as a frame of its own, never overlapping the first one's end flush.
+fn one_after_the_other(step: &mut Step<'_>, a: &[u8], b: &[u8], out_size: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut out = Vec::new();
+    for piece in a.chunks(100_000) {
+        let mut pos = 0;
+        while pos < piece.len() {
+            let (r, w, _) = step(&piece[pos..], &mut buf, EndOp::Continue);
+            pos += r;
+            out.extend_from_slice(&buf[..w]);
+        }
+    }
+    let buf = &mut buf[..out_size];
+    loop {
+        let (_, w, done) = step(&[], buf, EndOp::End);
+        out.extend_from_slice(&buf[..w]);
+        if done {
+            break;
+        }
+    }
+    let mut pos = 0;
+    loop {
+        let (r, w, done) = step(&b[pos..], buf, EndOp::End);
+        pos += r;
+        out.extend_from_slice(&buf[..w]);
+        if pos == b.len() && done {
+            break;
+        }
+    }
+    out
+}
+
 /// A libzstd context called directly, without zstd-safe: zstd-safe (8.3)
 /// refuses input given during the end flush of a multithreaded frame
 /// itself (libzstd up to 1.5.7 could hand it to a worker as a job after the
@@ -963,12 +997,17 @@ fn input_during_end_flush() {
         let mut n = StreamEncoder::new(3);
         set_native(&mut n, &p);
         n.set_pledged_src_size(pledge).unwrap();
-        let (want, waiting_c) = end_then_more(
+        // libzstd gets the two frames one after the other: given `b` during
+        // the end flush, 1.6.0 still adds it to the first frame when the
+        // workers haven't taken its last job yet (a race on loaded
+        // machines, also seen as srcSize_wrong with a pledged size).
+        // zstd-native gets the overlapping calls and must write the same
+        // bytes, whatever the timing.
+        let want = one_after_the_other(
             &mut |src: &[u8], buf: &mut [u8], op: EndOp| c.compress(src, buf, op),
             a,
             b,
             out_size,
-            &format!("{what} libzstd"),
         );
         let (got, waiting_n) = end_then_more(
             &mut |src: &[u8], buf: &mut [u8], op: EndOp| {
@@ -981,10 +1020,7 @@ fn input_during_end_flush() {
             &what,
         );
         if out_size < 1 << 20 {
-            assert!(
-                waiting_c > 0 && waiting_n > 0,
-                "{what}: end flush in one call"
-            );
+            assert!(waiting_n > 0, "{what}: end flush in one call");
         }
         compare(&what, &got, &want);
         let mut d = zstd_native::Decompressor::new();
@@ -1015,12 +1051,11 @@ fn input_during_end_flush() {
     assert!(n.compress(&[], &mut buf, EndOp::End).unwrap().remaining > 0);
     // libzstd returns stage_wrong only once the frame's last job is created
     // (`frameEnded`, zstdmt_compress.c:1886); while the workers are still
-    // busy it isn't, and the call succeeds without taking input. That
-    // depends on timing, so only the error code is checked. zstd-native
-    // always rejects it (stricter on a misuse).
-    match c.try_compress(&b[..10], &mut buf, EndOp::Continue) {
-        Err(e) => assert_eq!(e, 60, "stage_wrong"),
-        Ok((read, _, _)) => assert_eq!(read, 0, "input taken during the end flush"),
+    // busy it isn't, and the call succeeds (it may even take the input into
+    // the frame being ended). That depends on timing, so only the error
+    // code is checked. zstd-native always rejects it (stricter on a misuse).
+    if let Err(e) = c.try_compress(&b[..10], &mut buf, EndOp::Continue) {
+        assert_eq!(e, 60, "stage_wrong");
     }
     assert_eq!(
         n.compress(&b[..10], &mut buf, EndOp::Continue),
