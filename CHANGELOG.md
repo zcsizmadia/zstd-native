@@ -9,6 +9,13 @@ section.
 
 ## [Unreleased]
 
+### Changed
+- **Double-symbol Huffman literals:** once the first of the four streams
+  runs out of room in the fast loop, the others keep decoding interleaved
+  (three, then two, then one stream) instead of one at a time, and the
+  last bytes use the double-symbol table. Literals whose quarters differ
+  in entropy decode faster: mr at level 1 4% fewer cycles (#111).
+
 ## [0.1.2+zstd.1.5.7]
 
 Speed, and two fixes in streaming decompression from an independent code

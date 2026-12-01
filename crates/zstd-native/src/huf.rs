@@ -583,7 +583,7 @@ impl HufRef<'_> {
 }
 
 /// Four-stream literals; `x2` selects the double-symbol fast loop (when the
-/// table allows it). Stream tails always use the single-symbol table.
+/// table allows it), and the double-symbol tails after it.
 pub(crate) fn decode_4x(
     out: &mut [u8],
     src: &[u8],
@@ -645,13 +645,24 @@ pub(crate) fn decode_4x(
             resume[s] = Some((st.ip[s] - starts[s], st.bits[s].trailing_zeros()));
         }
     }
+    // The tails with the double-symbol table when it's built (libzstd's
+    // `HUF_decodeStreamX2`): the streams end unevenly, so hundreds of
+    // symbols per stream can be left after the fast loop.
+    let dt2 = match &t {
+        HufRef::Own(t) => (x2 && t.x2_ready).then_some(&t.dt2),
+        HufRef::Shared(_, dt2) => dt2.filter(|_| x2),
+    };
     for s in 0..4 {
         let stream = &src[starts[s]..starts[s] + lens[s]];
         let mut br = match resume[s] {
             Some((pos, consumed)) => BitReader::from_parts(stream, pos, consumed),
             None => BitReader::new(stream)?,
         };
-        decode_stream(&mut out[op[s]..seg_ends[s]], &mut br, t.get());
+        let tail = &mut out[op[s]..seg_ends[s]];
+        match dt2 {
+            Some(dt2) => decode_stream_x2(tail, &mut br, t.get(), dt2),
+            None => decode_stream(tail, &mut br, t.get()),
+        }
         if !br.is_end() {
             return Err(Error::Corrupted);
         }
@@ -814,21 +825,26 @@ fn fast_loop_x2_dispatch(
     cpu: Features,
 ) {
     #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
-    if cpu.huf_asm {
-        fast_loop_asm(st, out, src, starts, Some(seg_ends), dt2.as_ptr().cast());
-        return;
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
     if cpu.bmi2 {
+        if cpu.huf_asm {
+            fast_loop_asm(st, out, src, starts, Some(seg_ends), dt2.as_ptr().cast());
+        } else {
+            #[allow(unsafe_code)]
+            // SAFETY: the caller detected BMI2 (and BMI1/LZCNT) on this CPU.
+            unsafe {
+                fast_loop_x2_bmi2(st, out, src, starts, seg_ends, dt2)
+            };
+        }
         #[allow(unsafe_code)]
-        // SAFETY: the caller detected BMI2 (and BMI1/LZCNT) on this CPU.
+        // SAFETY: as above (`huf_asm` implies `bmi2`).
         unsafe {
-            fast_loop_x2_bmi2(st, out, src, starts, seg_ends, dt2)
+            x2_narrow_bmi2(st, out, src, starts, seg_ends, dt2)
         };
         return;
     }
     let _ = cpu;
     fast_loop_x2(st, out, src, starts, seg_ends, dt2);
+    x2_narrow(st, out, src, starts, seg_ends, dt2);
 }
 
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
@@ -944,6 +960,141 @@ fn fast_loop_x2_body(
     st.ip = [ip0, ip1, ip2, ip3];
     st.op = [op0, op1, op2, op3];
     st.bits = [b0, b1, b2, b3];
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+#[target_feature(enable = "bmi1,bmi2,lzcnt")]
+fn x2_narrow_bmi2(
+    st: &mut FastState,
+    out: &mut [u8],
+    src: &[u8],
+    starts: &[usize; 4],
+    seg_ends: &[usize; 4],
+    dt2: &[u32; 1 << FAST_TABLELOG],
+) {
+    x2_narrow_body(st, out, src, starts, seg_ends, dt2);
+}
+
+#[inline(never)]
+fn x2_narrow(
+    st: &mut FastState,
+    out: &mut [u8],
+    src: &[u8],
+    starts: &[usize; 4],
+    seg_ends: &[usize; 4],
+    dt2: &[u32; 1 << FAST_TABLELOG],
+) {
+    x2_narrow_body(st, out, src, starts, seg_ends, dt2);
+}
+
+/// After the four-stream double-symbol loop: the streams produce 1 or 2
+/// symbols per lookup at their own rates, so when the first one runs out
+/// of room the others can be far from their ends (2-10% of a segment on
+/// Silesia). Rather than decoding those tails one stream at a time (a
+/// chain of dependent lookups), keep interleaving the streams that still
+/// have room for a whole iteration: three, then two, then one. A function
+/// of its own: inlined into the four-stream loop's, it took registers
+/// there (spills, 2% slower on incompressible literals).
+#[inline(always)]
+fn x2_narrow_body(
+    st: &mut FastState,
+    out: &mut [u8],
+    src: &[u8],
+    starts: &[usize; 4],
+    seg_ends: &[usize; 4],
+    dt2: &[u32; 1 << FAST_TABLELOG],
+) {
+    let srcp = src.as_ptr();
+    let outp = out.as_mut_ptr();
+    let dtp = dt2.as_ptr();
+    debug_assert!(seg_ends[3] <= out.len());
+    let room = |st: &FastState, s: usize| st.ip[s] - starts[s] >= 7 && seg_ends[s] - st.op[s] >= 10;
+    loop {
+        let mut ids = [0usize; 4];
+        let mut n = 0;
+        for s in 0..4 {
+            if room(st, s) {
+                ids[n] = s;
+                n += 1;
+            }
+        }
+        match n {
+            3 => x2_ways(
+                st,
+                [ids[0], ids[1], ids[2]],
+                srcp,
+                outp,
+                dtp,
+                starts,
+                seg_ends,
+            ),
+            2 => x2_ways(st, [ids[0], ids[1]], srcp, outp, dtp, starts, seg_ends),
+            1 => x2_ways(st, [ids[0]], srcp, outp, dtp, starts, seg_ends),
+            // 4 is impossible: the loop above ran until one stream had no
+            // room left.
+            _ => break,
+        }
+    }
+}
+
+/// The double-symbol loop of [`fast_loop_x2_body`] on the `N` streams
+/// `ids` of `st`, while each of them has room for a whole iteration.
+/// Returns with at least one of them without room.
+#[inline(always)]
+#[allow(unsafe_code)]
+fn x2_ways<const N: usize>(
+    st: &mut FastState,
+    ids: [usize; N],
+    srcp: *const u8,
+    outp: *mut u8,
+    dtp: *const u32,
+    starts: &[usize; 4],
+    seg_ends: &[usize; 4],
+) {
+    let mut ip = ids.map(|s| st.ip[s]);
+    let mut op = ids.map(|s| st.op[s]);
+    let mut b = ids.map(|s| st.bits[s]);
+    let start = ids.map(|s| starts[s]);
+    let end = ids.map(|s| seg_ends[s]);
+    loop {
+        let mut iters = usize::MAX;
+        for k in 0..N {
+            debug_assert!(ip[k] >= start[k] && op[k] <= end[k]);
+            iters = iters.min((ip[k] - start[k]) / 7).min((end[k] - op[k]) / 10);
+        }
+        if iters == 0 {
+            break;
+        }
+        // SAFETY: as in `fast_loop_x2_body`: `iters` bounds every access
+        // of each stream (at most 10 output bytes, inside its segment, and
+        // 7 input bytes, not before its start, per iteration); `dt2`
+        // indexes are `bits >> 53` < 2048.
+        unsafe {
+            for _ in 0..iters {
+                for _ in 0..5 {
+                    for k in 0..N {
+                        let e = *dtp.add((b[k] >> 53) as usize);
+                        outp.add(op[k])
+                            .cast::<u16>()
+                            .write_unaligned((e as u16).to_le());
+                        b[k] <<= (e >> 16) & 0x3F;
+                        op[k] += (e >> 24) as usize;
+                    }
+                }
+                for k in 0..N {
+                    let ctz = b[k].trailing_zeros();
+                    ip[k] -= (ctz >> 3) as usize;
+                    b[k] = (u64::from_le(srcp.add(ip[k]).cast::<u64>().read_unaligned()) | 1)
+                        << (ctz & 7);
+                }
+            }
+        }
+    }
+    for (k, &s) in ids.iter().enumerate() {
+        st.ip[s] = ip[k];
+        st.op[s] = op[k];
+        st.bits[s] = b[k];
+    }
 }
 
 /// Drives the `asm!` loops (libzstd's `huf_decompress_amd64.S`): computes
