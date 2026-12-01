@@ -40,38 +40,43 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
   decoder). Machines, methods and per-file tables are in
   [BENCHMARK.md](BENCHMARK.md):
 
-  | zstd-native speed (1.25x = 25% faster) | vs C libzstd 1.5.7 | vs [structured-zstd](https://crates.io/crates/structured-zstd) 0.2.6 |
+  | zstd-native speed (1.25x = 25% faster) | vs C libzstd 1.6.0 | vs [structured-zstd](https://crates.io/crates/structured-zstd) 0.4.3 |
   |---|---:|---:|
-  | Compression, level 1 | 1.07x | 1.11x |
-  | Compression, level 3 (default) | 1.07x | 1.37x |
-  | Compression, level 9 | 1.19x | 1.37x |
-  | Compression, level 19 | 1.41x | 1.18x |
-  | Decompression (frames of levels 1-19) | 1.08-1.12x | 1.21-1.30x |
-  | Compression, 16 threads (levels 1-19) | 1.11-1.34x | no multithreading |
+  | Compression, level 1 | 1.09x | 1.10x |
+  | Compression, level 3 (default) | 1.06x | 1.05x |
+  | Compression, level 9 | 1.20x | 1.14x |
+  | Compression, level 19 | 1.40x | 1.14x |
+  | Decompression (frames of levels 1-19) | 1.01-1.02x | 1.06-1.08x |
+  | Compression, 16 threads (levels 1-19) | 1.10-1.54x | no multithreading |
 
-  zstd-native is faster than libzstd and structured-zstd on every Silesia
-  file, level and direction. structured-zstd is the fastest other
-  pure-Rust zstd, and its compressed output differs from libzstd's.
-  [ruzstd](https://crates.io/crates/ruzstd) decompresses 3-7x slower than
-  zstd-native.
+  zstd-native compresses faster than libzstd 1.6.0 and structured-zstd
+  on every Silesia file and level. Decompression is close to libzstd
+  1.6.0, which decodes 7-11% faster than 1.5.7: xml is 0.99-1.00x at
+  levels 3-19, and a few other cells are within noise of 1.00x
+  ([#111](https://github.com/zcsizmadia/zstd-native/issues/111)).
+  structured-zstd, the fastest other pure-Rust zstd, decodes sao and
+  x-ray up to 6% faster than zstd-native; its compressed output differs
+  from libzstd's. [ruzstd](https://crates.io/crates/ruzstd) decompresses
+  3-7x slower than zstd-native.
 
-  Against every C libzstd 1.5.7 build, including upstream's own gcc and
+  Against every C libzstd 1.6.0 build, including upstream's own gcc and
   clang builds and `-march=native`:
-  - **Decompression:** zstd-native is 1.05-1.09x faster at levels 1-19.
-  - **Compression:** it is 1.07-1.26x faster at levels 5-15 and 1.15x or
-    more at level 19. At levels 1-4 it is 1.06-1.08x faster than the
-    `zstd` crate's build.
-  - **Multithreaded:** it is 1.11-1.34x faster with 16 workers, one-shot
+  - **Decompression:** zstd-native is 1.01-1.10x faster at levels 1-19
+    (geomean by build; the `zstd` crate's build is the closest).
+  - **Compression:** it is 1.08-1.25x faster at levels 5-15. Against the
+    `zstd` crate's build, it is 1.06-1.09x faster at levels 1-4 and 1.40x
+    at level 19.
+  - **Multithreaded:** it is 1.10-1.54x faster with 16 workers, one-shot
     or streaming.
   - **Small frames, flushes, dictionaries** (against the `zstd` crate):
-    1.03-1.08x at levels 1-4 and 1.24-1.38x at level 19 (geomeans).
+    1.04-1.07x at levels 1-4 and 1.25-1.38x at level 19 (geomeans).
     Raw xml in 4 and 16 KiB dictionary frames is 0.98-1.00x at levels
-    1-4. Streaming decompression is
-    1.11-1.12x, and `read_to_end` 1.25-1.40x. Decoding 4 KiB frames with
-    a dictionary is 1.00-1.08x warm, 1.29-1.39x right after switching
-    dictionaries and 1.08-1.13x with a new decompressor against
+    1-4. Streaming decompression is 1.01-1.03x, and `read_to_end`
+    1.18-2.10x. Decoding 4 KiB frames with a dictionary is 0.92-1.01x
+    warm (libzstd 1.6.0 is faster at level 19), 1.29-1.40x right after
+    switching dictionaries and 1.08-1.13x with a new decompressor against
     libzstd's reused one. Parsing a new dictionary for every frame is
-    0.97-1.05x.
+    0.97-1.03x.
 
   Ports in other languages (Go, C#, Java, JavaScript) are slower at every
   level. They were measured once, as recorded in
