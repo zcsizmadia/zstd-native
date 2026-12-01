@@ -200,7 +200,7 @@ const ENCODER_BUF_SIZE: usize = crate::compress_bound(128 << 10) + 3 + 4;
 
 /// Compresses into a writer (`std::io::Write`), like the `zstd` crate's
 /// `Encoder`: one zstd frame, ended by [`finish`](Encoder::finish). The
-/// output is byte-identical to libzstd 1.5.7's streaming compressor's
+/// output is byte-identical to libzstd 1.6.0's streaming compressor's
 /// (`ZSTD_compressStream2`) for the same level, writes and flushes.
 ///
 /// ```

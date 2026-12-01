@@ -1,6 +1,6 @@
 # zstd-native
 
-**Zstandard (libzstd 1.5.7), rewritten in Rust:** the same compressed bytes
+**Zstandard (libzstd 1.6.0), rewritten in Rust:** the same compressed bytes
 as libzstd at every level, the same strictness on bad input, at or above
 libzstd's speed, without the C, the build scripts or the memory-safety
 risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
@@ -16,7 +16,7 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
 
 > **Status:** 0.1, the first release. Decompression and compression are
 > complete and heavily tested; the encoder output is byte-identical to
-> libzstd 1.5.7 for the same parameters. The API may still change before
+> libzstd 1.6.0 for the same parameters. The API may still change before
 > 1.0 (see [Versioning](#versioning)). See the
 > [roadmap](docs/PROPOSAL.md) and the
 > [issues](https://github.com/zcsizmadia/zstd-native/issues).
@@ -87,7 +87,7 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
 
 ```toml
 [dependencies]
-zstd-native = "0.1"
+zstd-native = "0.2"
 ```
 
 The full API reference is on [docs.rs](https://docs.rs/zstd-native);
@@ -165,7 +165,7 @@ and `ZSTD_compressStream2`.
 ### Byte identity
 
 For the same input and parameters, zstd-native writes the same bytes as
-libzstd 1.5.7. That holds one-shot and streaming, for every write and
+libzstd 1.6.0. That holds one-shot and streaming, for every write and
 flush pattern, and covers:
 
 - every level from the negative ones to 22 and every strategy, with
@@ -185,7 +185,7 @@ it matches.
 ### Untrusted input
 
 Corrupt input returns an `Error` and never panics. zstd-native is never
-more lenient than libzstd: anything it accepts, libzstd 1.5.7 accepts
+more lenient than libzstd: anything it accepts, libzstd 1.6.0 accepts
 with the same output. Where libzstd's own decoders disagree, it follows
 the stricter one. Streaming decompression refuses frames that need a
 window over 2^27 bytes (128 MiB), libzstd's default; `set_window_log_max`
@@ -203,15 +203,15 @@ changes the limit.
 | Streaming: `std::io::Read` / `Write`, push API without `std` | yes | yes |
 | `no_std` + `alloc` | yes | yes |
 | Prefix dictionaries (`refPrefix`) | yes, as a raw-content `Dictionary` | not yet |
-| Legacy formats (zstd 0.x) | no | no |
+| Legacy formats (zstd 0.x) | no (libzstd 1.6.0 also rejects them by default) | no |
 
 ## How it's tested
 
-The ports follow libzstd 1.5.7's sources, kept read-only in `third_party/zstd`.
+The ports follow libzstd 1.6.0's sources, kept read-only in `third_party/zstd`.
 
 | Layer | What it checks |
 |---|---|
-| **Encoder byte identity** | Compressed output is compared byte for byte with C libzstd 1.5.7 on every dataset and size edge. It covers every level and strategy, streaming with flushes and pledged sizes, reused contexts, dictionaries (loaded and prepared), long distance matching and multithreading. Every frame must decode with both libraries. |
+| **Encoder byte identity** | Compressed output is compared byte for byte with C libzstd 1.6.0 on every dataset and size edge. It covers every level and strategy, streaming with flushes and pledged sizes, reused contexts, dictionaries (loaded and prepared), long distance matching and multithreading. Every frame must decode with both libraries. |
 | **Differential decoding** | Everything libzstd produces at levels -5 to 22, with long distance matching, dictionaries, checksums and every block-size edge, must decode to identical bytes. That holds through every API: one-shot, streaming with 1-byte buffers, and `io::Read`. |
 | **Corruption** | Hundreds of thousands of mutated frames (bit flips, truncation, header damage), with debug assertions on. Each must return an error or the same output as libzstd, never panic, and never be accepted when libzstd rejects it. |
 | **Fuzzing** | cargo-fuzz with libFuzzer, differential against libzstd. Four targets: arbitrary bytes into every decoder, streaming with arbitrary piece sizes and dictionaries, libzstd's output with arbitrary parameters, and arbitrary data and parameters through the encoder. They run on every push and PR and nightly. Before the release they ran for 3 hours on 56 cores, under AddressSanitizer and with the portable fallbacks. |
@@ -235,14 +235,14 @@ pinned by SHA and tokens are read-only.
 ## Versioning
 
 The crate follows SemVer for its own API. The build metadata names the
-libzstd release whose output and behaviour it matches: `0.1.0+zstd.1.5.7`
-is release 0.1.0, compatible with libzstd 1.5.7. Depend on it as
-`zstd-native = "0.1"`; Cargo ignores the metadata.
+libzstd release whose output and behaviour it matches: `0.2.0+zstd.1.6.0`
+is release 0.2.0, compatible with libzstd 1.6.0. Depend on it as
+`zstd-native = "0.2"`; Cargo ignores the metadata.
 
-Before 1.0, a minor release (0.2) may break code, and a patch release
-(0.1.1) adds API or fixes bugs. Following a new libzstd release that
+Before 1.0, a minor release (0.3) may break code, and a patch release
+(0.2.1) adds API or fixes bugs. Following a new libzstd release that
 changes the compressed output is at least a minor release, with new
-metadata (for example `0.2.0+zstd.1.5.8`), never a patch. The minimum
+metadata (for example `0.3.0+zstd.1.6.1`), never a patch. The minimum
 Rust version (1.89) is raised only in minor releases. Git tags are
 `vX.Y.Z`.
 
@@ -256,7 +256,7 @@ cargo bench -p zstd-bench --bench decode                          # vs libzstd, 
 cargo +nightly fuzz run decode                                    # in fuzz/
 ```
 
-`third_party/zstd` is the libzstd 1.5.7 source, the reference for
+`third_party/zstd` is the libzstd 1.6.0 source, the reference for
 porting. It is never compiled into this crate. C libzstd (the `zstd`
 crate) is used only by the benchmark and fuzz crates. Design notes and
 the roadmap are in [docs/PROPOSAL.md](docs/PROPOSAL.md).

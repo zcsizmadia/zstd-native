@@ -2,7 +2,7 @@ name: Release
 
 # Publishes zstd-native to crates.io when a vX.Y.Z tag is pushed. The tag
 # must match the crate version without its build metadata
-# (0.1.0+zstd.1.5.7 -> v0.1.0).
+# (0.2.0+zstd.1.6.0 -> v0.2.0).
 #
 # Publishing uses crates.io trusted publishing: a short-lived token from
 # GitHub's OIDC identity, no stored secret. It must be set up once on

@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "zstd-native"
-version = "0.1.2+zstd.1.5.7"
+version = "0.2.0+zstd.1.6.0"
 
 [[package]]
 name = "zstd-native-fuzz"
