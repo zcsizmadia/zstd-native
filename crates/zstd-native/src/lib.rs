@@ -1,5 +1,5 @@
 //! Pure Rust Zstandard (zstd, RFC 8878) decompression and compression,
-//! built to match or beat C libzstd 1.5.7 in speed. No C code, `no_std` +
+//! built to match or beat C libzstd 1.6.0 in speed. No C code, `no_std` +
 //! `alloc` capable.
 //!
 //! # One-shot
@@ -33,7 +33,7 @@
 //! # Compression
 //!
 //! [`compress`] (and [`Compressor`], [`compress_to_slice`]) produce the
-//! same bytes as libzstd 1.5.7 at every level. [`Encoder`] compresses into
+//! same bytes as libzstd 1.6.0 at every level. [`Encoder`] compresses into
 //! any `std::io::Write`; [`StreamEncoder`] is the push API underneath
 //! (libzstd's `ZSTD_compressStream2`, byte-identical for the same calls).
 //! All of them take dictionaries too ([`compress_with_dictionary`],

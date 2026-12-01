@@ -111,7 +111,7 @@ enum Stage {
 /// A streaming compressor (libzstd's `ZSTD_CStream` with
 /// `ZSTD_compressStream2`): feed it input in any pieces, get output in any
 /// pieces, frame after frame. The output is byte-identical to libzstd
-/// 1.5.7's for the same level, input, operations and output buffer sizes
+/// 1.6.0's for the same level, input, operations and output buffer sizes
 /// (see [`compress`](StreamEncoder::compress)). No `std` needed;
 /// [`Encoder`](crate::Encoder) wraps it as a `std::io::Write`.
 ///

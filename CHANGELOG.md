@@ -3,18 +3,80 @@
 All notable changes to zstd-native. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate
 follows [Semantic Versioning](https://semver.org/) for its own API, with the
-libzstd release it matches as build metadata (`0.1.0+zstd.1.5.7`). Before
+libzstd release it matches as build metadata (`0.2.0+zstd.1.6.0`). Before
 1.0, a minor version may change the API; see the README's Versioning
 section.
 
 ## [Unreleased]
 
+## [0.2.0+zstd.1.6.0]
+
+Follows libzstd 1.6.0 (2026-11-23), the release with CVE-2026-124851:
+zstd-native now matches 1.6.0's compressed output and behaviour, and its
+tests compare against C libzstd 1.6.0. No API change. This is a minor
+release because the compressed bytes change in some configurations (see
+below) and decoding and dictionary loading are stricter, so `^0.1` users
+don't get them silently (see the README's Versioning section). zstd-native
+had none of 1.6.0's memory-safety bugs; the fixes below are behaviour
+differences and panics. Tracking issue #102.
+
 ### Changed
+- **Compressed output follows libzstd 1.6.0** (byte-identical with it, no
+  longer with 1.5.7) in three cases; everything else is unchanged:
+  - **Long distance matching:** the gear hash reset now stores its hash
+    (meta/zstd#5010). Every LDM frame changes: forced LDM, multithreaded
+    LDM, and level 22 above 64 MiB or with an unknown size.
+  - **Hand-made zstd-format dictionaries at levels 16-22:** the
+    dictionary's literal and match length tables are built over the
+    whole alphabet, and the optimal parser's statistics come from a
+    defined bit cost (meta/zstd#4978). Dictionaries made by zstd's
+    trainer are unaffected.
+  - **Multithreaded compression on 32-bit targets:** jobs are at most
+    256 MiB (job log 28), as in libzstd 1.6.0 (meta/zstd#4946, #4948), so
+    level 22 with workers fits the address space.
+- **Multithreaded streaming:** input given while a frame's end is being
+  flushed is left for the next frame instead of failing with
+  `StageWrong` (meta/zstd#4931). `Continue` during the end flush still
+  fails.
 - **Double-symbol Huffman literals:** once the first of the four streams
   runs out of room in the fast loop, the others keep decoding interleaved
   (three, then two, then one stream) instead of one at a time, and the
   last bytes use the double-symbol table. Literals whose quarters differ
-  in entropy decode faster: mr at level 1 4% fewer cycles (#111).
+  in entropy decode faster: mr at level 1 4% fewer cycles (#111, #113).
+- **Speed against libzstd 1.6.0:** libzstd 1.6.0 decodes 7-11% faster
+  than 1.5.7 (meta/zstd#4771). zstd-native decompresses 1.01-1.02x as
+  fast as 1.6.0 (geomean over Silesia, levels 1-19), down from
+  1.08-1.12x against 1.5.7; xml at levels 3-19 is up to 1% slower than
+  1.6.0, and with one warm dictionary 4 KiB frames at level 19 decode
+  7-8% slower (#111 stays open for decompression). Compression is
+  unchanged: 1.06-1.40x libzstd 1.6.0 at levels 1-19. See BENCHMARK.md
+  (#115).
+
+### Fixed
+- **Decoder, one-shot:** raw and RLE blocks larger than
+  `Block_Maximum_Size` (min(window, 128 KiB)) are rejected as
+  `Corrupted`, as libzstd 1.6.0 and the format specification (0.4.5) do;
+  the streaming decoder already rejected them (#103, #107).
+- **Decoder, streaming:** once a window of a frame's output precedes a
+  block, the dictionary is out of reach, as in libzstd 1.6.0's streaming
+  decoder (meta/zstd#5023); `StreamDecoder` accepted matches into it
+  until the window buffer wrapped. The one-shot `Decompressor` keeps the
+  whole dictionary, like libzstd's (#106, #112).
+- **Decoder:** the bytes after the literals in the literal buffer are
+  zeroed (libzstd 1.6.0, meta/zstd#5023). They held an earlier frame's
+  literals, which the fast literal copy could leave in the caller's
+  buffer past the returned length (initialized bytes, no undefined
+  behaviour), also across calls of the per-thread cached decoder
+  (#106, #112).
+- **Encoder:** a zstd-format dictionary whose repcodes point beyond the
+  content a prepared dictionary keeps (its last 16 MiB at levels 1-4)
+  is rejected with `InvalidDictionary`, as in libzstd 1.6.0
+  (meta/zstd#4915). It panicked at levels 1-2 (an `assert!` in the
+  dictionary match loops) and produced output elsewhere (#104, #108).
+- **Encoder:** the block splitter (levels 16-22) could write past its
+  partition array at exactly 196 splits, a panic; the array has room for
+  the block end now (meta/zstd#4918). Reaching it took about 30,000
+  sequences in one block. Output is unchanged (#105, #109).
 
 ## [0.1.2+zstd.1.5.7]
 
@@ -154,7 +216,8 @@ compressed input.
   - MSRV 1.89
   - fuzzing, Miri, cargo-deny and OpenSSF Scorecard
 
-[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.2.0...HEAD
+[0.2.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.2.0
 [0.1.2+zstd.1.5.7]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.1.2
 [0.1.1+zstd.1.5.7]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.1.1
 [0.1.0+zstd.1.5.7]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.1.0

@@ -6,12 +6,12 @@ Sibling project of [xz-native](https://github.com/zcsizmadia/xz-native).
 
 In priority order:
 
-1. **Performance.** On par with or faster than C libzstd 1.5.7 (built as
+1. **Performance.** On par with or faster than C libzstd 1.6.0 (built as
    distributions build it: `-O3`, run-time BMI2 dispatch, the x86-64 asm
    Huffman decoder), and so faster than every Rust zstd crate. Measured
    continuously against libzstd, ruzstd and structured-zstd.
 2. **Pure Rust.** No C in the library, `no_std` + `alloc`.
-3. **Compatibility with libzstd 1.5.7.** Everything libzstd produces
+3. **Compatibility with libzstd 1.6.0.** Everything libzstd produces
    decodes to the same bytes; corrupt input is rejected (never a panic).
    zstd-native may be stricter than libzstd, never more lenient.
 4. **Full testing.** Differential tests against libzstd, corruption tests
@@ -220,7 +220,7 @@ numeric binary, random; add Silesia with `ZSTD_BENCH_CORPUS`.
 
 `fuzz/` holds cargo-fuzz targets (libFuzzer, nightly only; its own
 workspace, so the stable CI only checks that it compiles). Every target
-compares zstd-native with C libzstd 1.5.7 (the `zstd` crate), and each
+compares zstd-native with C libzstd 1.6.0 (the `zstd` crate), and each
 input picks its parameters with `arbitrary`:
 
 | Target | Input | Checks |

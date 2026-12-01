@@ -1,19 +1,19 @@
 # zstd-native
 
-Pure Rust Zstandard (zstd) library, compatible with libzstd 1.5.7. Sibling
+Pure Rust Zstandard (zstd) library, compatible with libzstd 1.6.0. Sibling
 of [xz-native](https://github.com/zcsizmadia/xz-native). Design, decisions
 and roadmap: [docs/PROPOSAL.md](docs/PROPOSAL.md).
 
 ## Priorities
 
-1. Performance: on par with or faster than C libzstd 1.5.7 (and so every
+1. Performance: on par with or faster than C libzstd 1.6.0 (and so every
    Rust zstd crate). Measure before and after every hot-path change, on
    the EPYC benchmark host (`bd-au1-jz001g3v`, see docs/PROPOSAL.md);
    the Windows laptop's C build has no asm Huffman decoder and no
    dynamic BMI2, so local numbers flatter zstd-native.
 2. Pure Rust library: no C in `crates/zstd-native`. C libzstd (the `zstd`
    crate) is allowed only in `crates/zstd-bench` and `fuzz/`.
-3. libzstd 1.5.7 behavior: port from `third_party/zstd` (read-only
+3. libzstd 1.6.0 behavior: port from `third_party/zstd` (read-only
    reference). Anything zstd-native accepts, libzstd must accept with the
    same output (zstd-native may be stricter on corrupt input).
 4. Tests for every change: differential against libzstd, corruption tests.
@@ -61,7 +61,7 @@ On this Windows machine, cargo is in `~/.cargo/bin` (not on PATH in Bash).
 - Every performance-related change, however small (a prefetch, an
   alignment directive, a refactor of hot code), is benchmarked on the
   EPYC host before it's committed: several binary copies run interleaved,
-  medians and `perf stat`, against main and C libzstd 1.5.7, on every
+  medians and `perf stat`, against main and C libzstd 1.6.0, on every
   level and file it can affect. The numbers go in the commit or PR, and a
   change that regresses beyond noise isn't kept.
 - CPU-specific code goes behind run-time detection (`cpu.rs`), compiled
@@ -71,7 +71,7 @@ On this Windows machine, cargo is in `~/.cargo/bin` (not on PATH in Bash).
   it measures faster, with the Rust loop kept as the fallback. Measure on
   both Intel and AMD: results differ (see `cpu.rs`, `huf_asm.rs`).
 - Versioning: SemVer with the matched zstd version as build metadata
-  (`0.1.0+zstd.1.5.7`).
+  (`0.2.0+zstd.1.6.0`).
 
 ## Git and GitHub
 

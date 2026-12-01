@@ -17,7 +17,7 @@ version and published as a GitHub security advisory and a RustSec advisory.
 
 - **Malformed input:** memory unsafety, panics, infinite loops or excessive
   memory use on any input. Decoders must return an error instead.
-- **Leniency:** accepting data that libzstd 1.5.7 rejects, or giving output
+- **Leniency:** accepting data that libzstd 1.6.0 rejects, or giving output
   that differs from libzstd's for valid input.
 - **Window limit:** bypassing the streaming decoder's window limit.
 - **Compression:** a crash, undefined behaviour or excessive memory use on

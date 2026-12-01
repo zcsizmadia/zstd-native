@@ -1,4 +1,4 @@
-//! Compression: a port of libzstd 1.5.7's compressor whose output is
+//! Compression: a port of libzstd 1.6.0's compressor whose output is
 //! byte-identical to libzstd's for the same input and parameters (issue #6).
 //!
 //! Layout (each module ports the named libzstd file; function names in
@@ -83,7 +83,7 @@ pub use stream::{CompressProgress, EndOp, StreamEncoder};
 
 /// Compresses `src` into one zstd frame at `level` (1 to 22, negative for
 /// faster; 0 means the default, 3), like libzstd's `ZSTD_compress`: the
-/// output is byte-identical to libzstd 1.5.7's.
+/// output is byte-identical to libzstd 1.6.0's.
 ///
 /// Every level and strategy is implemented, `fast` to `btultra2`, with
 /// libzstd's block splitters and its long distance matcher, which it
@@ -120,7 +120,7 @@ pub fn compress_to_slice(src: &[u8], dst: &mut [u8], level: i32) -> crate::error
 
 /// Compresses `src` into one zstd frame at `level` with the dictionary
 /// `dict` (zstd-format or raw content, see [`EncoderDictionary`]; an empty
-/// one is no dictionary). The output is byte-identical to libzstd 1.5.7's
+/// one is no dictionary). The output is byte-identical to libzstd 1.6.0's
 /// `ZSTD_CCtx_loadDictionary` then `ZSTD_compress2` on a new context (the
 /// `zstd` crate's `bulk::Compressor::with_dictionary(level, dict)`). It
 /// indexes the dictionary on every call: for many inputs, use a
