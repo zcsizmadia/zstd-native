@@ -43,12 +43,14 @@ differences and panics. Tracking issue #102.
   (three, then two, then one stream) instead of one at a time, and the
   last bytes use the double-symbol table. Literals whose quarters differ
   in entropy decode faster: mr at level 1 4% fewer cycles (#111, #113).
-- **Speed against libzstd 1.6.0:** libzstd 1.6.0 decodes 7-9% faster
-  than 1.5.7 (meta/zstd#4771). zstd-native decompresses about 1.02x as
+- **Speed against libzstd 1.6.0:** libzstd 1.6.0 decodes 7-11% faster
+  than 1.5.7 (meta/zstd#4771). zstd-native decompresses 1.01-1.02x as
   fast as 1.6.0 (geomean over Silesia, levels 1-19), down from
-  1.08-1.12x against 1.5.7; xml and source at levels 9 and 19 are up to
-  0.8% slower than 1.6.0 (#111 stays open for that). Compression is
-  unchanged. See BENCHMARK.md.
+  1.08-1.12x against 1.5.7; xml at levels 3-19 is up to 1% slower than
+  1.6.0, and with one warm dictionary 4 KiB frames at level 19 decode
+  7-8% slower (#111 stays open for decompression). Compression is
+  unchanged: 1.06-1.40x libzstd 1.6.0 at levels 1-19. See BENCHMARK.md
+  (#115).
 
 ### Fixed
 - **Decoder, one-shot:** raw and RLE blocks larger than
