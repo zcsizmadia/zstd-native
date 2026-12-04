@@ -111,8 +111,8 @@ mod xxhash;
 pub use decoder::{Decompressor, content_size, decompress, decompress_to_slice};
 pub use dict::Dictionary;
 pub use enc::{
-    CompressProgress, Compressor, EncoderDictionary, EndOp, StreamEncoder, compress,
-    compress_bound, compress_to_slice, compress_with_dictionary,
+    CompressProgress, Compressor, EncoderDictionary, EndOp, LiteralCompression, Strategy,
+    StreamEncoder, compress, compress_bound, compress_to_slice, compress_with_dictionary,
 };
 pub use error::Error;
 pub use frame::FrameHeader;

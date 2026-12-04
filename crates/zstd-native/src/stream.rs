@@ -868,7 +868,7 @@ mod tests {
     /// or without the content size, with a checksum.
     fn frame(data: &[u8], wlog: u32, fcs: bool) -> Vec<u8> {
         let mut e = StreamEncoder::new(1);
-        e.set_window_log(wlog);
+        e.set_window_log(wlog).unwrap();
         e.set_checksum(true).unwrap();
         e.set_content_size_flag(fcs).unwrap();
         let mut out = vec![0u8; crate::compress_bound(data.len()) + 64];

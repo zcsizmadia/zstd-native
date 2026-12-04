@@ -406,7 +406,7 @@ fn streaming_loaded_and_prepared() {
             }
             c.load_dictionary(dict).unwrap();
             let mut n = StreamEncoder::with_dictionary(level, dict).unwrap();
-            n.set_window_log(wlog);
+            n.set_window_log(wlog).unwrap();
             let what = format!("{name} stream L{level} w{wlog} n={size} chunk {chunk}");
             for frame in 0..2 {
                 let (got, want) = stream_both(&mut c, &mut n, src, &ops);
@@ -422,7 +422,7 @@ fn streaming_loaded_and_prepared() {
             c.ref_cdict(cdict.as_cdict()).unwrap();
             let edict = EncoderDictionary::new(dict, level).unwrap();
             let mut n = StreamEncoder::with_prepared_dictionary(&edict);
-            n.set_window_log(wlog);
+            n.set_window_log(wlog).unwrap();
             for frame in 0..2 {
                 let pledged = if frame == 1 { Some(size as u64) } else { None };
                 c.set_pledged_src_size(pledged).unwrap();

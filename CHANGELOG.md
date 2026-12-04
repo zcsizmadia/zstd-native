@@ -9,6 +9,24 @@ section.
 
 ## [Unreleased]
 
+### Added
+- **Advanced compression parameters** (#118), on `Compressor`,
+  `StreamEncoder` and `Encoder`: `set_strategy`, `set_window_log`,
+  `set_hash_log`, `set_chain_log`, `set_search_log`, `set_min_match`,
+  `set_target_length` and `set_literal_compression` (libzstd's
+  `ZSTD_c_strategy` ... `ZSTD_c_literalCompressionMode`). Each overrides
+  one parameter of the level's set; the output is byte-identical to
+  libzstd 1.6.0's with the same level and parameters. New public types
+  `Strategy` and `LiteralCompression`, and `Error::ParameterOutOfBound`
+  for values libzstd rejects. Defaults and default output are unchanged.
+  - At negative levels, `LiteralCompression::Enabled` compresses text much
+    better (dickens at -5: ratio 1.47 to 2.15), and with `set_min_match(7)`
+    it gives a better speed-for-ratio trade-off than the levels alone.
+    Decoding such frames is about 26% slower than decoding raw literals,
+    still 1.1-2.3 GB/s on the benchmark host.
+- `StreamEncoder::set_window_log` is now public and returns a `Result`
+  (it panicked on an invalid value and was hidden).
+
 ## [0.2.0+zstd.1.6.0]
 
 Follows libzstd 1.6.0 (2026-11-23), the release with CVE-2026-124851:

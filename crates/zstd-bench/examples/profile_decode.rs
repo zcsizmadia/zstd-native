@@ -11,8 +11,9 @@
 //! Dataset `cat` is every file of `$ZSTD_BENCH_CORPUS` catenated in name
 //! order (the Silesia corpus as one stream), cut to `$ZSTD_BENCH_CAT_MB`
 //! MiB if set. libzstd compresses at `<level>` with `$ZSTD_BENCH_WLOG`
-//! (window log), `$ZSTD_BENCH_LONG=1` (long distance matching) and
-//! `$ZSTD_BENCH_WORKERS` (threads, for big inputs at high levels) when set.
+//! (window log), `$ZSTD_BENCH_LONG=1` (long distance matching),
+//! `$ZSTD_BENCH_WORKERS` (threads, for big inputs at high levels) and
+//! `$ZSTD_BENCH_LIT=1` (Huffman-coded literals at negative levels) when set.
 //! Dataset `cat-dup` is `cat` followed by a copy with a few bytes changed
 //! every 1-8 KiB (two versions of a big file: matches a whole `cat` back,
 //! for long distance matching).
@@ -358,6 +359,10 @@ struct CompressParams {
     wlog: Option<u32>,
     long: bool,
     workers: Option<u32>,
+    /// `$ZSTD_BENCH_LIT=1`: Huffman-coded literals at every level
+    /// (`ZSTD_c_literalCompressionMode` enabled; negative levels store them
+    /// raw by default).
+    lit: bool,
 }
 
 impl CompressParams {
@@ -367,6 +372,7 @@ impl CompressParams {
             wlog: var("ZSTD_BENCH_WLOG"),
             long: var("ZSTD_BENCH_LONG").is_some_and(|v| v != 0),
             workers: var("ZSTD_BENCH_WORKERS"),
+            lit: var("ZSTD_BENCH_LIT").is_some_and(|v| v != 0),
         }
     }
 
@@ -382,12 +388,15 @@ impl CompressParams {
         if let Some(n) = self.workers {
             s += &format!(".t{n}");
         }
+        if self.lit {
+            s += ".lit";
+        }
         s
     }
 
     fn compress(&self, data: &[u8], level: i32) -> Vec<u8> {
         use zstd::zstd_safe::{CCtx, CParameter};
-        if self.wlog.is_none() && !self.long && self.workers.is_none() {
+        if self.wlog.is_none() && !self.long && self.workers.is_none() && !self.lit {
             return zstd_bench::c_compress(data, level);
         }
         let mut c = CCtx::create();
@@ -402,6 +411,12 @@ impl CompressParams {
         }
         if let Some(n) = self.workers {
             c.set_parameter(CParameter::NbWorkers(n)).unwrap();
+        }
+        if self.lit {
+            c.set_parameter(CParameter::LiteralCompressionMode(
+                zstd::zstd_safe::ParamSwitch::Enable,
+            ))
+            .unwrap();
         }
         let mut out = Vec::with_capacity(zstd::zstd_safe::compress_bound(data.len()));
         c.compress2(&mut out, data).unwrap();

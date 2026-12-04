@@ -480,6 +480,7 @@ fn run_job(fc: &mut Option<Box<FrameCompressor>>, job: &Job) -> Result<(Vec<u8>,
         // the job's size, the previous job's end as a prefix
         let fc = FrameCompressor::start_frame_for_prefix(fc, f.cp, Some(size as u64), false);
         load_prefix(&mut fc.ms, buf, 0, src_start);
+        fc.set_literals(f.fparams.literals);
         fc
     };
     // External Sequences can only be applied after CCtx initialization

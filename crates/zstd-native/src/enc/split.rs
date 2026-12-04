@@ -20,7 +20,7 @@
 
 use super::compress::{
     BLOCK_HEADER_SIZE, FrameCompressor, LONGNBSEQ, RLE_MAX_LENGTH, SeqChunk, SeqStats,
-    build_sequences_statistics, entropy_compress_seq_store, is_rle,
+    build_sequences_statistics, entropy_compress_seq_store, is_rle, literals_compression_disabled,
 };
 use super::fse_enc::FseCTable;
 use super::hist::{hist_count, hist_count_codes};
@@ -194,13 +194,14 @@ fn rle_compress_block(dst: &mut [u8], byte: u8, src_size: usize, last: u32) -> R
     Ok(4)
 }
 
-/// `ZSTD_buildBlockEntropyStats_literals()` (literals compression on):
-/// chooses the literals' encoding and builds `next`'s Huffman table.
-/// Returns the encoding type and the table description size.
+/// `ZSTD_buildBlockEntropyStats_literals()`: chooses the literals' encoding
+/// and builds `next`'s Huffman table. Returns the encoding type and the
+/// table description size.
 fn build_entropy_stats_literals(
     src: &[u8],
     prev: &HufCTables,
     next: &mut HufCTables,
+    compression_disabled: bool,
     optimal_depth: bool,
 ) -> Result<(u32, usize)> {
     let src_size = src.len();
@@ -208,6 +209,10 @@ fn build_entropy_stats_literals(
     let mut repeat = prev.repeat;
     // Prepare next assuming the existing table is reused.
     next.clone_from(prev);
+
+    if compression_disabled {
+        return Ok((SET_BASIC, 0));
+    }
 
     // small? don't even attempt compression (speed opt)
     let min_lit_size = if prev.repeat == HufRepeat::Valid {
@@ -347,12 +352,14 @@ impl FrameCompressor {
     /// compressed size, header included. `None` for libzstd's errors.
     fn estimate_sub_block_size(&mut self, ch: &SeqChunk) -> Option<usize> {
         let strategy = self.cp.strategy as u32;
-        // ZSTD_buildBlockEntropyStats (literals compression is never
-        // disabled for the strategies using the splitter)
+        // ZSTD_buildBlockEntropyStats (literals compression is only
+        // disabled here by `LiteralCompression::Disabled`: `Auto` disables
+        // it for `fast` alone, which doesn't use the splitter)
         let (h_type, huf_des_size) = build_entropy_stats_literals(
             &self.ss.lit_buf[ch.lit_start..ch.lit_end],
             &self.prev.huf,
             &mut self.next.huf,
+            literals_compression_disabled(&self.cp, self.fparams.literals),
             strategy >= STRAT_BTULTRA,
         )
         .ok()?;
@@ -512,6 +519,7 @@ impl FrameCompressor {
             &self.prev,
             &mut self.next,
             &self.cp,
+            self.fparams.literals,
             src.len(),
         )?;
         // libzstd doesn't emit its first block as RLE (zstd <= 1.4.3

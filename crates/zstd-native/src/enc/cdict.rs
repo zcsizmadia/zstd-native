@@ -63,8 +63,9 @@ use super::fast::{
 };
 use super::huf_enc::{HufRepeat, huf_read_ctable};
 use super::params::{
-    CONTENTSIZE_UNKNOWN, CParamMode, CParams, ParamSwitch, Strategy, adjust_cparams_internal,
-    get_cparams_internal, resolve_row_match_finder_mode, row_match_finder_used,
+    CONTENTSIZE_UNKNOWN, CParamMode, CParamOverrides, CParams, ParamSwitch, Strategy,
+    adjust_cparams_internal, get_cparams_internal, resolve_row_match_finder_mode,
+    row_match_finder_used,
 };
 use super::seq_store::{REP_START_VALUE, hash_at, highbit32};
 use super::sequences::FseRepeat;
@@ -142,13 +143,27 @@ impl CDict {
     ///
     /// [`Error::InvalidDictionary`] if a zstd-format dictionary is corrupt.
     pub(crate) fn new(data: &[u8], level: i32, local: bool) -> Result<CDict> {
+        Self::with_overrides(data, level, local, &CParamOverrides::default())
+    }
+
+    /// As [`new`](Self::new), with the compression parameters set on the
+    /// compressor: `ZSTD_initLocalDict` builds the dictionary of
+    /// `ZSTD_CCtx_loadDictionary` with the context's parameters
+    /// (`ZSTD_createCDict_advanced2` with `cctx->requestedParams`).
+    pub(crate) fn with_overrides(
+        data: &[u8],
+        level: i32,
+        local: bool,
+        ov: &CParamOverrides,
+    ) -> Result<CDict> {
         let dict_size = data.len() as u64;
         // ZSTD_getCParamsFromCCtxParams(.., ZSTD_CONTENTSIZE_UNKNOWN,
-        // dictSize, ZSTD_cpm_createCDict): ZSTD_getCParams_internal, then
-        // one more adjustment
+        // dictSize, ZSTD_cpm_createCDict): ZSTD_getCParams_internal, the
+        // overrides, then one more adjustment
         let unknown = CONTENTSIZE_UNKNOWN;
         let mode = CParamMode::CreateCDict;
-        let cp = get_cparams_internal(level, unknown, dict_size, mode);
+        let mut cp = get_cparams_internal(level, unknown, dict_size, mode);
+        ov.apply(&mut cp);
         let cparams = adjust_cparams_internal(cp, unknown, dict_size, mode, ParamSwitch::Auto);
         let use_row = row_match_finder_used(
             cparams.strategy,
@@ -253,15 +268,14 @@ pub(crate) fn use_cdict_tables(cd: &CDict, pledged_src_size: u64) -> bool {
 /// The parameters of a frame of `pledged` bytes (`None`: unknown) at
 /// `level` with the dictionary `cd` (`ZSTD_CCtx_init_compressStream2`:
 /// `ZSTD_getCParamMode`, then `ZSTD_getCParamsFromCCtxParams` with the
-/// dictionary's size and `window_log` as `ZSTD_c_windowLog`, 0 for the
-/// level's). With `force_ldm` (`ZSTD_c_enableLongDistanceMatching` set),
-/// the window log defaults to `ZSTD_LDM_DEFAULT_WINDOW_LOG` instead of the
-/// level's.
+/// dictionary's size and the parameters `ov` set on the compressor). With
+/// `force_ldm` (`ZSTD_c_enableLongDistanceMatching` set), the window log
+/// defaults to `ZSTD_LDM_DEFAULT_WINDOW_LOG` instead of the level's.
 pub(crate) fn frame_cparams(
     level: i32,
     cd: Option<&CDict>,
     pledged: Option<u64>,
-    window_log: u32,
+    ov: &CParamOverrides,
     force_ldm: bool,
 ) -> CParams {
     let size = pledged.unwrap_or(CONTENTSIZE_UNKNOWN);
@@ -274,9 +288,7 @@ pub(crate) fn frame_cparams(
     if force_ldm {
         cp.window_log = super::ldm::LDM_DEFAULT_WINDOW_LOG;
     }
-    if window_log != 0 {
-        cp.window_log = window_log; // ZSTD_overrideCParams
-    }
+    ov.apply(&mut cp); // ZSTD_overrideCParams
     adjust_cparams_internal(cp, size, dict_size, mode, ParamSwitch::Auto)
 }
 
@@ -674,18 +686,25 @@ impl DictSlot {
     }
 
     /// The dictionary of the next frame and the level it takes, for a
-    /// compressor at `level` (`ZSTD_CCtx_init_compressStream2`).
+    /// compressor at `level` with the parameters `ov`
+    /// (`ZSTD_CCtx_init_compressStream2`). A loaded dictionary is indexed
+    /// at its first frame, with that frame's level and parameters
+    /// (`ZSTD_initLocalDict`), then kept.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidDictionary`] if a loaded zstd-format dictionary is
     /// corrupt (checked when it was loaded).
-    pub(crate) fn for_frame(&mut self, level: i32) -> Result<(Option<Arc<CDict>>, i32)> {
+    pub(crate) fn for_frame(
+        &mut self,
+        level: i32,
+        ov: &CParamOverrides,
+    ) -> Result<(Option<Arc<CDict>>, i32)> {
         match self {
             DictSlot::None => Ok((None, level)),
             DictSlot::Local { data, cdict } => {
                 if cdict.is_none() {
-                    *cdict = Some(Arc::new(CDict::new(data, level, true)?));
+                    *cdict = Some(Arc::new(CDict::with_overrides(data, level, true, ov)?));
                 }
                 Ok((cdict.clone(), level))
             }
@@ -814,7 +833,13 @@ mod tests {
             for &n in &sizes {
                 let data = &src[..n];
                 let pledged = Some(n as u64);
-                let cp = frame_cparams(cd.level, Some(&cd), pledged, 0, false);
+                let cp = frame_cparams(
+                    cd.level,
+                    Some(&cd),
+                    pledged,
+                    &CParamOverrides::default(),
+                    false,
+                );
                 let mut slot = None;
                 let fc = FrameCompressor::start_frame(&mut slot, cp, Some(&cd), pledged, false);
                 let attached = fc.ms.dms;

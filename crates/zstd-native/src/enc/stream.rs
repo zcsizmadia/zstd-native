@@ -56,7 +56,9 @@ use alloc::vec::Vec;
 
 use super::cdict::{DictSlot, EncoderDictionary, frame_cparams};
 use super::compress::{FrameCompressor, FrameParams, FrameStage, compress_bound};
-use super::params::{CONTENTSIZE_UNKNOWN, WINDOWLOG_ABSOLUTEMIN, WINDOWLOG_MAX, ldm_enabled};
+use super::params::{
+    CONTENTSIZE_UNKNOWN, CParam, CParamOverrides, LiteralCompression, Strategy, ldm_enabled,
+};
 use crate::error::{Error, Result};
 
 /// Bytes after the input buffer's ring, never part of the window: reads
@@ -151,8 +153,8 @@ enum Stage {
 /// 800 MiB for the tables and the input buffer).
 pub struct StreamEncoder {
     level: i32,
-    /// `ZSTD_c_windowLog` (0: the level's).
-    window_log: u32,
+    /// The compression parameters set (`ZSTD_overrideCParams`).
+    params: CParamOverrides,
     /// `ZSTD_c_enableLongDistanceMatching` set to enable (else auto).
     force_ldm: bool,
     /// `pledgedSrcSizePlusOne - 1` for the next or current frame.
@@ -201,7 +203,7 @@ impl StreamEncoder {
     pub fn new(level: i32) -> Self {
         StreamEncoder {
             level,
-            window_log: 0,
+            params: CParamOverrides::default(),
             force_ldm: false,
             pledged: None,
             fparams: FrameParams::default(),
@@ -351,19 +353,117 @@ impl StreamEncoder {
         Ok(())
     }
 
-    /// Overrides the window log (libzstd's `ZSTD_c_windowLog`; 0 restores
-    /// the level's), from the next frame on. For tests.
+    /// Sets the match finding strategy of the next frames (see
+    /// [`Compressor::set_strategy`](crate::Compressor::set_strategy)).
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// If `log` is neither 0 nor in `10..=31` (`10..=30` on 32-bit targets).
-    #[doc(hidden)]
-    pub fn set_window_log(&mut self, log: u32) {
-        assert!(
-            log == 0 || (WINDOWLOG_ABSOLUTEMIN..=WINDOWLOG_MAX).contains(&log),
-            "window log out of range"
-        );
-        self.window_log = log;
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_strategy(&mut self, strategy: Option<Strategy>) -> Result<()> {
+        self.set_params(|p| {
+            p.strategy = strategy;
+            Ok(())
+        })
+    }
+
+    /// Sets the window log of the next frames (see
+    /// [`Compressor::set_window_log`](crate::Compressor::set_window_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame,
+    /// [`Error::ParameterOutOfBound`] unless `log` is 0 or 10 to 31 (30 on
+    /// 32-bit targets).
+    pub fn set_window_log(&mut self, log: u32) -> Result<()> {
+        self.set_params(|p| p.set(CParam::WindowLog, log))
+    }
+
+    /// Sets the hash log of the next frames (see
+    /// [`Compressor::set_hash_log`](crate::Compressor::set_hash_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame,
+    /// [`Error::ParameterOutOfBound`] unless `log` is 0 or 6 to 30.
+    pub fn set_hash_log(&mut self, log: u32) -> Result<()> {
+        self.set_params(|p| p.set(CParam::HashLog, log))
+    }
+
+    /// Sets the chain log of the next frames (see
+    /// [`Compressor::set_chain_log`](crate::Compressor::set_chain_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame,
+    /// [`Error::ParameterOutOfBound`] unless `log` is 0 or 6 to 30 (29 on
+    /// 32-bit targets).
+    pub fn set_chain_log(&mut self, log: u32) -> Result<()> {
+        self.set_params(|p| p.set(CParam::ChainLog, log))
+    }
+
+    /// Sets the search log of the next frames (see
+    /// [`Compressor::set_search_log`](crate::Compressor::set_search_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame,
+    /// [`Error::ParameterOutOfBound`] unless `log` is 0 or 1 to 30 (29 on
+    /// 32-bit targets).
+    pub fn set_search_log(&mut self, log: u32) -> Result<()> {
+        self.set_params(|p| p.set(CParam::SearchLog, log))
+    }
+
+    /// Sets the minimum match length of the next frames (see
+    /// [`Compressor::set_min_match`](crate::Compressor::set_min_match)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame,
+    /// [`Error::ParameterOutOfBound`] unless `len` is 0 or 3 to 7.
+    pub fn set_min_match(&mut self, len: u32) -> Result<()> {
+        self.set_params(|p| p.set(CParam::MinMatch, len))
+    }
+
+    /// Sets the target length of the next frames (see
+    /// [`Compressor::set_target_length`](crate::Compressor::set_target_length)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame,
+    /// [`Error::ParameterOutOfBound`] if `len` is over 131072.
+    pub fn set_target_length(&mut self, len: u32) -> Result<()> {
+        self.set_params(|p| p.set(CParam::TargetLength, len))
+    }
+
+    /// Sets whether the next frames' literals are Huffman-coded (see
+    /// [`Compressor::set_literal_compression`](crate::Compressor::set_literal_compression)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_literal_compression(&mut self, mode: LiteralCompression) -> Result<()> {
+        self.set_params(|p| {
+            p.literals = mode;
+            Ok(())
+        })
+    }
+
+    /// Applies `f` to the compression parameters, outside a frame only
+    /// (libzstd allows some of them mid-frame, for the next frame or for
+    /// the next jobs of a multithreaded frame; this encoder is stricter).
+    fn set_params(&mut self, f: impl FnOnce(&mut CParamOverrides) -> Result<()>) -> Result<()> {
+        if self.stage != Stage::Init {
+            return Err(Error::StageWrong);
+        }
+        f(&mut self.params)
+    }
+
+    /// The frame parameters of the next frame, with the literal mode.
+    fn frame_params(&self) -> FrameParams {
+        FrameParams {
+            literals: self.params.literals,
+            ..self.fparams
+        }
     }
 
     /// Forces long distance matching on (libzstd's
@@ -500,17 +600,18 @@ impl StreamEncoder {
         if op == EndOp::End {
             self.pledged = Some(in_size as u64); // auto-determine pledgedSrcSize
         }
-        let (cd, level) = self.dict.for_frame(self.level)?;
+        let (cd, level) = self.dict.for_frame(self.level, &self.params)?;
         // ZSTD_getCParamsFromCCtxParams
         let cp = frame_cparams(
             level,
             cd.as_deref(),
             self.pledged,
-            self.window_log,
+            &self.params,
             self.force_ldm,
         );
         // ZSTD_resolveEnableLdm
         let ldm = self.force_ldm || ldm_enabled(&cp);
+        let fp = self.frame_params();
         #[cfg(feature = "std")]
         {
             // do not invoke multi-threading when src size is too small
@@ -519,7 +620,7 @@ impl StreamEncoder {
                 let m = self
                     .mt
                     .get_or_insert_with(|| Box::new(super::mt::MtCtx::new()));
-                m.init_frame(&self.mt_params, cp, ldm, cd, self.pledged, self.fparams)?;
+                m.init_frame(&self.mt_params, cp, ldm, cd, self.pledged, fp)?;
                 self.out_content = 0;
                 self.out_flushed = 0;
                 self.stage = Stage::Load;
@@ -528,7 +629,7 @@ impl StreamEncoder {
             }
         }
         let fc = FrameCompressor::start_frame(&mut self.fc, cp, cd.as_ref(), self.pledged, ldm);
-        fc.set_frame_params(self.fparams);
+        fc.set_frame_params(fp);
         let bsm = fc.block_size_max;
         let pledged = self.pledged.unwrap_or(CONTENTSIZE_UNKNOWN);
         let window_size = (1u64 << cp.window_log).min(pledged).max(1) as usize;
