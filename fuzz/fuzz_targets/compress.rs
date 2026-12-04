@@ -1,5 +1,7 @@
 //! Compresses arbitrary data with arbitrary parameters (level -7 to 22,
-//! window log, long distance matching, workers, job size and overlap,
+//! window log, the advanced compression parameters (strategy, hash, chain
+//! and search log, minimum match, target length, literal compression
+//! mode), long distance matching, workers, job size and overlap,
 //! checksum, content size and dictionary ID flags,
 //! loaded or prepared dictionaries from arbitrary bytes), one-shot with a
 //! reused context or streaming with arbitrary input pieces, flushes,
@@ -45,7 +47,7 @@ fuzz_target!(|input: Input| {
 
     // The content of the frames, and the output of each library.
     let (content, want, got): (Vec<u8>, Vec<u8>, Vec<u8>);
-    if input.one_shot && p.window_log() == 0 && !p.ldm {
+    if input.one_shot && !p.ldm {
         // ZSTD_compress2 against Compressor, twice on the same contexts (the
         // second frame reuses the tables).
         let mut nc = native_compressor(p);
@@ -130,5 +132,7 @@ fn native_compressor(p: &EncParams) -> zstd_native::Compressor {
     c.set_checksum(p.checksum());
     c.set_content_size_flag(p.content_size());
     c.set_dict_id_flag(p.dict_id());
+    c.set_window_log(p.window_log()).unwrap();
+    p.cparams.apply(&mut c);
     c
 }
