@@ -1,6 +1,6 @@
 //! Compress one dataset in a loop (MiB/s of input), zstd-native vs libzstd.
 //!
-//! `cargo run --profile bench -p zstd-bench --example profile_encode -- <dataset> <level> <native|c|structured|native-stream|c-stream|native-ldm|c-ldm|native-flush|c-flush|native-dict|c-dict> <seconds> [chunk]`
+//! `cargo run --profile bench -p zstd-bench --example profile_encode -- <dataset> <level> <native|c|structured|zrip|native-stream|c-stream|native-ldm|c-ldm|native-flush|c-flush|native-dict|c-dict> <seconds> [chunk]`
 //!
 //! - `native-flush` / `c-flush`: one streaming frame (`StreamEncoder` /
 //!   `ZSTD_compressStream2`) with a flush (`ZSTD_e_flush`) after every
@@ -25,6 +25,17 @@
 //! streaming modes), and `ZSTD_BENCH_REPEAT=k` repeats the dataset k times
 //! (multithreading needs inputs of several jobs). The dataset `silesia` is
 //! every file of `ZSTD_BENCH_CORPUS` concatenated (in name order).
+//!
+//! `zrip` compresses with zrip's `CompressContext` (levels -7 to 4 only)
+//! into a preallocated buffer, with its content checksum turned off: libzstd
+//! and zstd-native write none by default.
+//!
+//! **zrip's level numbers don't mean the same thing as libzstd's.** The same
+//! number gives a different ratio: on dickens, zrip at -5 compresses to 1.95
+//! and libzstd at -5 to 1.47, while at level 2 zrip's ratio is the lower one.
+//! Never compare zrip with zstd-native or libzstd at the same level number:
+//! compare speed at equal ratio (place each zrip result on zstd-native's
+//! speed-versus-ratio curve across levels). See #118.
 
 use std::time::Instant;
 
@@ -76,6 +87,11 @@ fn main() {
             .unwrap();
         nc.set_workers(workers);
     }
+    let mut zc = (lib == "zrip").then(|| {
+        let mut z = zrip::CompressContext::new(level).expect("zrip level (-7 to 4)");
+        z.set_content_checksum(false);
+        z
+    });
     let wlog: u32 = std::env::var("ZSTD_BENCH_WLOG").map_or(0, |s| s.parse().unwrap());
     let mut ldm_enc = zstd_native::StreamEncoder::new(level);
     if lib.ends_with("-ldm") {
@@ -140,6 +156,7 @@ fn main() {
                     }
                     e.finish().unwrap().len()
                 }
+                "zrip" => zc.as_mut().unwrap().compress_into(p, &mut out).unwrap(),
                 "structured" => structured_zstd::encoding::compress_slice_to_vec(
                     p,
                     structured_zstd::encoding::CompressionLevel::Level(level),
