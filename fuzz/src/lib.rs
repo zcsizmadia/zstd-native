@@ -613,7 +613,7 @@ pub fn native_encoder(p: &EncParams) -> Option<zstd_native::StreamEncoder> {
             }
         }
     }
-    e.set_window_log(p.window_log());
+    e.set_window_log(p.window_log()).unwrap();
     e.set_long_distance_matching(p.ldm);
     e.set_workers(p.workers()).unwrap();
     e.set_job_size(p.job_size());

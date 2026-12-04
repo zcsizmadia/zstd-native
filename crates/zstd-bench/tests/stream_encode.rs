@@ -104,7 +104,7 @@ fn run_native(script: &Script, data: &[u8], enc: Option<&mut StreamEncoder>) -> 
         Some(e) => e,
         None => {
             own = StreamEncoder::new(script.level);
-            own.set_window_log(script.window_log);
+            own.set_window_log(script.window_log).unwrap();
             &mut own
         }
     };

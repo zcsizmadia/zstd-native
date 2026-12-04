@@ -220,7 +220,7 @@ fn run_native(frames: &[Frame], data: &[u8], dict: Dict<'_>) -> Vec<Vec<u8>> {
     for f in frames {
         enc.set_level(f.level);
         enc.set_long_distance_matching(f.ldm);
-        enc.set_window_log(f.window_log);
+        enc.set_window_log(f.window_log).unwrap();
         enc.set_checksum(f.checksum).unwrap();
         if f.pledged.is_some() {
             enc.set_pledged_src_size(f.pledged).unwrap();

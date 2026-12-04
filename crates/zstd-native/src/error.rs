@@ -38,6 +38,9 @@ pub enum Error {
     /// example, multithreaded compression with a large job size and many
     /// workers on a 32-bit target.
     MemoryAllocation,
+    /// A compression parameter is outside its valid range (libzstd's
+    /// `parameter_outOfBound`).
+    ParameterOutOfBound,
 }
 
 impl fmt::Display for Error {
@@ -56,6 +59,7 @@ impl fmt::Display for Error {
             Error::SrcSizeWrong => "input size differs from the pledged source size",
             Error::StageWrong => "operation not possible at this stage of the stream",
             Error::MemoryAllocation => "not enough memory for the compression parameters",
+            Error::ParameterOutOfBound => "compression parameter out of bound",
         })
     }
 }

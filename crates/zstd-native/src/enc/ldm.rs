@@ -1351,7 +1351,7 @@ mod tests {
             for &(wlog, piece) in miri_pick(windows, i) {
                 let mut enc = StreamEncoder::new(level);
                 enc.set_long_distance_matching(true);
-                enc.set_window_log(wlog);
+                enc.set_window_log(wlog).unwrap();
                 let mut out = alloc::vec![0u8; crate::compress_bound(data.len())];
                 let mut written = 0;
                 for (k, p) in data.chunks(piece).enumerate() {

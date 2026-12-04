@@ -123,7 +123,7 @@ fn set_native(e: &mut StreamEncoder, p: &Params) {
     e.set_workers(p.workers).unwrap();
     e.set_job_size(p.job_size);
     e.set_overlap_log(p.overlap_log);
-    e.set_window_log(p.window_log);
+    e.set_window_log(p.window_log).unwrap();
     e.set_long_distance_matching(p.ldm);
     e.set_checksum(p.checksum).unwrap();
     e.set_content_size_flag(p.content_size).unwrap();

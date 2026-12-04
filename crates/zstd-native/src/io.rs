@@ -7,7 +7,7 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::dict::Dictionary;
-use crate::enc::{EncoderDictionary, EndOp, StreamEncoder};
+use crate::enc::{EncoderDictionary, EndOp, LiteralCompression, Strategy, StreamEncoder};
 use crate::error::Error;
 use crate::stream::StreamDecoder;
 
@@ -359,6 +359,111 @@ impl<W: Write> Encoder<W> {
         self.enc
             .set_workers(n)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    }
+
+    /// Sets the match finding strategy (see
+    /// [`Compressor::set_strategy`](crate::Compressor::set_strategy)). Must
+    /// be called before the first write, as the other compression parameter
+    /// setters below.
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use zstd_native::{Encoder, LiteralCompression, Strategy};
+    /// let mut enc = Encoder::new(Vec::new(), 3);
+    /// enc.set_strategy(Some(Strategy::Lazy2))?;
+    /// enc.set_window_log(20)?;
+    /// enc.set_literal_compression(LiteralCompression::Enabled)?;
+    /// enc.write_all(b"tuned, tuned, tuned")?;
+    /// let compressed = enc.finish()?;
+    /// assert_eq!(zstd_native::decompress(&compressed).unwrap(), b"tuned, tuned, tuned");
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write.
+    pub fn set_strategy(&mut self, strategy: Option<Strategy>) -> io::Result<()> {
+        Self::param(self.enc.set_strategy(strategy))
+    }
+
+    /// Sets the window log (see
+    /// [`Compressor::set_window_log`](crate::Compressor::set_window_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write or for a value
+    /// out of bound.
+    pub fn set_window_log(&mut self, log: u32) -> io::Result<()> {
+        Self::param(self.enc.set_window_log(log))
+    }
+
+    /// Sets the hash log (see
+    /// [`Compressor::set_hash_log`](crate::Compressor::set_hash_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write or for a value
+    /// out of bound.
+    pub fn set_hash_log(&mut self, log: u32) -> io::Result<()> {
+        Self::param(self.enc.set_hash_log(log))
+    }
+
+    /// Sets the chain log (see
+    /// [`Compressor::set_chain_log`](crate::Compressor::set_chain_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write or for a value
+    /// out of bound.
+    pub fn set_chain_log(&mut self, log: u32) -> io::Result<()> {
+        Self::param(self.enc.set_chain_log(log))
+    }
+
+    /// Sets the search log (see
+    /// [`Compressor::set_search_log`](crate::Compressor::set_search_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write or for a value
+    /// out of bound.
+    pub fn set_search_log(&mut self, log: u32) -> io::Result<()> {
+        Self::param(self.enc.set_search_log(log))
+    }
+
+    /// Sets the minimum match length (see
+    /// [`Compressor::set_min_match`](crate::Compressor::set_min_match)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write or for a value
+    /// out of bound.
+    pub fn set_min_match(&mut self, len: u32) -> io::Result<()> {
+        Self::param(self.enc.set_min_match(len))
+    }
+
+    /// Sets the target length (see
+    /// [`Compressor::set_target_length`](crate::Compressor::set_target_length)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write or for a value
+    /// out of bound.
+    pub fn set_target_length(&mut self, len: u32) -> io::Result<()> {
+        Self::param(self.enc.set_target_length(len))
+    }
+
+    /// Sets whether literals are Huffman-coded (see
+    /// [`Compressor::set_literal_compression`](crate::Compressor::set_literal_compression)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write.
+    pub fn set_literal_compression(&mut self, mode: LiteralCompression) -> io::Result<()> {
+        Self::param(self.enc.set_literal_compression(mode))
+    }
+
+    fn param(r: crate::error::Result<()>) -> io::Result<()> {
+        r.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     }
 
     /// The underlying writer.

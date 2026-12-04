@@ -14,9 +14,9 @@ use super::ldm::{LdmState, RawSeq, RawSeqStore, build_seq_store_ext, build_seq_s
 use super::literals::{HufCTables, compress_literals, min_gain};
 use super::opt::DictCosts;
 use super::params::{
-    CONTENTSIZE_UNKNOWN, CParamMode, CParams, ParamSwitch, Strategy, adjust_cparams_internal,
-    block_size_max, block_splitter_enabled, ldm_enabled, one_shot_cparams,
-    resolve_row_match_finder_mode, row_match_finder_used,
+    CONTENTSIZE_UNKNOWN, CParamMode, CParamOverrides, CParams, LiteralCompression, ParamSwitch,
+    Strategy, adjust_cparams_internal, block_size_max, block_splitter_enabled, ldm_enabled,
+    one_shot_cparams, resolve_row_match_finder_mode, row_match_finder_used,
 };
 use super::presplit::{FpStats, optimal_block_size};
 use super::seq_store::{
@@ -65,10 +65,14 @@ pub const fn compress_bound(n: usize) -> usize {
         }
 }
 
-/// libzstd's `ZSTD_literalsCompressionIsDisabled` (default mode: only the
-/// fast strategy with acceleration, i.e. negative levels).
-fn literals_compression_disabled(cp: &CParams) -> bool {
-    cp.strategy == Strategy::Fast && cp.target_length > 0
+/// libzstd's `ZSTD_literalsCompressionIsDisabled`: by default (`Auto`) only
+/// the fast strategy with acceleration, i.e. negative levels.
+pub(crate) fn literals_compression_disabled(cp: &CParams, mode: LiteralCompression) -> bool {
+    match mode {
+        LiteralCompression::Enabled => false,
+        LiteralCompression::Disabled => true,
+        LiteralCompression::Auto => cp.strategy == Strategy::Fast && cp.target_length > 0,
+    }
 }
 
 /// A run of sequences of the seq store and their literals: the whole
@@ -285,6 +289,7 @@ pub(crate) fn build_sequences_statistics(
 /// `_wExtLitBuffer`) on the chunk `ch` of `ss`, from a block (or
 /// partition) of `block_size` bytes. Returns 0 when it should be stored
 /// raw.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn entropy_compress_seq_store(
     dst: &mut [u8],
     ss: &mut SeqStore,
@@ -292,9 +297,10 @@ pub(crate) fn entropy_compress_seq_store(
     prev: &EntropyTables,
     next: &mut EntropyTables,
     cp: &CParams,
+    literals: LiteralCompression,
     block_size: usize,
 ) -> Result<usize> {
-    let r = entropy_compress_internal(dst, ss, ch, prev, next, cp);
+    let r = entropy_compress_internal(dst, ss, ch, prev, next, cp, literals);
     let c = match r {
         Ok(0) => return Ok(0),
         Err(Error::OutputTooSmall) if block_size <= dst.len() => return Ok(0),
@@ -315,6 +321,7 @@ fn entropy_compress_internal(
     prev: &EntropyTables,
     next: &mut EntropyTables,
     cp: &CParams,
+    literals: LiteralCompression,
 ) -> Result<usize> {
     let strategy = cp.strategy as u32;
     let nb_seq = ch.nb_seq();
@@ -328,7 +335,7 @@ fn entropy_compress_internal(
             &prev.huf,
             &mut next.huf,
             strategy,
-            literals_compression_disabled(cp),
+            literals_compression_disabled(cp, literals),
             suspect,
         )?;
     }
@@ -406,6 +413,9 @@ pub(crate) struct FrameParams {
     /// `ZSTD_c_dictIDFlag`: the header holds the dictionary's ID, if any
     /// (default on).
     pub(crate) dict_id: bool,
+    /// `ZSTD_c_literalCompressionMode` (not a frame parameter in libzstd,
+    /// but carried with them to every block, multithreaded jobs included).
+    pub(crate) literals: LiteralCompression,
 }
 
 impl Default for FrameParams {
@@ -414,6 +424,7 @@ impl Default for FrameParams {
             content_size: true,
             checksum: false,
             dict_id: true,
+            literals: LiteralCompression::Auto,
         }
     }
 }
@@ -458,7 +469,7 @@ pub(crate) struct FrameCompressor {
     /// Scratch space for [`build_seq_store_ext`].
     ext_view: Vec<RawSeq>,
     /// `appliedParams.fParams`, see [`set_frame_params`](Self::set_frame_params).
-    fparams: FrameParams,
+    pub(super) fparams: FrameParams,
     /// `xxhState`: the XXH64 of the frame's content, with
     /// [`FrameParams::checksum`].
     xxh: Xxh64,
@@ -591,6 +602,19 @@ impl FrameCompressor {
     pub(crate) fn set_frame_params(&mut self, fp: FrameParams) {
         debug_assert!(self.stage == FrameStage::Init && self.consumed == 0);
         self.fparams = fp;
+        self.set_literals(fp.literals);
+    }
+
+    /// Sets the literal compression mode alone, for the jobs of a
+    /// multithreaded frame after the first (which get the frame's other
+    /// parameters through the first job only).
+    pub(crate) fn set_literals(&mut self, mode: LiteralCompression) {
+        self.fparams.literals = mode;
+        if let Some(o) = self.ms.opt.as_deref_mut() {
+            // ZSTD_buildSeqStore: tell the optimal parser how we expect to
+            // compress literals
+            o.stats.lit_compressed = mode != LiteralCompression::Disabled;
+        }
     }
 
     /// Starts a frame of `pledged` bytes (`None`: unknown) with the frame
@@ -839,6 +863,7 @@ impl FrameCompressor {
                 &self.prev,
                 &mut self.next,
                 &self.cp,
+                self.fparams.literals,
                 end - start,
             )?;
             if !self.first_block && c < RLE_MAX_LENGTH && is_rle(&src[start..end]) {
@@ -1128,8 +1153,12 @@ pub(crate) fn compress_with(
 }
 
 /// As [`compress_to_slice_with`], with the compressor's dictionary `dict`
-/// (libzstd's `ZSTD_compress2` on a context with a loaded or referenced
-/// dictionary; with `fresh`, a new context).
+/// (if any) and the compression parameters `ov` set on it: libzstd's
+/// `ZSTD_compress2` on a context with a loaded or referenced dictionary and
+/// its parameters (with `fresh`, a new context). Without a dictionary or
+/// parameters, it selects the same parameters as [`compress_to_slice_with`]
+/// (see the `params` module).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compress_dict_to_slice_with(
     fc: &mut Option<Box<FrameCompressor>>,
     dict: &mut DictSlot,
@@ -1138,10 +1167,11 @@ pub(crate) fn compress_dict_to_slice_with(
     level: i32,
     fresh: bool,
     fp: FrameParams,
+    ov: &CParamOverrides,
 ) -> Result<usize> {
-    let (cd, level) = dict.for_frame(level)?;
+    let (cd, level) = dict.for_frame(level, ov)?;
     let pledged = Some(src.len() as u64);
-    let frame_cp = frame_cparams(level, cd.as_deref(), pledged, 0, false);
+    let frame_cp = frame_cparams(level, cd.as_deref(), pledged, ov, false);
     if let Some(f) = fc.as_deref_mut().filter(|_| fresh) {
         f.ms.clear_hash_salt();
     }
@@ -1159,9 +1189,10 @@ pub(crate) fn compress_dict_with(
     level: i32,
     fresh: bool,
     fp: FrameParams,
+    ov: &CParamOverrides,
 ) -> Result<Vec<u8>> {
     let mut out = alloc::vec![0u8; compress_bound(src.len())];
-    let n = compress_dict_to_slice_with(fc, dict, src, &mut out, level, fresh, fp)?;
+    let n = compress_dict_to_slice_with(fc, dict, src, &mut out, level, fresh, fp, ov)?;
     out.truncate(n);
     Ok(out)
 }

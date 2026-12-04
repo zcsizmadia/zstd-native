@@ -18,28 +18,151 @@
 //! [`one_shot_cparams`]`(level, src_size)`. Without a dictionary
 //! `ZSTD_cpm_noAttachDict` and `ZSTD_cpm_unknown` behave the same.
 
-/// `ZSTD_strategy` (zstd.h), with libzstd's numeric values.
+/// A match finding strategy (libzstd's `ZSTD_strategy`, with its numeric
+/// values), from the fastest to the strongest. Each level picks one (see
+/// [`Compressor::set_strategy`](crate::Compressor::set_strategy)); the
+/// levels below are those for inputs over 256 KiB (smaller inputs get
+/// stronger strategies at some levels).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
-pub(crate) enum Strategy {
-    /// `ZSTD_fast`
+pub enum Strategy {
+    /// `ZSTD_fast`: one hash table, levels 2 and below.
     Fast = 1,
-    /// `ZSTD_dfast`
+    /// `ZSTD_dfast`: two hash tables (short and long matches), levels 3-4.
     DFast = 2,
-    /// `ZSTD_greedy`
+    /// `ZSTD_greedy`: the first match found, level 5.
     Greedy = 3,
-    /// `ZSTD_lazy`
+    /// `ZSTD_lazy`: a better match one position later, levels 6-7.
     Lazy = 4,
-    /// `ZSTD_lazy2`
+    /// `ZSTD_lazy2`: two positions later, levels 8-12.
     Lazy2 = 5,
-    /// `ZSTD_btlazy2`
+    /// `ZSTD_btlazy2`: `lazy2` with a binary tree, levels 13-15.
     BtLazy2 = 6,
-    /// `ZSTD_btopt`
+    /// `ZSTD_btopt`: optimal parsing, levels 16-17.
     BtOpt = 7,
-    /// `ZSTD_btultra`
+    /// `ZSTD_btultra`: optimal parsing with more precise costs, level 18.
     BtUltra = 8,
-    /// `ZSTD_btultra2`
+    /// `ZSTD_btultra2`: `btultra` with a first pass to collect
+    /// statistics, levels 19-22.
     BtUltra2 = 9,
+}
+
+/// Whether literals are compressed with Huffman coding (libzstd's
+/// `ZSTD_c_literalCompressionMode`, see
+/// [`Compressor::set_literal_compression`](crate::Compressor::set_literal_compression)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LiteralCompression {
+    /// `ZSTD_ps_auto`, the default: literals are stored raw with the `fast`
+    /// strategy at negative levels (a nonzero target length), and
+    /// Huffman-coded otherwise.
+    #[default]
+    Auto,
+    /// `ZSTD_ps_enable`: always tried with Huffman coding (kept raw only
+    /// when that doesn't save space).
+    Enabled,
+    /// `ZSTD_ps_disable`: always stored raw.
+    Disabled,
+}
+
+/// The advanced compression parameters set on a compressor (libzstd's
+/// `ZSTD_CCtx_params`: `cParams`, where 0 keeps the level's value, and
+/// `literalCompressionMode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CParamOverrides {
+    /// `ZSTD_c_windowLog`
+    pub(crate) window_log: u32,
+    /// `ZSTD_c_chainLog`
+    pub(crate) chain_log: u32,
+    /// `ZSTD_c_hashLog`
+    pub(crate) hash_log: u32,
+    /// `ZSTD_c_searchLog`
+    pub(crate) search_log: u32,
+    /// `ZSTD_c_minMatch`
+    pub(crate) min_match: u32,
+    /// `ZSTD_c_targetLength`
+    pub(crate) target_length: u32,
+    /// `ZSTD_c_strategy` (`None`: the level's)
+    pub(crate) strategy: Option<Strategy>,
+    /// `ZSTD_c_literalCompressionMode`
+    pub(crate) literals: LiteralCompression,
+}
+
+/// The parameters the compression parameter setters check (libzstd's
+/// `ZSTD_cParameter` values with bounds, see [`CParamOverrides::set`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CParam {
+    WindowLog,
+    HashLog,
+    ChainLog,
+    SearchLog,
+    MinMatch,
+    TargetLength,
+}
+
+/// `ZSTD_HASHLOG_MAX`
+pub(crate) const HASHLOG_MAX: u32 = if WINDOWLOG_MAX < 30 {
+    WINDOWLOG_MAX
+} else {
+    30
+};
+/// `ZSTD_CHAINLOG_MAX` (29 on 32-bit targets, 30 on 64-bit).
+pub(crate) const CHAINLOG_MAX: u32 = if usize::BITS == 32 { 29 } else { 30 };
+/// `ZSTD_SEARCHLOG_MAX`
+pub(crate) const SEARCHLOG_MAX: u32 = WINDOWLOG_MAX - 1;
+/// `ZSTD_MINMATCH_MIN` and `ZSTD_MINMATCH_MAX`
+pub(crate) const MINMATCH_MIN: u32 = 3;
+pub(crate) const MINMATCH_MAX: u32 = 7;
+
+impl CParamOverrides {
+    /// No parameter set: the level decides everything.
+    pub(crate) fn is_default(&self) -> bool {
+        *self == CParamOverrides::default()
+    }
+
+    /// `ZSTD_CCtxParams_setParameter` for a numeric compression parameter:
+    /// 0 restores the level's value (`ZSTD_overrideCParams` skips zeros, so
+    /// also for `targetLength`, whose bounds include 0), others must be
+    /// within libzstd's bounds (`BOUNDCHECK`).
+    pub(crate) fn set(&mut self, p: CParam, value: u32) -> crate::error::Result<()> {
+        let (field, min, max) = match p {
+            CParam::WindowLog => (&mut self.window_log, WINDOWLOG_ABSOLUTEMIN, WINDOWLOG_MAX),
+            CParam::HashLog => (&mut self.hash_log, HASHLOG_MIN, HASHLOG_MAX),
+            CParam::ChainLog => (&mut self.chain_log, HASHLOG_MIN, CHAINLOG_MAX),
+            CParam::SearchLog => (&mut self.search_log, 1, SEARCHLOG_MAX),
+            CParam::MinMatch => (&mut self.min_match, MINMATCH_MIN, MINMATCH_MAX),
+            CParam::TargetLength => (&mut self.target_length, 0, TARGETLENGTH_MAX),
+        };
+        if value != 0 && !(min..=max).contains(&value) {
+            return Err(crate::Error::ParameterOutOfBound);
+        }
+        *field = value;
+        Ok(())
+    }
+
+    /// `ZSTD_overrideCParams`: the set parameters replace the level's.
+    pub(crate) fn apply(&self, cp: &mut CParams) {
+        if self.window_log != 0 {
+            cp.window_log = self.window_log;
+        }
+        if self.hash_log != 0 {
+            cp.hash_log = self.hash_log;
+        }
+        if self.chain_log != 0 {
+            cp.chain_log = self.chain_log;
+        }
+        if self.search_log != 0 {
+            cp.search_log = self.search_log;
+        }
+        if self.min_match != 0 {
+            cp.min_match = self.min_match;
+        }
+        if self.target_length != 0 {
+            cp.target_length = self.target_length;
+        }
+        if let Some(s) = self.strategy {
+            cp.strategy = s;
+        }
+    }
 }
 
 /// `ZSTD_compressionParameters` (zstd.h), same field order.

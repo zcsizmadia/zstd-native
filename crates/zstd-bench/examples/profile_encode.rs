@@ -36,8 +36,88 @@
 //! Never compare zrip with zstd-native or libzstd at the same level number:
 //! compare speed at equal ratio (place each zrip result on zstd-native's
 //! speed-versus-ratio curve across levels). See #118.
+//!
+//! `ZSTD_BENCH_CPARAMS` sets advanced compression parameters on top of the
+//! level, for libs `c` and `native`: a comma-separated list of `lit=on|off|auto`
+//! (`ZSTD_c_literalCompressionMode`), `wlog=`, `hlog=`, `clog=`, `slog=`,
+//! `mml=`, `tlen=` and `strat=` (1 = fast ... 9 = btultra2), for example
+//! `ZSTD_BENCH_CPARAMS=lit=on,mml=6,hlog=14`. The output line names them.
 
 use std::time::Instant;
+
+/// Applies `ZSTD_BENCH_CPARAMS` (see the header) to a libzstd and a
+/// zstd-native compressor and returns the list, for the output line.
+fn c_params(c: &mut zstd::bulk::Compressor<'_>, nc: &mut zstd_native::Compressor) -> String {
+    use zstd::zstd_safe::{CParameter as P, ParamSwitch, Strategy};
+    use zstd_native::{LiteralCompression as L, Strategy as S};
+    let Ok(list) = std::env::var("ZSTD_BENCH_CPARAMS") else {
+        return String::new();
+    };
+    for kv in list.split(',').filter(|s| !s.is_empty()) {
+        let (k, v) = kv.split_once('=').expect("ZSTD_BENCH_CPARAMS: key=value");
+        let n = || v.parse::<u32>().expect("ZSTD_BENCH_CPARAMS: number");
+        let r = match k {
+            "lit" => {
+                nc.set_literal_compression(match v {
+                    "on" => L::Enabled,
+                    "off" => L::Disabled,
+                    _ => L::Auto,
+                });
+                Ok(())
+            }
+            "wlog" => nc.set_window_log(n()),
+            "hlog" => nc.set_hash_log(n()),
+            "clog" => nc.set_chain_log(n()),
+            "slog" => nc.set_search_log(n()),
+            "mml" => nc.set_min_match(n()),
+            "tlen" => nc.set_target_length(n()),
+            "strat" => {
+                let all = [
+                    S::Fast,
+                    S::DFast,
+                    S::Greedy,
+                    S::Lazy,
+                    S::Lazy2,
+                    S::BtLazy2,
+                    S::BtOpt,
+                    S::BtUltra,
+                    S::BtUltra2,
+                ];
+                nc.set_strategy(Some(all[n().clamp(1, 9) as usize - 1]));
+                Ok(())
+            }
+            _ => panic!("ZSTD_BENCH_CPARAMS: unknown key {k}"),
+        };
+        r.expect("ZSTD_BENCH_CPARAMS: rejected by zstd-native");
+        let p = match k {
+            "lit" => P::LiteralCompressionMode(match v {
+                "on" => ParamSwitch::Enable,
+                "off" => ParamSwitch::Disable,
+                _ => ParamSwitch::Auto,
+            }),
+            "wlog" => P::WindowLog(n()),
+            "hlog" => P::HashLog(n()),
+            "clog" => P::ChainLog(n()),
+            "slog" => P::SearchLog(n()),
+            "mml" => P::MinMatch(n()),
+            "tlen" => P::TargetLength(n()),
+            "strat" => P::Strategy(match n() {
+                1 => Strategy::ZSTD_fast,
+                2 => Strategy::ZSTD_dfast,
+                3 => Strategy::ZSTD_greedy,
+                4 => Strategy::ZSTD_lazy,
+                5 => Strategy::ZSTD_lazy2,
+                6 => Strategy::ZSTD_btlazy2,
+                7 => Strategy::ZSTD_btopt,
+                8 => Strategy::ZSTD_btultra,
+                _ => Strategy::ZSTD_btultra2,
+            }),
+            _ => panic!("ZSTD_BENCH_CPARAMS: unknown key {k}"),
+        };
+        c.set_parameter(p).expect("ZSTD_BENCH_CPARAMS: rejected");
+    }
+    format!(" [{list}]")
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -82,6 +162,11 @@ fn main() {
     let mut out = vec![0u8; zstd_native::compress_bound(data.len()) + 64];
     let mut c = zstd::bulk::Compressor::new(level).unwrap();
     let mut nc = zstd_native::Compressor::new(level);
+    let cparams = if lib == "c" || lib == "native" {
+        c_params(&mut c, &mut nc)
+    } else {
+        String::new()
+    };
     if workers > 0 {
         c.set_parameter(zstd::zstd_safe::CParameter::NbWorkers(workers))
             .unwrap();
@@ -101,7 +186,7 @@ fn main() {
         c.set_parameter(CParameter::WindowLog(if wlog == 0 { 27 } else { wlog }))
             .unwrap();
         ldm_enc.set_long_distance_matching(true);
-        ldm_enc.set_window_log(wlog);
+        ldm_enc.set_window_log(wlog).unwrap();
         if workers > 0 {
             ldm_enc.set_workers(workers).unwrap();
         }
@@ -169,7 +254,7 @@ fn main() {
     }
     let el = t.elapsed().as_secs_f64();
     println!(
-        "{lib} {ds} L{level}: ratio {:.3}, {:.3} MiB/s, {size} bytes",
+        "{lib} {ds} L{level}{cparams}: ratio {:.3}, {:.3} MiB/s, {size} bytes",
         data.len() as f64 / size as f64,
         (n as f64 * data.len() as f64) / el / (1 << 20) as f64
     );
@@ -211,7 +296,7 @@ fn special(ds: &str, level: i32, lib: &str, secs: f64, chunk: Option<&String>, d
         let pieces = data.len().div_ceil(chunk);
         if lib == "native-flush" {
             let mut e = StreamEncoder::new(level);
-            e.set_window_log(wlog);
+            e.set_window_log(wlog).unwrap();
             run(&name, secs, || {
                 let mut written = 0;
                 for (i, piece) in data.chunks(chunk).enumerate() {

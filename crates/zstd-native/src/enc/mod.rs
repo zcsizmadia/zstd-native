@@ -79,6 +79,8 @@ pub(crate) mod table;
 pub use cdict::EncoderDictionary;
 use compress::FrameParams;
 pub use compress::compress_bound;
+use params::{CParam, CParamOverrides};
+pub use params::{LiteralCompression, Strategy};
 pub use stream::{CompressProgress, EndOp, StreamEncoder};
 
 /// Compresses `src` into one zstd frame at `level` (1 to 22, negative for
@@ -145,7 +147,8 @@ pub fn compress_with_dictionary(
 ) -> crate::error::Result<alloc::vec::Vec<u8>> {
     let mut slot = cdict::DictSlot::local(dict)?;
     with_cached(|fc| {
-        compress::compress_dict_with(fc, &mut slot, src, level, true, FrameParams::default())
+        let (fp, ov) = (FrameParams::default(), CParamOverrides::default());
+        compress::compress_dict_with(fc, &mut slot, src, level, true, fp, &ov)
     })
 }
 
@@ -205,6 +208,11 @@ pub struct Compressor {
     inner: Cached,
     dict: cdict::DictSlot,
     fparams: FrameParams,
+    /// The compression parameters set on it (see [`set_strategy`] and the
+    /// other setters).
+    ///
+    /// [`set_strategy`]: Self::set_strategy
+    params: CParamOverrides,
     #[cfg(feature = "std")]
     mt_params: mt::MtParams,
     #[cfg(feature = "std")]
@@ -217,6 +225,9 @@ impl core::fmt::Debug for Compressor {
         d.field("level", &self.level)
             .field("dict", &self.dict)
             .field("checksum", &self.fparams.checksum);
+        if !self.params.is_default() {
+            d.field("params", &self.params);
+        }
         #[cfg(feature = "std")]
         d.field("workers", &self.mt_params.workers);
         d.finish_non_exhaustive()
@@ -231,11 +242,130 @@ impl Compressor {
             inner: None,
             dict: cdict::DictSlot::None,
             fparams: FrameParams::default(),
+            params: CParamOverrides::default(),
             #[cfg(feature = "std")]
             mt_params: mt::MtParams::default(),
             #[cfg(feature = "std")]
             mt: None,
         }
+    }
+
+    /// The frame parameters with the literal compression mode.
+    fn frame_params(&self) -> FrameParams {
+        FrameParams {
+            literals: self.params.literals,
+            ..self.fparams
+        }
+    }
+
+    /// Sets the match finding strategy (libzstd's `ZSTD_c_strategy`), in
+    /// place of the level's; `None` restores the level's. Like the other
+    /// compression parameter setters, it overrides one parameter of the
+    /// level's set and keeps the others; the output stays byte-identical to
+    /// libzstd 1.6.0's with the same level and parameters (`ZSTD_compress2`
+    /// after `ZSTD_CCtx_setParameter`). The parameters are then adjusted
+    /// to the input size, as libzstd does: a small input gets smaller
+    /// tables and window.
+    ///
+    /// For example, Huffman-coded literals with a minimum match of 7 at
+    /// negative levels compress text noticeably better than the level
+    /// alone, at about the same speed:
+    ///
+    /// ```
+    /// use zstd_native::{Compressor, LiteralCompression};
+    /// let text = b"a fast level with Huffman-coded literals, ".repeat(100);
+    /// let mut c = Compressor::new(-5);
+    /// c.set_literal_compression(LiteralCompression::Enabled);
+    /// c.set_min_match(7)?;
+    /// let frame = c.compress(&text)?;
+    /// assert_eq!(zstd_native::decompress(&frame)?, text);
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
+    pub fn set_strategy(&mut self, strategy: Option<Strategy>) {
+        self.params.strategy = strategy;
+    }
+
+    /// Sets the window log (libzstd's `ZSTD_c_windowLog`): matches reach
+    /// back at most `1 << log` bytes, and decoders need a window that
+    /// large. 0 restores the level's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`](crate::Error::ParameterOutOfBound)
+    /// unless `log` is 0 or 10 to 31 (30 on 32-bit targets).
+    pub fn set_window_log(&mut self, log: u32) -> crate::error::Result<()> {
+        self.params.set(CParam::WindowLog, log)
+    }
+
+    /// Sets the hash log (libzstd's `ZSTD_c_hashLog`): the main match
+    /// finder table has `1 << log` entries. 0 restores the level's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`](crate::Error::ParameterOutOfBound)
+    /// unless `log` is 0 or 6 to 30.
+    pub fn set_hash_log(&mut self, log: u32) -> crate::error::Result<()> {
+        self.params.set(CParam::HashLog, log)
+    }
+
+    /// Sets the chain log (libzstd's `ZSTD_c_chainLog`): the size of the
+    /// second table (match chains or binary trees; the long-match table of
+    /// `dfast`). 0 restores the level's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`](crate::Error::ParameterOutOfBound)
+    /// unless `log` is 0 or 6 to 30 (29 on 32-bit targets).
+    pub fn set_chain_log(&mut self, log: u32) -> crate::error::Result<()> {
+        self.params.set(CParam::ChainLog, log)
+    }
+
+    /// Sets the search log (libzstd's `ZSTD_c_searchLog`): the strategies
+    /// from `greedy` on try up to `1 << log` candidates per position. 0
+    /// restores the level's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`](crate::Error::ParameterOutOfBound)
+    /// unless `log` is 0 or 1 to 30 (29 on 32-bit targets).
+    pub fn set_search_log(&mut self, log: u32) -> crate::error::Result<()> {
+        self.params.set(CParam::SearchLog, log)
+    }
+
+    /// Sets the minimum match length (libzstd's `ZSTD_c_minMatch`). The
+    /// match finders clamp it: `fast` and `dfast` use 4 to 7 (`dfast` 4 to 6
+    /// on an external dictionary), `greedy` to `btlazy2` 4 to 6, the optimal
+    /// parsers 3 to 6. 0 restores the level's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`](crate::Error::ParameterOutOfBound)
+    /// unless `len` is 0 or 3 to 7.
+    pub fn set_min_match(&mut self, len: u32) -> crate::error::Result<()> {
+        self.params.set(CParam::MinMatch, len)
+    }
+
+    /// Sets the target length (libzstd's `ZSTD_c_targetLength`): for
+    /// `fast`, the acceleration (larger is faster and compresses less;
+    /// negative levels set it to minus the level); for the optimal parsers,
+    /// the match length that ends the search; for the others, unused. 0
+    /// restores the level's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`](crate::Error::ParameterOutOfBound)
+    /// if `len` is over 131072.
+    pub fn set_target_length(&mut self, len: u32) -> crate::error::Result<()> {
+        self.params.set(CParam::TargetLength, len)
+    }
+
+    /// Sets whether literals are Huffman-coded (libzstd's
+    /// `ZSTD_c_literalCompressionMode`). By default
+    /// ([`LiteralCompression::Auto`]) they are, except with `fast` at
+    /// negative levels; [`LiteralCompression::Enabled`] Huffman-codes them
+    /// there too (better ratio, a little slower to compress and decompress).
+    pub fn set_literal_compression(&mut self, mode: LiteralCompression) {
+        self.params.literals = mode;
     }
 
     /// Ends each frame with a content checksum (libzstd's
@@ -346,13 +476,14 @@ impl Compressor {
             return None;
         }
         Some((|| {
-            let (cd, level) = self.dict.for_frame(self.level)?;
-            let cp = cdict::frame_cparams(level, cd.as_deref(), pledged, 0, false);
+            let (cd, level) = self.dict.for_frame(self.level, &self.params)?;
+            let cp = cdict::frame_cparams(level, cd.as_deref(), pledged, &self.params, false);
             let ldm = params::ldm_enabled(&cp);
+            let fp = self.frame_params();
             let m = self
                 .mt
                 .get_or_insert_with(|| alloc::boxed::Box::new(mt::MtCtx::new()));
-            m.init_frame(&self.mt_params, cp, ldm, cd, pledged, self.fparams)?;
+            m.init_frame(&self.mt_params, cp, ldm, cd, pledged, fp)?;
             match dst {
                 Some(d) => {
                     let p = m.compress(src, d, EndOp::End)?;
@@ -440,14 +571,16 @@ impl Compressor {
         if let Some(r) = self.compress_mt(src, None) {
             return r.map(|(v, _)| v);
         }
-        if !matches!(self.dict, cdict::DictSlot::None) {
+        if !matches!(self.dict, cdict::DictSlot::None) || !self.params.is_default() {
+            let fp = self.frame_params();
             return compress::compress_dict_with(
                 &mut self.inner,
                 &mut self.dict,
                 src,
                 self.level,
                 false,
-                self.fparams,
+                fp,
+                &self.params,
             );
         }
         compress::compress_with(&mut self.inner, src, self.level, false, self.fparams)
@@ -463,7 +596,8 @@ impl Compressor {
         if let Some(r) = self.compress_mt(src, Some(&mut *dst)) {
             return r.map(|(_, n)| n);
         }
-        if !matches!(self.dict, cdict::DictSlot::None) {
+        if !matches!(self.dict, cdict::DictSlot::None) || !self.params.is_default() {
+            let fp = self.frame_params();
             return compress::compress_dict_to_slice_with(
                 &mut self.inner,
                 &mut self.dict,
@@ -471,7 +605,8 @@ impl Compressor {
                 dst,
                 self.level,
                 false,
-                self.fparams,
+                fp,
+                &self.params,
             );
         }
         compress::compress_to_slice_with(&mut self.inner, src, dst, self.level, false, self.fparams)
