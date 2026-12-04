@@ -79,6 +79,20 @@ fn decode(c: &mut Criterion) {
                     ),
                 }
             }
+            if enabled("zrip") {
+                let mut d = zrip::DecompressContext::new();
+                match d.decompress_to_slice(&comp, &mut out) {
+                    Ok(n) if out[..n] == data[..] => {
+                        group.bench_function(id("zrip"), |b| {
+                            b.iter(|| d.decompress_to_slice(&comp, &mut out).unwrap())
+                        });
+                    }
+                    r => eprintln!(
+                        "zrip skipped for {name} L{level}: {:?}",
+                        r.map(|_| "wrong output")
+                    ),
+                }
+            }
             group.finish();
         }
     }

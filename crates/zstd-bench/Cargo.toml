@@ -22,6 +22,10 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 # Pure-Rust competitors.
 ruzstd = "0.9"
 structured-zstd = "0.4"
+# zrip compresses at levels -7 to 4 only, and its level numbers don't mean
+# the same thing as libzstd's (different ratios): compare its compression
+# at equal ratio, never at the same level. See profile_encode.rs.
+zrip = "0.8.35"
 
 [[bench]]
 name = "decode"

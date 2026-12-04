@@ -9,7 +9,7 @@ yanked = "deny"
 
 [licenses]
 # Permissive licenses only. zstd-native itself is BSD-3-Clause; the rest come from the
-# benchmark and fuzz tooling (criterion, zstd, ruzstd, structured-zstd).
+# benchmark and fuzz tooling (criterion, zstd, ruzstd, structured-zstd, zrip).
 allow = [
     "0BSD",
     "Apache-2.0",

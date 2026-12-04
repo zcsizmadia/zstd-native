@@ -2,8 +2,8 @@
 //!
 //! `cargo run --release -p zstd-bench --example profile_decode -- <dataset> <level> <lib> <seconds>`
 //! with lib `native` (per-CPU default), `native-asm` / `native-noasm`
-//! (force the asm or Rust Huffman loops), `c`, or `structured`
-//! (structured-zstd), or a streaming mode (`native-<mode>`, `c-<mode>`, see
+//! (force the asm or Rust Huffman loops), `c`, `structured`
+//! (structured-zstd) or `zrip`, or a streaming mode (`native-<mode>`, `c-<mode>`, see
 //! [`STREAM_MODES`]). `native-long` / `native-short` force the prefetching
 //! or the fused sequence loop (`native` takes the prefetching loop only for
 //! the first block after a dictionary is installed).
@@ -99,6 +99,7 @@ fn main() {
         ),
     };
     let mut sd = structured_zstd::decoding::FrameDecoder::new();
+    let mut zd = zrip::DecompressContext::new();
     // `ZSTD_BENCH_ITERS=n` runs exactly n iterations instead of `secs`
     // (fixed work for `perf stat` instruction counts).
     let iters: Option<u64> = std::env::var("ZSTD_BENCH_ITERS")
@@ -165,6 +166,7 @@ fn main() {
                 native.decompress_to_slice(&comp, &mut out).unwrap()
             }
             "structured" => sd.decode_all(&comp, &mut out).unwrap(),
+            "zrip" => zd.decompress_to_slice(&comp, &mut out).unwrap(),
             _ => c.decompress_to_buffer(&comp, &mut out[..]).unwrap(),
         };
         assert_eq!(len, data.len());
