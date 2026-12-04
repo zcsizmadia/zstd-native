@@ -1027,13 +1027,19 @@ fn input_during_end_flush() {
         let out = d.decompress(&got).unwrap();
         assert!(out == data, "{what}: round trip");
     }
-    // `Continue` with input while the end is being flushed: an error in both
+    // `Continue` with input while the end is being flushed: an error in both.
+    // The last 64 KiB of `a` are held back, so the frame's last job is only
+    // created by the `End` call below and its output can't fit in 100 bytes:
+    // the end flush is still going whatever the timing. With exactly two
+    // whole jobs, fast workers (macOS arm64 CI) compressed and flushed both
+    // during the `Continue` calls, and `End` finished in one call.
+    let head = &a[..a.len() - 64 * KB];
     let p = Params::new(3, 2, 512 * KB, 0);
     let mut c = RawCCtx::new(&p, None);
     let mut n = StreamEncoder::new(3);
     set_native(&mut n, &p);
     let mut big = vec![0u8; 1 << 20];
-    for piece in a.chunks(100_000) {
+    for piece in head.chunks(100_000) {
         let mut pos = 0;
         while pos < piece.len() {
             pos += c.compress(&piece[pos..], &mut big, EndOp::Continue).0;
