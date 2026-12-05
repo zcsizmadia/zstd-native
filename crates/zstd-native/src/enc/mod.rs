@@ -378,8 +378,10 @@ impl Compressor {
     /// Today the choices are those of the `fast` strategy with raw literals
     /// (negative levels, or [`LiteralCompression::Disabled`]) and no
     /// dictionary: matches of 8 bytes or more only, a search that steps
-    /// over unmatched data faster, the predefined sequence tables, and a
-    /// raw block when the matches cover little. Such a level compresses
+    /// over unmatched data faster, the predefined sequence tables, a raw
+    /// block when the matches cover little, and Huffman-coded literals in
+    /// blocks over 32 KiB that are almost all literals and compressible
+    /// (text, for example). Such a level compresses
     /// about 1.5 to 3 times as fast, to output 3 to 22% larger: it is a
     /// different speed for ratio trade-off, so compare at equal ratio. Other
     /// levels and parameters are unchanged (and stay byte-identical).

@@ -78,6 +78,38 @@ fn one_shot() {
     );
 }
 
+/// Large blocks of almost only literals take Huffman literals: random
+/// letters from a 16-letter alphabet (4 bits per byte, no 8-byte matches)
+/// compress to about half, where libzstd's raw literals store them raw.
+/// Blocks just at the size limit, and incompressible ones, stay raw.
+#[test]
+fn literal_heavy_blocks() {
+    let mut r = Rng::new(11);
+    let letters: Vec<u8> = (0..300_000).map(|_| b'a' + r.below(16) as u8).collect();
+    for level in [-1, -5, -40] {
+        let mut c = Compressor::new(level);
+        c.set_libzstd_identical(false);
+        for n in [32 * 1024, 32 * 1024 + 1, 100_000, 300_000] {
+            let d = &letters[..n];
+            let what = format!("letters L{level} {n}");
+            let got = c.compress(d).unwrap();
+            round_trip(&what, &got, d);
+            let raw = c_compress(d, level).len();
+            assert!(raw > n, "{what}: libzstd stores it raw ({raw})");
+            if n > 32 * 1024 {
+                assert!(got.len() < n * 6 / 10, "{what}: {} bytes", got.len());
+            } else {
+                assert!(got.len() > n, "{what}: {} bytes", got.len());
+            }
+        }
+        // Incompressible data stays raw.
+        let d = random_corpus(100_000);
+        let got = c.compress(&d).unwrap();
+        round_trip(&format!("random L{level}"), &got, &d);
+        assert!(got.len() > d.len(), "random L{level}: {} bytes", got.len());
+    }
+}
+
 /// Where the mode doesn't apply, the output is libzstd's.
 #[test]
 fn identical_where_unchanged() {
