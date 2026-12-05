@@ -42,6 +42,9 @@
 //! (`ZSTD_c_literalCompressionMode`), `wlog=`, `hlog=`, `clog=`, `slog=`,
 //! `mml=`, `tlen=` and `strat=` (1 = fast ... 9 = btultra2), for example
 //! `ZSTD_BENCH_CPARAMS=lit=on,mml=6,hlog=14`. The output line names them.
+//! `identical=off` turns on zstd-native's own mode
+//! (`Compressor::set_libzstd_identical(false)`; libzstd has none, and
+//! compresses as without it).
 
 use std::time::Instant;
 
@@ -56,6 +59,11 @@ fn c_params(c: &mut zstd::bulk::Compressor<'_>, nc: &mut zstd_native::Compressor
     for kv in list.split(',').filter(|s| !s.is_empty()) {
         let (k, v) = kv.split_once('=').expect("ZSTD_BENCH_CPARAMS: key=value");
         let n = || v.parse::<u32>().expect("ZSTD_BENCH_CPARAMS: number");
+        if k == "identical" {
+            // zstd-native only: libzstd has no such mode
+            nc.set_libzstd_identical(v != "off");
+            continue;
+        }
         let r = match k {
             "lit" => {
                 nc.set_literal_compression(match v {

@@ -24,6 +24,18 @@ section.
     it gives a better speed-for-ratio trade-off than the levels alone.
     Decoding such frames is about 26% slower than decoding raw literals,
     still 1.1-2.3 GB/s on the benchmark host.
+- **zstd-native's own mode** (#65, #118): `set_libzstd_identical(false)`
+  on `Compressor`, `StreamEncoder` and `Encoder` lets the encoder make its
+  own, faster choices; the output is valid zstd but no longer
+  byte-identical to libzstd's. Today it changes the `fast` strategy with
+  raw literals (negative levels) and no dictionary: matches of 8 bytes or
+  more, a search that steps over unmatched data faster, the predefined
+  sequence tables, and a raw block when the matches cover little. Each
+  level then compresses about 1.5 to 3 times as fast, with 3-22% larger
+  output. On the EPYC benchmark host, at equal ratio on the Silesia files
+  in 1-16 KiB frames, it compresses 1.06-1.98x as fast as zrip at zrip's
+  levels -7 to 4 (except -7 at 16 KiB, 0.87x); at 64 KiB, 0.84-1.42x.
+  Other levels and parameters, and the default, are unchanged.
 - `StreamEncoder::set_window_log` is now public and returns a `Result`
   (it panicked on an invalid value and was hidden).
 

@@ -254,6 +254,7 @@ impl Compressor {
     fn frame_params(&self) -> FrameParams {
         FrameParams {
             literals: self.params.literals,
+            native: self.params.native,
             ..self.fparams
         }
     }
@@ -366,6 +367,33 @@ impl Compressor {
     /// there too (better ratio, a little slower to compress and decompress).
     pub fn set_literal_compression(&mut self, mode: LiteralCompression) {
         self.params.literals = mode;
+    }
+
+    /// Whether the output is byte-identical to libzstd 1.6.0's (`true`, the
+    /// default). With `false`, zstd-native makes its own choices where they
+    /// compress faster: the output is valid zstd, which every decoder
+    /// reads, but differs from libzstd's, and from one zstd-native version
+    /// to the next.
+    ///
+    /// Today the choices are those of the `fast` strategy with raw literals
+    /// (negative levels, or [`LiteralCompression::Disabled`]) and no
+    /// dictionary: matches of 8 bytes or more only, a search that steps
+    /// over unmatched data faster, the predefined sequence tables, and a
+    /// raw block when the matches cover little. Such a level compresses
+    /// about 1.5 to 3 times as fast, to output 3 to 22% larger: it is a
+    /// different speed for ratio trade-off, so compare at equal ratio. Other
+    /// levels and parameters are unchanged (and stay byte-identical).
+    ///
+    /// ```
+    /// let mut c = zstd_native::Compressor::new(-1);
+    /// c.set_libzstd_identical(false);
+    /// let data = b"repeat, repeat, repeat, repeat, repeat, repeat".repeat(100);
+    /// let a = c.compress(&data)?;
+    /// assert_eq!(zstd_native::decompress(&a)?, data);
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
+    pub fn set_libzstd_identical(&mut self, identical: bool) {
+        self.params.native = !identical;
     }
 
     /// Ends each frame with a content checksum (libzstd's

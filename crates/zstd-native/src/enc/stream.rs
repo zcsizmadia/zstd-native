@@ -448,6 +448,20 @@ impl StreamEncoder {
         })
     }
 
+    /// Sets whether the next frames are byte-identical to libzstd 1.6.0's
+    /// (see
+    /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_libzstd_identical(&mut self, identical: bool) -> Result<()> {
+        self.set_params(|p| {
+            p.native = !identical;
+            Ok(())
+        })
+    }
+
     /// Applies `f` to the compression parameters, outside a frame only
     /// (libzstd allows some of them mid-frame, for the next frame or for
     /// the next jobs of a multithreaded frame; this encoder is stricter).
@@ -462,6 +476,7 @@ impl StreamEncoder {
     fn frame_params(&self) -> FrameParams {
         FrameParams {
             literals: self.params.literals,
+            native: self.params.native,
             ..self.fparams
         }
     }

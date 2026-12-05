@@ -373,6 +373,7 @@ impl FrameCompressor {
                 &self.prev.fse,
                 &mut self.next.fse,
                 strategy,
+                false, // the splitter is for the optimal parsers
             )
             .ok()?
         } else {
@@ -520,6 +521,7 @@ impl FrameCompressor {
             &mut self.next,
             &self.cp,
             self.fparams.literals,
+            false,
             src.len(),
         )?;
         // libzstd doesn't emit its first block as RLE (zstd <= 1.4.3

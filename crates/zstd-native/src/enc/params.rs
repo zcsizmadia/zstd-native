@@ -85,6 +85,9 @@ pub(crate) struct CParamOverrides {
     pub(crate) strategy: Option<Strategy>,
     /// `ZSTD_c_literalCompressionMode`
     pub(crate) literals: LiteralCompression,
+    /// zstd-native's own choices, not libzstd's (see
+    /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical)).
+    pub(crate) native: bool,
 }
 
 /// The parameters the compression parameter setters check (libzstd's

@@ -68,6 +68,12 @@ pub(crate) const WINDOW_START_INDEX: u32 = 2;
 pub(crate) const HASH_READ_SIZE: usize = 8;
 /// `kSearchStrength`.
 pub(crate) const K_SEARCH_STRENGTH: u32 = 8;
+
+/// The step increase of zstd-native's own fast search
+/// ([`MatchState::native_fast`]): one more byte per 16 searched without a
+/// match (libzstd: per `1 << (K_SEARCH_STRENGTH - 1)`, 128).
+const NATIVE_STEP_INCR: usize = 16;
+
 /// `ZSTD_CURRENT_MAX`: indices above this trigger overflow correction.
 pub(crate) const CURRENT_MAX: u32 = if usize::BITS == 64 {
     3500 << 20
@@ -396,6 +402,11 @@ pub(crate) struct MatchState {
     pub(crate) hash_salt_entropy: u32,
     /// `lazySkipping`
     pub(crate) lazy_skipping: bool,
+    /// The `fast` search of zstd-native's own mode, not libzstd's (see
+    /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical)):
+    /// 8-byte matches, a quicker step increase on misses, and a raw block
+    /// when the matches cover little. Set for each block.
+    pub(crate) native_fast: bool,
     /// `hashLog3`: `min(ZSTD_HASHLOG3_MAX, windowLog)` for the optimal
     /// parser with `minMatch == 3`, else 0 (no table).
     pub(crate) hash_log3: u32,
@@ -447,6 +458,7 @@ impl MatchState {
             hash_salt: 0,
             hash_salt_entropy: 0,
             lazy_skipping: false,
+            native_fast: false,
             hash_log3: 0,
             hash_table3: super::table::Table::new(),
             opt: None,
@@ -681,7 +693,12 @@ impl MatchState {
     pub(crate) fn fill_hash_table(&mut self, buf: &[u8], end: usize, dtlm: TableLoadMethod) {
         const FAST_HASH_FILL_STEP: usize = 3;
         let h_bits = self.cparams.hash_log;
-        let mls = self.cparams.min_match;
+        // zstd-native's own search hashes 8 bytes (`native_fast`).
+        let mls = if self.native_fast {
+            8
+        } else {
+            self.cparams.min_match
+        };
         assert!(end <= buf.len());
         let mut ip = self.window.pos(self.next_to_update);
         // `ip + 3 < iend + 2` with `iend = end - HASH_READ_SIZE`.
@@ -772,7 +789,8 @@ fn hash_at_buf(buf: &[u8], pos: usize, h_bits: u32, mls: u32) -> usize {
 /// previous block's repcodes on entry (libzstd copies `prevCBlock->rep` to
 /// `nextCBlock->rep`) and holds this block's on return. Returns `false`
 /// (`ZSTDbss_noCompress`) for blocks under 7 bytes, which libzstd stores
-/// raw without running the match finder.
+/// raw without running the match finder, and in zstd-native's own mode
+/// ([`MatchState::native_fast`]) for blocks whose matches cover little.
 pub(crate) fn build_seq_store(
     ms: &mut MatchState,
     ss: &mut SeqStore,
@@ -832,6 +850,13 @@ pub(crate) fn build_seq_store(
             }
         }
     };
+    // zstd-native's own mode keeps literals raw (`MatchState::native_fast`):
+    // when the matches cover at most 3 bytes per sequence, the sequences
+    // barely beat a raw block, which skips the entropy stage and the copy
+    // of the literals.
+    if ms.native_fast && end - start - ss.lit_len - last_ll_size <= 3 * ss.nb_seq {
+        return false;
+    }
     ss.store_last_literals(&buf[end - last_ll_size..end]);
     true
 }
@@ -900,6 +925,9 @@ pub(crate) fn compress_block_fast(
 ) -> usize {
     debug_assert!(ms.cparams.strategy == Strategy::Fast);
     let use_cmov = ms.cparams.window_log < 19;
+    if ms.native_fast {
+        return compress_block_fast_native(ms, ss, rep, buf, start, end, use_cmov);
+    }
     match (ms.cparams.min_match, use_cmov) {
         (5, true) => no_dict_generic::<5, true>(ms, ss, rep, buf, start, end),
         (6, true) => no_dict_generic::<6, true>(ms, ss, rep, buf, start, end),
@@ -909,6 +937,26 @@ pub(crate) fn compress_block_fast(
         (6, false) => no_dict_generic::<6, false>(ms, ss, rep, buf, start, end),
         (7, false) => no_dict_generic::<7, false>(ms, ss, rep, buf, start, end),
         (_, false) => no_dict_generic::<4, false>(ms, ss, rep, buf, start, end),
+    }
+}
+
+/// [`compress_block_fast`] in zstd-native's own mode
+/// ([`MatchState::native_fast`]): the noDict search with 8-byte matches.
+/// Not inlined: the libzstd variants keep their code layout.
+#[inline(never)]
+fn compress_block_fast_native(
+    ms: &mut MatchState,
+    ss: &mut SeqStore,
+    rep: &mut [u32; 3],
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    use_cmov: bool,
+) -> usize {
+    if use_cmov {
+        no_dict_generic::<8, true>(ms, ss, rep, buf, start, end)
+    } else {
+        no_dict_generic::<8, false>(ms, ss, rep, buf, start, end)
     }
 }
 
@@ -1017,7 +1065,7 @@ unsafe fn fast_search_rust<const MLS: u32, const USE_CMOV: bool>(
     c: &mut FastCursor,
     rep_offset1: u32,
 ) -> u32 {
-    static DUMMY: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+    static DUMMY: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
     let chk = |p: *const u8, n: usize| {
         debug_assert!(
             (p as usize) >= (s.lowest as usize) && (p as usize) + n <= (s.iend as usize),
@@ -1035,6 +1083,19 @@ unsafe fn fast_search_rust<const MLS: u32, const USE_CMOV: bool>(
             chk(p, HASH_READ_SIZE);
             hash_with(p, hash_prime::<MLS>(), s.shift)
         };
+        // The bytes a candidate must match: 4 (libzstd's `match4Found`), or
+        // 8 for zstd-native's own `MLS` 8 (`MatchState::native_fast`), whose
+        // matches are only kept from 8 bytes on. Both reads end before
+        // `ilimit + 8 <= iend`: `cur` is below `ilimit` and a candidate
+        // before `cur`.
+        let key = |p: *const u8| -> u64 {
+            if MLS == 8 {
+                read_le64(p)
+            } else {
+                u64::from(read32(p))
+            }
+        };
+        let key_len = if MLS == 8 { 8 } else { 4 };
         let match_found = |cur: *const u8, match_idx: u32| -> bool {
             if USE_CMOV {
                 // ZSTD_match4Found_cmov
@@ -1047,9 +1108,9 @@ unsafe fn fast_search_rust<const MLS: u32, const USE_CMOV: bool>(
                     DUMMY.as_ptr(),
                 );
                 if valid {
-                    chk(mval_addr, 4);
+                    chk(mval_addr, key_len);
                 }
-                if read32(cur) != read32(mval_addr) {
+                if key(cur) != key(mval_addr) {
                     return false;
                 }
                 valid
@@ -1057,12 +1118,12 @@ unsafe fn fast_search_rust<const MLS: u32, const USE_CMOV: bool>(
                 // ZSTD_match4Found_branch
                 let mval = if match_idx >= low {
                     let m = base.wrapping_add(match_idx as usize);
-                    chk(m, 4);
-                    read32(m)
+                    chk(m, key_len);
+                    key(m)
                 } else {
-                    read32(cur) ^ 1
+                    key(cur) ^ 1
                 };
-                read32(cur) == mval
+                key(cur) == mval
             }
         };
 
@@ -1177,7 +1238,14 @@ fn no_dict_generic<const MLS: u32, const USE_CMOV: bool>(
     start: usize,
     end: usize,
 ) -> usize {
-    const K_STEP_INCR: usize = 1 << (K_SEARCH_STRENGTH - 1);
+    // zstd-native's own `MLS` 8 (`MatchState::native_fast`) steps up every
+    // 16 bytes without a match, libzstd every 128: sparse data costs few
+    // probes.
+    let step_incr: usize = if MLS == 8 {
+        NATIVE_STEP_INCR
+    } else {
+        1 << (K_SEARCH_STRENGTH - 1)
+    };
 
     let cparams = ms.cparams;
     let hlog = cparams.hash_log;
@@ -1262,7 +1330,7 @@ fn no_dict_generic<const MLS: u32, const USE_CMOV: bool>(
             // (the asm has no `rep_offset1 == 0` case): the whole loop,
             // match handling included, see `block_asm`.
             #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
-            if rep_offset1 != 0 && crate::cpu::Features::detect().bmi2 {
+            if MLS != 8 && rep_offset1 != 0 && crate::cpu::Features::detect().bmi2 {
                 let lit_base = ss.lit_buf.as_mut_ptr();
                 let seq_base = ss.sequences.as_mut_ptr();
                 let mut ctx = super::block_asm::FastCtx {
@@ -1321,7 +1389,7 @@ fn no_dict_generic<const MLS: u32, const USE_CMOV: bool>(
             }
 
             let mut step = step_size;
-            let mut next_step = ip0.wrapping_add(K_STEP_INCR);
+            let mut next_step = ip0.wrapping_add(step_incr);
             let ip1 = ip0.wrapping_add(1);
             let ip2 = ip0.wrapping_add(step);
             let ip3 = ip2.wrapping_add(1);
@@ -1359,7 +1427,7 @@ fn no_dict_generic<const MLS: u32, const USE_CMOV: bool>(
                         step += 1;
                         prefetch_l1(cur.ip0.wrapping_add(1 + 64));
                         prefetch_l1(cur.ip0.wrapping_add(1 + 128));
-                        next_step = next_step.wrapping_add(K_STEP_INCR);
+                        next_step = next_step.wrapping_add(step_incr);
                     }
                     if ip2.wrapping_add(1) >= ilimit {
                         break 'start;
@@ -1599,12 +1667,32 @@ fn ext_dict_mls<const CMOV: bool>(
     start: usize,
     end: usize,
 ) -> usize {
+    // zstd-native's own search hashes 8 bytes (`MatchState::native_fast`):
+    // the table of a frame's earlier blocks is searched with its hash.
+    if ms.native_fast {
+        return ext_dict_native::<CMOV>(ms, ss, rep, buf, start, end);
+    }
     match ms.cparams.min_match {
         5 => ext_dict_generic::<5, CMOV>(ms, ss, rep, buf, start, end),
         6 => ext_dict_generic::<6, CMOV>(ms, ss, rep, buf, start, end),
         7 => ext_dict_generic::<7, CMOV>(ms, ss, rep, buf, start, end),
         _ => ext_dict_generic::<4, CMOV>(ms, ss, rep, buf, start, end),
     }
+}
+
+/// [`ext_dict_mls`] in zstd-native's own mode ([`MatchState::native_fast`]):
+/// the 8-byte hash of the noDict search. Not inlined: the libzstd variants
+/// keep their code layout.
+#[inline(never)]
+fn ext_dict_native<const CMOV: bool>(
+    ms: &mut MatchState,
+    ss: &mut SeqStore,
+    rep: &mut [u32; 3],
+    buf: &[u8],
+    start: usize,
+    end: usize,
+) -> usize {
+    ext_dict_generic::<8, CMOV>(ms, ss, rep, buf, start, end)
 }
 
 /// The extDict segment and the prefix of a block's window, as raw
