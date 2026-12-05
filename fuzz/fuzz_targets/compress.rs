@@ -7,6 +7,8 @@
 //! reused context or streaming with arbitrary input pieces, flushes,
 //! frame ends and output sizes: the output must be byte-identical with
 //! libzstd's for the same calls, and both libraries must decode it back.
+//! In zstd-native's own mode (`set_libzstd_identical(false)`), the output
+//! may differ from libzstd's and must only decode back.
 #![no_main]
 
 use arbitrary::Arbitrary;
@@ -25,6 +27,9 @@ struct Input {
     ops: Vec<(u32, u8, u16)>,
     final_out: u16,
     asm: bool,
+    /// zstd-native's own mode (`set_libzstd_identical(false)`): the output
+    /// may differ from libzstd's, and is only decoded back.
+    native: bool,
     data: Vec<u8>,
 }
 
@@ -43,6 +48,9 @@ fuzz_target!(|input: Input| {
             p.dict
         ),
     };
+    if input.native {
+        e.set_libzstd_identical(false).unwrap();
+    }
     let mut c = c_context(p);
 
     // The content of the frames, and the output of each library.
@@ -51,6 +59,7 @@ fuzz_target!(|input: Input| {
         // ZSTD_compress2 against Compressor, twice on the same contexts (the
         // second frame reuses the tables).
         let mut nc = native_compressor(p);
+        nc.set_libzstd_identical(!input.native);
         let mut want_v = Vec::new();
         let mut got_v = Vec::new();
         let mut content_v = Vec::new();
@@ -75,7 +84,7 @@ fuzz_target!(|input: Input| {
         content = data[..consumed].to_vec();
     }
     assert!(
-        got == want,
+        input.native || got == want,
         "output differs from libzstd: {} (native {} / libzstd {})",
         first_diff(&got, &want),
         head(&got),

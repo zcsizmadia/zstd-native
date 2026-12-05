@@ -462,6 +462,16 @@ impl<W: Write> Encoder<W> {
         Self::param(self.enc.set_literal_compression(mode))
     }
 
+    /// Sets whether the output is byte-identical to libzstd 1.6.0's (see
+    /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write.
+    pub fn set_libzstd_identical(&mut self, identical: bool) -> io::Result<()> {
+        Self::param(self.enc.set_libzstd_identical(identical))
+    }
+
     fn param(r: crate::error::Result<()>) -> io::Result<()> {
         r.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     }

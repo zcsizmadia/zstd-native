@@ -1,0 +1,186 @@
+//! zstd-native's own mode (`set_libzstd_identical(false)`): its output may
+//! differ from libzstd's, so it is checked by decoding it back with both
+//! libraries: one-shot frames on a reused context, streaming with small
+//! windows and flushes (blocks searched against the earlier ones of the
+//! frame), multithreading (jobs after the first start from a prefix), and
+//! every input kind. Where the mode doesn't apply (positive levels, Huffman
+//! literals, dictionaries), the output must stay libzstd's.
+
+use zstd_bench::{
+    Rng, c_compress, int_column_corpus, log_corpus, numeric_corpus, random_corpus,
+    short_period_corpus, source_corpus,
+};
+use zstd_native::{Compressor, Dictionary, EndOp, LiteralCompression, StreamEncoder};
+
+/// Inputs from incompressible to highly repetitive, and mixes of them.
+fn inputs() -> Vec<(String, Vec<u8>)> {
+    let src = source_corpus();
+    let mut mixed = Vec::new();
+    let mut r = Rng::new(7);
+    while mixed.len() < 600_000 {
+        let len = 50 + r.below(5000) as usize;
+        match r.below(4) {
+            0 => {
+                let at = r.below((src.len() - len) as u64) as usize;
+                mixed.extend_from_slice(&src[at..at + len]);
+            }
+            1 => mixed.extend_from_slice(&random_corpus(len)),
+            2 => mixed.extend_from_slice(&numeric_corpus(len)),
+            _ => mixed.extend(core::iter::repeat_n(r.below(256) as u8, len)),
+        }
+    }
+    vec![
+        ("source".into(), src[..src.len().min(1 << 20)].to_vec()),
+        ("log".into(), log_corpus(700_000)),
+        ("numeric".into(), numeric_corpus(300_000)),
+        ("random".into(), random_corpus(300_000)),
+        ("zeros".into(), vec![0u8; 300_000]),
+        ("period".into(), short_period_corpus(300_000)),
+        ("columns".into(), int_column_corpus(300_000, 4, true)),
+        ("mixed".into(), mixed),
+    ]
+}
+
+const SIZES: &[usize] = &[
+    0, 1, 7, 8, 9, 15, 16, 17, 100, 1000, 4096, 70_000, 131_072, 131_073,
+];
+
+#[track_caller]
+fn round_trip(what: &str, compressed: &[u8], data: &[u8]) {
+    let back = zstd_native::decompress(compressed)
+        .unwrap_or_else(|e| panic!("{what}: zstd-native can't decode: {e}"));
+    assert!(back == data, "{what}: zstd-native round trip differs");
+    let back = zstd::bulk::decompress(compressed, data.len().max(1))
+        .unwrap_or_else(|e| panic!("{what}: libzstd can't decode: {e}"));
+    assert!(back == data, "{what}: libzstd round trip differs");
+}
+
+#[test]
+fn one_shot() {
+    let mut differs = 0;
+    for (name, data) in inputs() {
+        for level in [-1, -2, -5, -17, -1000, -131_072] {
+            let mut c = Compressor::new(level);
+            c.set_libzstd_identical(false);
+            for &n in SIZES.iter().chain([data.len()].iter()) {
+                let d = &data[..n.min(data.len())];
+                let what = format!("{name} L{level} {}", d.len());
+                let got = c.compress(d).unwrap();
+                round_trip(&what, &got, d);
+                differs += usize::from(got != c_compress(d, level));
+            }
+        }
+    }
+    // (tiny and incompressible inputs come out the same either way)
+    assert!(
+        differs > 50,
+        "the mode changes the output ({differs} differ)"
+    );
+}
+
+/// Where the mode doesn't apply, the output is libzstd's.
+#[test]
+fn identical_where_unchanged() {
+    let data = &inputs()[0].1[..200_000];
+    for level in [1, 3, 9, 19] {
+        let mut c = Compressor::new(level);
+        c.set_libzstd_identical(false);
+        assert!(
+            c.compress(data).unwrap() == c_compress(data, level),
+            "L{level}"
+        );
+    }
+    // Huffman literals at a negative level.
+    let mut c = Compressor::new(-3);
+    c.set_libzstd_identical(false);
+    c.set_literal_compression(LiteralCompression::Enabled);
+    let want = {
+        let mut cc = zstd::bulk::Compressor::new(-3).unwrap();
+        cc.set_parameter(zstd::zstd_safe::CParameter::LiteralCompressionMode(
+            zstd::zstd_safe::ParamSwitch::Enable,
+        ))
+        .unwrap();
+        cc.compress(data).unwrap()
+    };
+    assert!(
+        c.compress(data).unwrap() == want,
+        "L-3 with Huffman literals"
+    );
+    // A dictionary.
+    let dict = &inputs()[1].1[..20_000];
+    let mut c = Compressor::new(-2);
+    c.set_libzstd_identical(false);
+    c.set_dictionary(dict).unwrap();
+    let mut cc = zstd::bulk::Compressor::with_dictionary(-2, dict).unwrap();
+    let got = c.compress(&data[..50_000]).unwrap();
+    assert!(
+        got == cc.compress(&data[..50_000]).unwrap(),
+        "L-2 with a dictionary"
+    );
+    let back = zstd_native::Decompressor::with_dictionary(Dictionary::new(dict).unwrap())
+        .decompress(&got)
+        .unwrap();
+    assert!(back == data[..50_000], "dictionary round trip");
+}
+
+/// Streaming with small windows and flushes: blocks are then searched
+/// against the frame's earlier blocks, in and out of the window buffer.
+#[test]
+fn streaming() {
+    let mut r = Rng::new(3);
+    for (name, data) in inputs() {
+        let data = &data[..data.len().min(400_000)];
+        for _ in 0..4 {
+            let level = -[1, 2, 4, 9, 40][r.below(5) as usize];
+            let wlog = [10, 11, 14, 17, 0][r.below(5) as usize];
+            let chunk = [1, 100, 3000, 70_000][r.below(4) as usize];
+            let flush_every = [0, 1, 3, 20][r.below(4) as usize];
+            let what = format!("{name} L{level} wlog {wlog} chunk {chunk} flush {flush_every}");
+            let mut e = StreamEncoder::new(level);
+            e.set_libzstd_identical(false).unwrap();
+            e.set_window_log(wlog).unwrap();
+            let mut out = Vec::new();
+            let mut buf = vec![0u8; 1 << 17];
+            let mut ops: Vec<(&[u8], EndOp)> = data
+                .chunks(chunk)
+                .enumerate()
+                .map(|(k, p)| {
+                    let flush = flush_every != 0 && (k + 1) % flush_every == 0;
+                    (p, if flush { EndOp::Flush } else { EndOp::Continue })
+                })
+                .collect();
+            ops.push((&[], EndOp::End));
+            for (mut piece, op) in ops {
+                loop {
+                    let p = e.compress(piece, &mut buf, op).unwrap();
+                    piece = &piece[p.read..];
+                    out.extend_from_slice(&buf[..p.written]);
+                    if piece.is_empty() && (op == EndOp::Continue || p.remaining == 0) {
+                        break;
+                    }
+                }
+            }
+            round_trip(&what, &out, data);
+        }
+    }
+}
+
+/// Jobs after the first start from the previous one's end as a prefix,
+/// loaded with the mode's hash.
+#[test]
+fn multithreaded() {
+    for (name, data) in inputs() {
+        let data = data.repeat(4);
+        for level in [-1, -6] {
+            let mut c = Compressor::new(level);
+            c.set_libzstd_identical(false);
+            c.set_workers(3);
+            c.set_job_size(512 * 1024);
+            round_trip(
+                &format!("{name} L{level} mt"),
+                &c.compress(&data).unwrap(),
+                &data,
+            );
+        }
+    }
+}

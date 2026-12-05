@@ -16,7 +16,8 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
 
 > **Status:** 0.1, the first release. Decompression and compression are
 > complete and heavily tested; the encoder output is byte-identical to
-> libzstd 1.6.0 for the same parameters. The API may still change before
+> libzstd 1.6.0 for the same parameters (unless you opt into zstd-native's
+> own, faster mode with `set_libzstd_identical(false)`). The API may still change before
 > 1.0 (see [Versioning](#versioning)). See the
 > [roadmap](docs/PROPOSAL.md) and the
 > [issues](https://github.com/zcsizmadia/zstd-native/issues).

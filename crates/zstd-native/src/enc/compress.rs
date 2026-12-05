@@ -23,7 +23,7 @@ use super::seq_store::{
     LongLengthType, MAX_LL, MAX_ML, REP_START_VALUE, SeqStore, fill_codes, max_nb_seq,
 };
 use super::sequences::{
-    FseCTables, FseRepeat, LL_PREDEFINED, ML_PREDEFINED, OF_PREDEFINED, SET_COMPRESSED,
+    FseCTables, FseRepeat, LL_PREDEFINED, ML_PREDEFINED, OF_PREDEFINED, SET_BASIC, SET_COMPRESSED,
     build_ctable, encode_sequences, select_encoding_type,
 };
 use crate::error::{Error, Result};
@@ -149,6 +149,11 @@ pub(crate) struct SeqStats {
 /// libzstd's `ZSTD_buildSequencesStatistics`: computes the codes of the
 /// chunk's sequences (at least one), chooses each code's table encoding,
 /// builds `next`'s tables and writes their descriptions to `dst`.
+///
+/// With `predefined` (zstd-native's own mode, not libzstd's), every code
+/// uses its predefined table (unless an offset code is above 28, which the
+/// offsets' table lacks): no histograms, no table to build or describe,
+/// for a slightly larger bitstream.
 pub(crate) fn build_sequences_statistics(
     dst: &mut [u8],
     ss: &mut SeqStore,
@@ -156,10 +161,30 @@ pub(crate) fn build_sequences_statistics(
     prev: &FseCTables,
     next: &mut FseCTables,
     strategy: u32,
+    predefined: bool,
 ) -> Result<SeqStats> {
     let nb_seq = ch.nb_seq();
     debug_assert!(nb_seq != 0);
     chunk_to_codes(ss, ch);
+    if predefined
+        && ss.of_code[ch.seq_start..ch.seq_end]
+            .iter()
+            .all(|&c| u32::from(c) <= DEFAULT_MAX_OFF)
+    {
+        next.ll_repeat = FseRepeat::None;
+        next.of_repeat = FseRepeat::None;
+        next.ml_repeat = FseRepeat::None;
+        next.ll.copy_used(&LL_PREDEFINED);
+        next.of.copy_used(&OF_PREDEFINED);
+        next.ml.copy_used(&ML_PREDEFINED);
+        return Ok(SeqStats {
+            ll_type: SET_BASIC,
+            of_type: SET_BASIC,
+            ml_type: SET_BASIC,
+            size: 0,
+            last_count_size: 0,
+        });
+    }
     let mut count = [0u32; 256];
     let mut stats = SeqStats {
         ll_type: 0,
@@ -283,7 +308,8 @@ pub(crate) fn build_sequences_statistics(
 /// libzstd's `ZSTD_entropyCompressSeqStore` (with `_internal` and
 /// `_wExtLitBuffer`) on the chunk `ch` of `ss`, from a block (or
 /// partition) of `block_size` bytes. Returns 0 when it should be stored
-/// raw.
+/// raw. With `predefined` (zstd-native's own mode), the sequences use the
+/// predefined tables (see [`build_sequences_statistics`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn entropy_compress_seq_store(
     dst: &mut [u8],
@@ -293,9 +319,10 @@ pub(crate) fn entropy_compress_seq_store(
     next: &mut EntropyTables,
     cp: &CParams,
     literals: LiteralCompression,
+    predefined: bool,
     block_size: usize,
 ) -> Result<usize> {
-    let r = entropy_compress_internal(dst, ss, ch, prev, next, cp, literals);
+    let r = entropy_compress_internal(dst, ss, ch, prev, next, cp, literals, predefined);
     let c = match r {
         Ok(0) => return Ok(0),
         Err(Error::OutputTooSmall) if block_size <= dst.len() => return Ok(0),
@@ -309,6 +336,7 @@ pub(crate) fn entropy_compress_seq_store(
     Ok(c)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn entropy_compress_internal(
     dst: &mut [u8],
     ss: &mut SeqStore,
@@ -317,6 +345,7 @@ fn entropy_compress_internal(
     next: &mut EntropyTables,
     cp: &CParams,
     literals: LiteralCompression,
+    predefined: bool,
 ) -> Result<usize> {
     let strategy = cp.strategy as u32;
     let nb_seq = ch.nb_seq();
@@ -356,8 +385,15 @@ fn entropy_compress_internal(
 
     let seq_head = op;
     op += 1;
-    let stats =
-        build_sequences_statistics(&mut dst[op..], ss, ch, &prev.fse, &mut next.fse, strategy)?;
+    let stats = build_sequences_statistics(
+        &mut dst[op..],
+        ss,
+        ch,
+        &prev.fse,
+        &mut next.fse,
+        strategy,
+        predefined,
+    )?;
     op += stats.size;
     dst[seq_head] = ((stats.ll_type << 6) + (stats.of_type << 4) + (stats.ml_type << 2)) as u8;
 
@@ -411,6 +447,10 @@ pub(crate) struct FrameParams {
     /// `ZSTD_c_literalCompressionMode` (not a frame parameter in libzstd,
     /// but carried with them to every block, multithreaded jobs included).
     pub(crate) literals: LiteralCompression,
+    /// zstd-native's own choices, not libzstd's (see
+    /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical));
+    /// carried as the literal mode is.
+    pub(crate) native: bool,
 }
 
 impl Default for FrameParams {
@@ -420,6 +460,7 @@ impl Default for FrameParams {
             checksum: false,
             dict_id: true,
             literals: LiteralCompression::Auto,
+            native: false,
         }
     }
 }
@@ -443,6 +484,9 @@ pub(crate) struct FrameCompressor {
     split: bool,
     /// `blockSizeMax`
     pub(super) block_size_max: usize,
+    /// The frame started from a dictionary (its tables are libzstd's: see
+    /// [`MatchState::native_fast`]).
+    dict_frame: bool,
     /// `stage`
     pub(super) stage: FrameStage,
     /// `pledgedSrcSizePlusOne - 1`: the frame's content size, if known.
@@ -493,6 +537,7 @@ impl FrameCompressor {
             first_block: true,
             split: block_splitter_enabled(&cp),
             block_size_max: bsm,
+            dict_frame: false,
             stage: FrameStage::Init,
             pledged,
             consumed: 0,
@@ -588,6 +633,8 @@ impl FrameCompressor {
         self.ext.pos = 0;
         self.ext.pos_in_sequence = 0;
         self.fparams = FrameParams::default();
+        self.ms.native_fast = false;
+        self.dict_frame = false;
         self.xxh = Xxh64::new();
     }
 
@@ -597,19 +644,30 @@ impl FrameCompressor {
     pub(crate) fn set_frame_params(&mut self, fp: FrameParams) {
         debug_assert!(self.stage == FrameStage::Init && self.consumed == 0);
         self.fparams = fp;
-        self.set_literals(fp.literals);
+        self.set_job_params(fp.literals, fp.native);
     }
 
-    /// Sets the literal compression mode alone, for the jobs of a
-    /// multithreaded frame after the first (which get the frame's other
-    /// parameters through the first job only).
-    pub(crate) fn set_literals(&mut self, mode: LiteralCompression) {
+    /// Sets the literal compression mode and zstd-native's own mode alone,
+    /// for the jobs of a multithreaded frame after the first (which get the
+    /// frame's other parameters through the first job only), before their
+    /// prefix is loaded.
+    pub(crate) fn set_job_params(&mut self, mode: LiteralCompression, native: bool) {
         self.fparams.literals = mode;
+        self.fparams.native = native;
         if let Some(o) = self.ms.opt.as_deref_mut() {
             // ZSTD_buildSeqStore: tell the optimal parser how we expect to
             // compress literals
             o.stats.lit_compressed = mode != LiteralCompression::Disabled;
         }
+        // zstd-native's own fast search: with raw literals (negative
+        // levels), and without a dictionary, whose tables are libzstd's.
+        // Set before any content is in the tables (a prefix is loaded with
+        // its hash).
+        let cp = &self.ms.cparams;
+        self.ms.native_fast = native
+            && cp.strategy == Strategy::Fast
+            && literals_compression_disabled(cp, mode)
+            && !self.dict_frame;
     }
 
     /// Starts a frame of `pledged` bytes (`None`: unknown) with the frame
@@ -688,6 +746,7 @@ impl FrameCompressor {
                 }
             }
         }
+        fc.dict_frame = cdict.is_some();
         fc
     }
 
@@ -859,6 +918,7 @@ impl FrameCompressor {
                 &mut self.next,
                 &self.cp,
                 self.fparams.literals,
+                self.ms.native_fast,
                 end - start,
             )?;
             if !self.first_block && c < RLE_MAX_LENGTH && is_rle(&src[start..end]) {
