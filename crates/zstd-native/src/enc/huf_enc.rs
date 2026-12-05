@@ -65,7 +65,10 @@ pub(crate) enum HufRepeat {
 /// libzstd's `HUF_CElt` table (`HUF_CTABLE_SIZE_ST(255)` `size_t`s): the
 /// header (`HUF_CTableHeader`) unpacked, and per symbol
 /// `nbBits | value << (64 - nbBits)` (bits 0..8: code length, top bits:
-/// code).
+/// code). The elements above `max_symbol_value` are 0 (libzstd leaves them
+/// stale): a table is built over the previous block's
+/// ([`huf_build_ctable`] clears both alphabets), and [`codes_fit`] checks
+/// all 256.
 #[derive(Clone)]
 pub(crate) struct HufCTable {
     /// Header `tableLog`: the longest code.
@@ -338,18 +341,20 @@ struct NodeElt {
     nb_bits: u8,
 }
 
-/// libzstd's `huffNodeTable`: `2 * 256` nodes. libzstd's `huffNode` is
-/// `huffNode0 + 1` (index -1 is a sentinel), so huffNode index `i` is
-/// `nodes[i + 1]` here.
+/// libzstd's `huffNodeTable`: `2 * 256` nodes (the reference build of the
+/// tests; [`huf_build_ctable`] sizes its table by the number of symbols).
+#[cfg(test)]
 type NodeTable = [NodeElt; 2 * (HUF_SYMBOLVALUE_MAX as usize + 1)];
 
-/// `huffNode[i]` (see [`NodeTable`]).
+/// `huffNode[i]`: libzstd's `huffNode` is `huffNode0 + 1` (index -1 is a
+/// sentinel), so huffNode index `i` is `nodes[i + 1]` here.
 macro_rules! h {
     ($nodes:expr, $i:expr) => {
         $nodes[($i + 1) as usize]
     };
 }
 
+#[cfg(test)]
 const STARTNODE: i32 = HUF_SYMBOLVALUE_MAX as i32 + 1;
 const RANK_POSITION_TABLE_SIZE: usize = 192;
 const RANK_POSITION_MAX_COUNT_LOG: u32 = 32;
@@ -432,6 +437,7 @@ fn simple_quick_sort(arr: &mut [NodeElt], mut low: i32, mut high: i32) {
 /// chain of dependent increments through memory. The running sum of the
 /// bucket starts is kept in a register (libzstd's prefix sum reads each
 /// sum back from memory) and stops at the largest count's bucket.
+#[inline(always)]
 fn huf_sort(huff_node: &mut [NodeElt], count: &[u32; 256], nz: &[u8]) {
     let k = nz.len();
     // Bucket sizes, counted in two tables (symbols of equal counts, common
@@ -497,8 +503,12 @@ fn huf_sort(huff_node: &mut [NodeElt], count: &[u32; 256], nz: &[u8]) {
 /// libzstd's `HUF_buildTree`: an unlimited-depth Huffman tree over the
 /// sorted nodes, of which `huffNode[last + 1..]` have a zero count. Returns
 /// the index of the last (smallest) non-zero symbol.
-fn huf_build_tree(nodes: &mut NodeTable, last: u32) -> i32 {
-    let mut node_nb = STARTNODE;
+///
+/// The new nodes go to `huffNode[start..]`: libzstd's `STARTNODE` (256),
+/// or anywhere after the last non-zero symbol (the zero counts are not
+/// read again). The node numbers differ, the code lengths don't.
+fn huf_build_tree<const N: usize>(nodes: &mut [NodeElt; N], last: u32, start: i32) -> i32 {
+    let mut node_nb = start;
     let mut non_null_rank = last as i32;
     // libzstd assumes at least one non-zero count (two, really).
     while non_null_rank > 0 && h!(nodes, non_null_rank).count == 0 {
@@ -527,9 +537,9 @@ fn huf_build_tree(nodes: &mut NodeTable, last: u32) -> i32 {
     // runs that predict well. The same picks as libzstd's, which reads the
     // counts from the table each time: only the node created here changes
     // a count, see below. (The loads are clamped to the table: an index past
-    // it, which libzstd would read, is only reached by picking the -1
-    // sentinel, which counts that sum below 2^31 never do.)
-    let count_at = |nodes: &NodeTable, i: i32| h!(nodes, i.clamp(-1, 2 * STARTNODE - 2)).count;
+    // it is only read after the last pick, or by picking the -1 sentinel,
+    // which counts that sum below 2^31 never do.)
+    let count_at = |nodes: &[NodeElt; N], i: i32| h!(nodes, i.clamp(-1, N as i32 - 2)).count;
     let mut s_count = count_at(nodes, low_s);
     let mut n_count = count_at(nodes, low_n);
     while node_nb <= node_root {
@@ -568,7 +578,7 @@ fn huf_build_tree(nodes: &mut NodeTable, last: u32) -> i32 {
     // Distribute weights (unlimited tree height).
     h!(nodes, node_root).nb_bits = 0;
     let mut n = node_root - 1;
-    while n >= STARTNODE {
+    while n >= start {
         let p = i32::from(h!(nodes, n).parent);
         h!(nodes, n).nb_bits = h!(nodes, p).nb_bits.wrapping_add(1);
         n -= 1;
@@ -583,7 +593,11 @@ fn huf_build_tree(nodes: &mut NodeTable, last: u32) -> i32 {
 /// libzstd's `HUF_setMaxHeight`: limits the code lengths to
 /// `target_nb_bits`, keeping a complete prefix code. Returns the longest
 /// code length after the change.
-fn huf_set_max_height(nodes: &mut NodeTable, last_non_null: u32, target_nb_bits: u32) -> u32 {
+fn huf_set_max_height<const N: usize>(
+    nodes: &mut [NodeElt; N],
+    last_non_null: u32,
+    target_nb_bits: u32,
+) -> u32 {
     let largest_bits = u32::from(h!(nodes, last_non_null as i32).nb_bits);
     // Early exit: no element above target.
     if largest_bits <= target_nb_bits {
@@ -712,16 +726,16 @@ fn huf_set_max_height(nodes: &mut NodeTable, last_non_null: u32, target_nb_bits:
 /// `coded` holds, in symbol order, every symbol that may have a code (the
 /// others of `0..=max_symbol_value` get a zero length, as in libzstd, whose
 /// loops visit them all to assign nothing).
+#[inline(always)]
 fn huf_build_ctable_from_tree(
     ct: &mut HufCTable,
-    nodes: &NodeTable,
+    nodes: &[NodeElt],
     non_null_rank: i32,
     coded: &[u8],
     max_symbol_value: u32,
     max_nb_bits: u32,
 ) {
     let mut val_per_rank = [0u16; HUF_TABLELOG_MAX as usize + 1];
-    let alphabet_size = max_symbol_value as usize + 1;
     // Two tables: neighbours in the sorted order mostly have the same
     // length, and one counter would make a chain of increments.
     let mut nb_per_rank2 = [[0u16; HUF_TABLELOG_MAX as usize + 1]; 2];
@@ -741,7 +755,12 @@ fn huf_build_ctable_from_tree(
         min += nb_per_rank2[0][n] + nb_per_rank2[1][n];
         min >>= 1;
     }
-    ct.elts[..alphabet_size].fill(0);
+    // The table may be the previous block's (see `huf_compress_internal`):
+    // its alphabet is cleared too. A longer code left above the alphabet
+    // would fail `codes_fit`, which checks all 256 elements (every table
+    // has zeros above its `max_symbol_value`).
+    let clear = max_symbol_value.max(ct.max_symbol_value).min(255) as usize + 1;
+    ct.elts[..clear].fill(0);
     for n in 0..=non_null_rank {
         let node = h!(nodes, n);
         ct.elts[node.byte as usize] = u64::from(node.nb_bits); // HUF_setNbBits
@@ -785,16 +804,41 @@ pub(crate) fn huf_build_ctable(
     if k as u64 > 1u64 << max_nb_bits.min(32) {
         return Err(Error::Corrupted);
     }
-    let mut nodes: NodeTable = [NodeElt::default(); 2 * (HUF_SYMBOLVALUE_MAX as usize + 1)];
+    // The tree's new nodes follow the leaves (see `huf_build_tree`): the
+    // node table needs `2 * k` entries (with the sentinel and a clamped
+    // read past the root), and a small block's few symbols don't pay for
+    // zeroing libzstd's 512.
+    let nz = &nz[..k];
+    match k {
+        0..=64 => build_ctable_nodes::<128>(ct, count, nz, max_symbol_value, max_nb_bits),
+        65..=128 => build_ctable_nodes::<256>(ct, count, nz, max_symbol_value, max_nb_bits),
+        _ => build_ctable_nodes::<512>(ct, count, nz, max_symbol_value, max_nb_bits),
+    }
+}
+
+/// [`huf_build_ctable`] for the symbols `nz` (`nz.len() <= N / 2`) with a
+/// node table of `N` entries. The sort and the code assignment are inlined
+/// (`#[inline(always)]`): called from the three sizes, they would no longer
+/// be, and the calls cost more instructions than the smaller tables save.
+fn build_ctable_nodes<const N: usize>(
+    ct: &mut HufCTable,
+    count: &[u32; 256],
+    nz: &[u8],
+    max_symbol_value: u32,
+    max_nb_bits: u32,
+) -> Result<u32> {
+    let k = nz.len();
+    debug_assert!(2 * k <= N);
+    let mut nodes = [NodeElt::default(); N];
 
     // Sort, decreasing order.
-    huf_sort(&mut nodes[1..], count, &nz[..k]);
+    huf_sort(&mut nodes[1..], count, nz);
 
-    // Build the tree.
-    let non_null_rank = huf_build_tree(&mut nodes, k.saturating_sub(1) as u32);
+    // Build the tree, its new nodes after the leaves.
+    let non_null_rank = huf_build_tree(&mut nodes, k.saturating_sub(1) as u32, k.max(1) as i32);
     // With no non-zero count (never asked for), libzstd gives symbol 0 a
     // code.
-    let coded: &[u8] = if k == 0 { &[0] } else { &nz[..k] };
+    let coded: &[u8] = if k == 0 { &[0] } else { nz };
     if max_nb_bits > HUF_TABLELOG_MAX
         && u32::from(h!(nodes, non_null_rank).nb_bits) > HUF_TABLELOG_MAX
     {
@@ -1214,6 +1258,22 @@ fn huf_compress_ctable_internal(
 const SUSPECT_INCOMPRESSIBLE_SAMPLE_SIZE: usize = 4096;
 const SUSPECT_INCOMPRESSIBLE_SAMPLE_RATIO: usize = 10;
 
+/// The table of [`huf_compress_internal`]: builds it into `table` and
+/// writes its description to `dst`; returns the description's size.
+fn huf_build_and_write_ctable(
+    dst: &mut [u8],
+    table: &mut HufCTable,
+    count: &[u32; 256],
+    max_symbol_value: u32,
+    huff_log: u32,
+    src_size: usize,
+    flags: u32,
+) -> Result<usize> {
+    let huff_log = huf_optimal_table_log(huff_log, src_size, max_symbol_value, table, count, flags);
+    let huff_log = huf_build_ctable(table, count, max_symbol_value, huff_log)?;
+    huf_write_ctable(dst, table, max_symbol_value, huff_log)
+}
+
 /// libzstd's `HUF_compress_internal`.
 #[allow(clippy::too_many_arguments)]
 fn huf_compress_internal(
@@ -1301,39 +1361,56 @@ fn huf_compress_internal(
         ));
     }
 
-    // Build the Huffman tree.
+    // Build the Huffman tree and write the table description. libzstd
+    // builds into its workspace and copies the table over the old one if it
+    // is used; with no old table to weigh it against, the old one isn't
+    // read, and the table is built in its place (when the result is not
+    // used, callers go back to the previous one: `huf_compress1x_repeat`).
+    if *repeat == HufRepeat::None {
+        let h_size = huf_build_and_write_ctable(
+            dst,
+            old_huf_table,
+            &count,
+            max_symbol_value,
+            huff_log,
+            src_size,
+            flags,
+        )?;
+        if h_size + 12 >= src_size {
+            return Ok(0);
+        }
+        return Ok(huf_compress_ctable_internal(
+            dst,
+            h_size,
+            src,
+            four_streams,
+            old_huf_table,
+        ));
+    }
     let mut table = HufCTable::new();
-    huff_log = huf_optimal_table_log(
-        huff_log,
-        src_size,
-        max_symbol_value,
+    let h_size = huf_build_and_write_ctable(
+        dst,
         &mut table,
         &count,
+        max_symbol_value,
+        huff_log,
+        src_size,
         flags,
-    );
-    huff_log = huf_build_ctable(&mut table, &count, max_symbol_value, huff_log)?;
-
-    // Write the table description.
-    let h_size = huf_write_ctable(dst, &table, max_symbol_value, huff_log)?;
+    )?;
     // Is the previous table better?
-    if *repeat != HufRepeat::None {
-        let old_size = huf_estimate_compressed_size(old_huf_table, &count, max_symbol_value);
-        let new_size = huf_estimate_compressed_size(&table, &count, max_symbol_value);
-        if old_size <= h_size + new_size || h_size + 12 >= src_size {
-            return Ok(huf_compress_ctable_internal(
-                dst,
-                0,
-                src,
-                four_streams,
-                old_huf_table,
-            ));
-        }
+    let old_size = huf_estimate_compressed_size(old_huf_table, &count, max_symbol_value);
+    let new_size = huf_estimate_compressed_size(&table, &count, max_symbol_value);
+    if old_size <= h_size + new_size || h_size + 12 >= src_size {
+        return Ok(huf_compress_ctable_internal(
+            dst,
+            0,
+            src,
+            four_streams,
+            old_huf_table,
+        ));
     }
 
     // Use the new table.
-    if h_size + 12 >= src_size {
-        return Ok(0);
-    }
     *repeat = HufRepeat::None;
     *old_huf_table = table; // save the new table
     Ok(huf_compress_ctable_internal(
@@ -1361,6 +1438,10 @@ fn huf_compress_internal(
 ///   or only the stream when the previous table was used — then `*repeat`
 ///   is left `!= None`. When a new table is used, `*repeat` becomes `None`
 ///   and `huf_table` holds the new table (even if the result is then 0);
+///   with `*repeat == None` on entry, `huf_table` may change whatever the
+///   result (libzstd leaves it as it was on 0 and errors: its callers then
+///   go back to the previous block's table, as
+///   [`compress_literals`](super::literals::compress_literals) does);
 /// - `Err`: as libzstd's error codes (callers treat it like 0).
 pub(crate) fn huf_compress1x_repeat(
     dst: &mut [u8],
@@ -1538,7 +1619,7 @@ mod tests {
         }
         let mut nodes: NodeTable = [NodeElt::default(); 512];
         reference_sort(&mut nodes[1..], count, max_symbol_value);
-        let non_null_rank = huf_build_tree(&mut nodes, max_symbol_value);
+        let non_null_rank = huf_build_tree(&mut nodes, max_symbol_value, STARTNODE);
         if max_nb_bits > HUF_TABLELOG_MAX
             && u32::from(h!(nodes, non_null_rank).nb_bits) > HUF_TABLELOG_MAX
         {
@@ -1665,9 +1746,11 @@ mod tests {
             let card = huf_cardinality(&count, msv);
             let need = huf_min_table_log(card.max(1));
             let max_bits = need + r.below(u64::from(14 - need.min(13))) as u32;
-            // the same garbage table to start from
+            // the same garbage table to start from (zeros above its
+            // `max_symbol_value`, as every table: see `codes_fit`)
             let mut want = HufCTable::new();
-            for e in want.elts.iter_mut() {
+            want.max_symbol_value = r.below(256) as u32;
+            for e in &mut want.elts[..=want.max_symbol_value as usize] {
                 *e = r.next();
             }
             let mut got = want.clone();
@@ -1675,7 +1758,12 @@ mod tests {
             let g = huf_build_ctable(&mut got, &count, msv, max_bits);
             assert_eq!(g, w, "iter {iter}");
             if w.is_ok() {
-                assert_eq!(got.elts, want.elts, "iter {iter}");
+                // libzstd leaves the elements above the alphabet as they
+                // were; zstd-native clears them (see `codes_fit`).
+                let a = msv as usize + 1;
+                assert_eq!(got.elts[..a], want.elts[..a], "iter {iter}");
+                assert!(got.elts[a..].iter().all(|&e| e == 0), "iter {iter}");
+                assert!(codes_fit(&got), "iter {iter}");
                 assert_eq!(got.table_log, want.table_log);
                 assert_eq!(got.max_symbol_value, want.max_symbol_value);
             }
