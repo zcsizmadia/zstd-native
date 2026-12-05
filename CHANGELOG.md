@@ -30,11 +30,14 @@ section.
   byte-identical to libzstd's. Today it changes the `fast` strategy with
   raw literals (negative levels) and no dictionary: matches of 8 bytes or
   more, a search that steps over unmatched data faster, the predefined
-  sequence tables, and a raw block when the matches cover little. Each
+  sequence tables, a raw block when the matches cover little, and
+  Huffman-coded literals in blocks over 32 KiB that are almost all
+  literals and compressible. Each
   level then compresses about 1.5 to 3 times as fast, with 3-22% larger
   output. On the EPYC benchmark host, at equal ratio on the Silesia files
   in 1-16 KiB frames, it compresses 1.06-1.98x as fast as zrip at zrip's
-  levels -7 to 4 (except -7 at 16 KiB, 0.87x); at 64 KiB, 0.84-1.42x.
+  levels -7 to 4 (except -7 at 16 KiB, 0.87x); at 64 KiB, 1.00-1.42x
+  (except -7, 0.87x).
   Other levels and parameters, and the default, are unchanged.
 - `StreamEncoder::set_window_log` is now public and returns a `Result`
   (it panicked on an invalid value and was hidden).

@@ -917,7 +917,13 @@ impl FrameCompressor {
                 &self.prev,
                 &mut self.next,
                 &self.cp,
-                self.fparams.literals,
+                // zstd-native's own mode: Huffman literals for large blocks
+                // of almost only literals (`MatchState::huf_block`).
+                if self.ms.native_fast && self.ms.huf_block {
+                    LiteralCompression::Enabled
+                } else {
+                    self.fparams.literals
+                },
                 self.ms.native_fast,
                 end - start,
             )?;

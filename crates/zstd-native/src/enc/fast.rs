@@ -74,6 +74,58 @@ pub(crate) const K_SEARCH_STRENGTH: u32 = 8;
 /// match (libzstd: per `1 << (K_SEARCH_STRENGTH - 1)`, 128).
 const NATIVE_STEP_INCR: usize = 16;
 
+/// zstd-native's own mode ([`MatchState::native_fast`]) Huffman-codes the
+/// literals of blocks over this size whose matches cover under 1/8 of
+/// them, when [`literal_heavy`] finds them compressible.
+const LITERAL_HEAVY_MIN_BLOCK: usize = 32 * 1024;
+/// The bytes at the start of a block that [`literal_heavy`] samples.
+const LITERAL_HEAVY_SAMPLE: usize = 4096;
+/// The order-0 entropy (bits per byte, 8.8 fixed point) up to which
+/// [`literal_heavy`] takes a block's literals as compressible: 6.09 bits.
+const LITERAL_HEAVY_MAX_ENTROPY_FP8: u64 = 6 * 256 + 24;
+
+/// log2(`x`) in 8.8 fixed point, linear between powers of two (exact at
+/// them, at most 0.09 low in between).
+fn log2_fp8(x: u32) -> u64 {
+    if x <= 1 {
+        return 0;
+    }
+    let msb = 31 - x.leading_zeros();
+    let mantissa = if msb > 8 {
+        x >> (msb - 8)
+    } else {
+        x << (8 - msb)
+    };
+    u64::from(msb * 256 + mantissa - 256)
+}
+
+/// Whether `block`, whose matches cover `matched` of its bytes, is one
+/// whose literals zstd-native's own mode Huffman-codes: over
+/// [`LITERAL_HEAVY_MIN_BLOCK`] bytes, under 1/8 matched, and its first
+/// [`LITERAL_HEAVY_SAMPLE`] bytes (nearly all literals) at most
+/// [`LITERAL_HEAVY_MAX_ENTROPY_FP8`] bits per byte. Raw literals compress
+/// nothing; Huffman takes text and much binary data to 4-6 bits per byte.
+#[cold]
+#[inline(never)]
+fn literal_heavy(block: &[u8], matched: usize) -> bool {
+    if block.len() <= LITERAL_HEAVY_MIN_BLOCK || matched >= block.len() / 8 {
+        return false;
+    }
+    let sample = &block[..LITERAL_HEAVY_SAMPLE];
+    let mut count = [0u32; 256];
+    for &b in sample {
+        count[b as usize] += 1;
+    }
+    let n = sample.len() as u32;
+    let log2_n = log2_fp8(n);
+    let bits: u64 = count
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| u64::from(c) * (log2_n - log2_fp8(c)))
+        .sum();
+    bits <= LITERAL_HEAVY_MAX_ENTROPY_FP8 * u64::from(n)
+}
+
 /// `ZSTD_CURRENT_MAX`: indices above this trigger overflow correction.
 pub(crate) const CURRENT_MAX: u32 = if usize::BITS == 64 {
     3500 << 20
@@ -407,6 +459,11 @@ pub(crate) struct MatchState {
     /// 8-byte matches, a quicker step increase on misses, and a raw block
     /// when the matches cover little. Set for each block.
     pub(crate) native_fast: bool,
+    /// In zstd-native's own mode ([`native_fast`](Self::native_fast)): the
+    /// last block searched is a large one of almost only literals, which
+    /// compress with Huffman (see [`literal_heavy`]). Set by
+    /// [`build_seq_store`].
+    pub(crate) huf_block: bool,
     /// `hashLog3`: `min(ZSTD_HASHLOG3_MAX, windowLog)` for the optimal
     /// parser with `minMatch == 3`, else 0 (no table).
     pub(crate) hash_log3: u32,
@@ -459,6 +516,7 @@ impl MatchState {
             hash_salt_entropy: 0,
             lazy_skipping: false,
             native_fast: false,
+            huf_block: false,
             hash_log3: 0,
             hash_table3: super::table::Table::new(),
             opt: None,
@@ -790,7 +848,8 @@ fn hash_at_buf(buf: &[u8], pos: usize, h_bits: u32, mls: u32) -> usize {
 /// `nextCBlock->rep`) and holds this block's on return. Returns `false`
 /// (`ZSTDbss_noCompress`) for blocks under 7 bytes, which libzstd stores
 /// raw without running the match finder, and in zstd-native's own mode
-/// ([`MatchState::native_fast`]) for blocks whose matches cover little.
+/// ([`MatchState::native_fast`]) for blocks whose matches cover little,
+/// unless their literals compress with Huffman ([`MatchState::huf_block`]).
 pub(crate) fn build_seq_store(
     ms: &mut MatchState,
     ss: &mut SeqStore,
@@ -850,12 +909,17 @@ pub(crate) fn build_seq_store(
             }
         }
     };
-    // zstd-native's own mode keeps literals raw (`MatchState::native_fast`):
-    // when the matches cover at most 3 bytes per sequence, the sequences
-    // barely beat a raw block, which skips the entropy stage and the copy
-    // of the literals.
-    if ms.native_fast && end - start - ss.lit_len - last_ll_size <= 3 * ss.nb_seq {
-        return false;
+    // zstd-native's own mode keeps literals raw (`MatchState::native_fast`),
+    // except in large blocks of almost only literals, which compress with
+    // Huffman (`literal_heavy`). Otherwise, when the matches cover at most
+    // 3 bytes per sequence, the sequences barely beat a raw block, which
+    // skips the entropy stage and the copy of the literals.
+    if ms.native_fast {
+        let matched = end - start - ss.lit_len - last_ll_size;
+        ms.huf_block = literal_heavy(&buf[start..end], matched);
+        if !ms.huf_block && matched <= 3 * ss.nb_seq {
+            return false;
+        }
     }
     ss.store_last_literals(&buf[end - last_ll_size..end]);
     true
