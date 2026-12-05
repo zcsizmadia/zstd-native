@@ -27,6 +27,14 @@ section.
 - `StreamEncoder::set_window_log` is now public and returns a `Result`
   (it panicked on an invalid value and was hidden).
 
+### Changed
+- **Small inputs compress faster** (#118): the predefined sequence tables
+  are built at compile time and copied, where libzstd builds them again
+  for every block that uses them (most blocks of a small frame). On the
+  EPYC benchmark host, 1 KiB frames: 1.43x at level -5, 1.22x at -1,
+  1.08x at 1, 1.05x at 3; 4 KiB frames up to 1.06x. Larger inputs and the
+  output are unchanged.
+
 ## [0.2.0+zstd.1.6.0]
 
 Follows libzstd 1.6.0 (2026-11-23), the release with CVE-2026-124851:

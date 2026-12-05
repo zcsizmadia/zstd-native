@@ -3,6 +3,7 @@
 //! tables, and the backward sequence bitstream.
 
 use super::bitwriter::BitWriter;
+use super::compress::DEFAULT_MAX_OFF;
 use super::fse_enc::{
     FSE_NCOUNTBOUND, FseCState, FseCTable, fse_normalize_count, fse_optimal_table_log,
     fse_write_ncount,
@@ -10,7 +11,9 @@ use super::fse_enc::{
 use super::literals::STRAT_LAZY;
 use super::seq_store::SeqDef;
 use crate::error::{Error, Result};
-use crate::fse::{LL_BITS, ML_BITS};
+use crate::fse::{
+    LL_BITS, LL_DEFAULT_NORM, MAX_LL, MAX_ML, ML_BITS, ML_DEFAULT_NORM, OF_DEFAULT_NORM,
+};
 
 /// The sequence tables: `MaxLL + 1` (36), `MaxOff + 1` (32) and `MaxML + 1` (53)
 /// symbols, with the symbol dimension rounded up to a power of two so
@@ -19,6 +22,17 @@ use crate::fse::{LL_BITS, ML_BITS};
 pub(crate) type LlCTable = FseCTable<512, 64>;
 pub(crate) type OfCTable = FseCTable<256, 32>;
 pub(crate) type MlCTable = FseCTable<512, 64>;
+
+/// The predefined tables, built at compile time (libzstd builds them for
+/// every block that uses them: `ZSTD_buildCTable`'s `set_basic`), with
+/// libzstd's `LL_defaultNormLog`, `OF_defaultNormLog` and
+/// `ML_defaultNormLog`.
+pub(crate) static LL_PREDEFINED: LlCTable =
+    FseCTable::predefined(&LL_DEFAULT_NORM, MAX_LL as u32, 6);
+pub(crate) static OF_PREDEFINED: OfCTable =
+    FseCTable::predefined(&OF_DEFAULT_NORM, DEFAULT_MAX_OFF, 5);
+pub(crate) static ML_PREDEFINED: MlCTable =
+    FseCTable::predefined(&ML_DEFAULT_NORM, MAX_ML as u32, 6);
 
 /// libzstd's `LL_bits` and `ML_bits`, padded to 256 entries so a `u8` code
 /// indexes them without a bounds check (the padding is never read).
@@ -238,6 +252,8 @@ pub(crate) fn select_encoding_type<const N: usize, const S: usize>(
 
 /// libzstd's `ZSTD_buildCTable`: builds `next` for the chosen encoding and
 /// writes its description (RLE byte or normalized counts) to `dst`.
+/// `predefined` is the predefined table ([`LL_PREDEFINED`], [`OF_PREDEFINED`]
+/// or [`ML_PREDEFINED`]), copied instead of built again.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_ctable<const N: usize, const S: usize>(
     dst: &mut [u8],
@@ -247,9 +263,7 @@ pub(crate) fn build_ctable<const N: usize, const S: usize>(
     count: &mut [u32],
     max: u32,
     codes: &[u8],
-    default_norm: &[i16],
-    default_norm_log: u32,
-    default_max: u32,
+    predefined: &FseCTable<N, S>,
     prev: &FseCTable<N, S>,
 ) -> Result<usize> {
     match encoding {
@@ -266,7 +280,7 @@ pub(crate) fn build_ctable<const N: usize, const S: usize>(
             Ok(0)
         }
         SET_BASIC => {
-            next.build(default_norm, default_max, default_norm_log)?;
+            next.copy_used(predefined);
             Ok(0)
         }
         _ => {
@@ -462,6 +476,43 @@ mod tests {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
+
+    /// Copying a predefined table over any earlier table leaves exactly
+    /// what building it there leaves (libzstd's `set_basic`).
+    #[test]
+    fn predefined_tables_match_build() {
+        fn check<const N: usize, const S: usize>(
+            p: &FseCTable<N, S>,
+            norm: &[i16],
+            max: u32,
+            log: u32,
+            rle: u8,
+        ) {
+            // A fresh table, and one left over from an RLE table and from a
+            // larger table: `copy_used` doesn't touch what `build` doesn't.
+            let big_log = N.trailing_zeros();
+            let mut big = vec![1i16; S];
+            big[0] = (1i16 << big_log) - (S as i16 - 1);
+            for prior in 0..3 {
+                let mut built = FseCTable::<N, S>::new();
+                match prior {
+                    1 => built.build_rle(rle),
+                    2 => built.build(&big, S as u32 - 1, big_log).unwrap(),
+                    _ => {}
+                }
+                let mut copied = built.clone();
+                built.build(norm, max, log).unwrap();
+                copied.copy_used(p);
+                assert_eq!(built.table_log, copied.table_log);
+                assert_eq!(built.max_symbol_value, copied.max_symbol_value);
+                assert_eq!(built.state_table, copied.state_table);
+                assert_eq!(built.symbol_tt, copied.symbol_tt);
+            }
+        }
+        check(&LL_PREDEFINED, &LL_DEFAULT_NORM, MAX_LL as u32, 6, 35);
+        check(&OF_PREDEFINED, &OF_DEFAULT_NORM, DEFAULT_MAX_OFF, 5, 31);
+        check(&ML_PREDEFINED, &ML_DEFAULT_NORM, MAX_ML as u32, 6, 52);
+    }
 
     /// `ZSTD_encodeSequences` field by field, as libzstd writes it.
     fn reference(

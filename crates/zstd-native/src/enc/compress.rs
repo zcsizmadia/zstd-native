@@ -23,7 +23,8 @@ use super::seq_store::{
     LongLengthType, MAX_LL, MAX_ML, REP_START_VALUE, SeqStore, fill_codes, max_nb_seq,
 };
 use super::sequences::{
-    FseCTables, FseRepeat, SET_COMPRESSED, build_ctable, encode_sequences, select_encoding_type,
+    FseCTables, FseRepeat, LL_PREDEFINED, ML_PREDEFINED, OF_PREDEFINED, SET_COMPRESSED,
+    build_ctable, encode_sequences, select_encoding_type,
 };
 use crate::error::{Error, Result};
 use crate::fse::{
@@ -199,9 +200,7 @@ pub(crate) fn build_sequences_statistics(
         &mut count,
         max,
         ll_codes,
-        &LL_DEFAULT_NORM,
-        6,
-        FSE_MAX_LL as u32,
+        &LL_PREDEFINED,
         &prev.ll,
     )?;
     if stats.ll_type == SET_COMPRESSED {
@@ -237,9 +236,7 @@ pub(crate) fn build_sequences_statistics(
         &mut count,
         max,
         of_codes,
-        &OF_DEFAULT_NORM,
-        5,
-        DEFAULT_MAX_OFF,
+        &OF_PREDEFINED,
         &prev.of,
     )?;
     if stats.of_type == SET_COMPRESSED {
@@ -272,9 +269,7 @@ pub(crate) fn build_sequences_statistics(
         &mut count,
         max,
         ml_codes,
-        &ML_DEFAULT_NORM,
-        6,
-        FSE_MAX_ML as u32,
+        &ML_PREDEFINED,
         &prev.ml,
     )?;
     if stats.ml_type == SET_COMPRESSED {
