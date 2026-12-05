@@ -382,7 +382,7 @@ impl Compressor {
     /// block when the matches cover little, and Huffman-coded literals in
     /// blocks over 32 KiB that are almost all literals and compressible
     /// (text, for example). Such a level compresses
-    /// about 1.5 to 3 times as fast, to output 3 to 22% larger: it is a
+    /// about 2 to 4.4 times as fast, to output 4 to 30% larger: it is a
     /// different speed for ratio trade-off, so compare at equal ratio. Other
     /// levels and parameters are unchanged (and stay byte-identical).
     ///

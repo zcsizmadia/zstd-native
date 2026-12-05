@@ -70,8 +70,10 @@ pub(crate) const HASH_READ_SIZE: usize = 8;
 pub(crate) const K_SEARCH_STRENGTH: u32 = 8;
 
 /// The step increase of zstd-native's own fast search
-/// ([`MatchState::native_fast`]): one more byte per 16 searched without a
-/// match (libzstd: per `1 << (K_SEARCH_STRENGTH - 1)`, 128).
+/// ([`MatchState::native_fast`]): the step is the level's plus one byte per
+/// 16 searched since the last match, so long unmatched runs are crossed
+/// with few probes (libzstd adds one byte per `1 << (K_SEARCH_STRENGTH -
+/// 1)`, 128, and at most one per search iteration).
 const NATIVE_STEP_INCR: usize = 16;
 
 /// zstd-native's own mode ([`MatchState::native_fast`]) Huffman-codes the
@@ -1056,6 +1058,10 @@ pub(super) struct FastSearch {
     pub(super) low: u64,
     /// `64 - hashLog`.
     pub(super) shift: u64,
+    /// Where the search started. zstd-native's own `MLS` 8 steps `step +
+    /// (ip0 - start) / NATIVE_STEP_INCR` without returning: its search
+    /// leaves the loop only at a match or the block end.
+    pub(super) start: *const u8,
     /// Readable window `[lowest, iend)`, for debug assertions.
     pub(super) lowest: *const u8,
     pub(super) iend: *const u8,
@@ -1201,16 +1207,17 @@ unsafe fn fast_search_rust<const MLS: u32, const USE_CMOV: bool>(
         let mut match_idx = match_idx as u32;
         let (step, lim) = (s.step, s.lim);
         loop {
-            // load repcode match for ip[2]
+            // load repcode match for ip[2] (as many bytes as a table match
+            // needs, `key`)
             let rep_ptr = ip2.wrapping_sub(rep_offset1 as usize);
-            chk(rep_ptr, 4);
-            let rval = read32(rep_ptr);
+            chk(rep_ptr, key_len);
+            let rval = key(rep_ptr);
 
             // write back hash table entry
             *ht.add(hash0) = idx(ip0);
 
             // check repcode at ip[2]
-            if (read32(ip2) == rval) & (rep_offset1 > 0) {
+            if (key(ip2) == rval) & (rep_offset1 > 0) {
                 *c = FastCursor {
                     ip0,
                     ip2,
@@ -1265,7 +1272,11 @@ unsafe fn fast_search_rust<const MLS: u32, const USE_CMOV: bool>(
 
             // advance to next positions
             ip0 = ip2;
-            ip2 = ip0.wrapping_add(step);
+            ip2 = if MLS == 8 {
+                ip0.wrapping_add(step + (ip0 as usize - s.start as usize) / NATIVE_STEP_INCR)
+            } else {
+                ip0.wrapping_add(step)
+            };
 
             if ip2 as usize >= lim {
                 *c = FastCursor {
@@ -1385,6 +1396,7 @@ fn no_dict_generic<const MLS: u32, const USE_CMOV: bool>(
             ht,
             low: u64::from(prefix_start_index),
             shift: u64::from(64 - hlog),
+            start: istart,
             lowest,
             iend,
         };
@@ -1462,9 +1474,17 @@ fn no_dict_generic<const MLS: u32, const USE_CMOV: bool>(
                 break 'start;
             }
             // One limit for the two end-of-iteration tests (`ip2 >=
-            // nextStep`, and `ip3 >= ilimit`).
-            s.lim = (next_step as usize).min(ilimit as usize - 1);
+            // nextStep`, and `ip3 >= ilimit`); zstd-native's own `MLS` 8
+            // grows the step in the search (`FastSearch::start`).
+            s.lim = if MLS == 8 {
+                ilimit as usize - 1
+            } else {
+                (next_step as usize).min(ilimit as usize - 1)
+            };
             s.step = step;
+            if MLS == 8 {
+                s.start = ip0;
+            }
 
             let hash0 = hash(ip0);
             let mut cur = FastCursor {
@@ -1496,7 +1516,11 @@ fn no_dict_generic<const MLS: u32, const USE_CMOV: bool>(
                     if ip2.wrapping_add(1) >= ilimit {
                         break 'start;
                     }
-                    s.lim = (next_step as usize).min(ilimit as usize - 1);
+                    s.lim = if MLS == 8 {
+                        ilimit as usize - 1
+                    } else {
+                        (next_step as usize).min(ilimit as usize - 1)
+                    };
                     s.step = step;
                     continue;
                 }
@@ -1521,7 +1545,13 @@ fn no_dict_generic<const MLS: u32, const USE_CMOV: bool>(
                         // Write next hash table entry (it's already
                         // calculated).
                         *ht.add(cur.hash1) = idx(ip0.wrapping_add(1));
-                    } else if step <= 4 {
+                    } else if if MLS == 8 {
+                        // The step grows in the search (`FastSearch::start`):
+                        // `ip2 - ip0` is `step - 1` with the step it had.
+                        (cur.ip2 as usize) - (ip0 as usize) < 4
+                    } else {
+                        step <= 4
+                    } {
                         // FAST_MATCH1: write next hash table entry, since
                         // it's already calculated, unless search resumes at
                         // or before it.
@@ -1565,10 +1595,17 @@ fn no_dict_generic<const MLS: u32, const USE_CMOV: bool>(
 
                 if rep_offset2 > 0 {
                     // rep_offset2==0 means rep_offset2 is invalidated
+                    // zstd-native's own `MLS` 8 confirms 8 bytes, as for
+                    // table matches (`ip0 <= ilimit = iend - 8`).
                     while ip0 <= ilimit && {
                         let r = ip0.wrapping_sub(rep_offset2 as usize);
-                        chk(r, 4);
-                        read32(ip0) == read32(r)
+                        if MLS == 8 {
+                            chk(r, 8);
+                            read_le64(ip0) == read_le64(r)
+                        } else {
+                            chk(r, 4);
+                            read32(ip0) == read32(r)
+                        }
                     } {
                         // store sequence
                         let r = ip0.wrapping_sub(rep_offset2 as usize);
@@ -2095,15 +2132,23 @@ fn ext_dict_generic<const MLS: u32, const CMOV: bool>(
                 // advance to next positions
                 ip0 = ip1;
                 ip1 = ip2;
-                ip2 = ip0.wrapping_add(step);
-                ip3 = ip1.wrapping_add(step);
+                if MLS == 8 {
+                    // zstd-native's own `MLS` 8: the step grows with the
+                    // distance searched, one byte per `NATIVE_STEP_INCR`.
+                    let st = step + (ip0 as usize - anchor as usize) / NATIVE_STEP_INCR;
+                    ip2 = ip0.wrapping_add(st);
+                    ip3 = ip1.wrapping_add(st);
+                } else {
+                    ip2 = ip0.wrapping_add(step);
+                    ip3 = ip1.wrapping_add(step);
 
-                // calculate step
-                if ip2 >= next_step {
-                    step += 1;
-                    prefetch_l1(ip1.wrapping_add(64));
-                    prefetch_l1(ip1.wrapping_add(128));
-                    next_step = next_step.wrapping_add(K_STEP_INCR);
+                    // calculate step
+                    if ip2 >= next_step {
+                        step += 1;
+                        prefetch_l1(ip1.wrapping_add(64));
+                        prefetch_l1(ip1.wrapping_add(128));
+                        next_step = next_step.wrapping_add(K_STEP_INCR);
+                    }
                 }
 
                 if ip3 >= ilimit {
