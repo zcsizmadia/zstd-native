@@ -615,6 +615,112 @@ impl<const STATES: usize, const SYMBOLS: usize> FseCTable<STATES, SYMBOLS> {
         Ok(())
     }
 
+    /// [`Self::build`] at compile time (libzstd's straightforward spread),
+    /// for the predefined tables: libzstd builds them for every block that
+    /// uses them, much of a small frame's time, where [`Self::copy_used`]
+    /// copies the built table. Panics (at compile time) on what `build`
+    /// rejects.
+    pub(crate) const fn predefined(norm: &[i16], max_symbol_value: u32, table_log: u32) -> Self {
+        let mut t = Self::new();
+        let ts = 1usize << table_log;
+        let max_sv1 = max_symbol_value as usize + 1;
+        assert!(table_log <= FSE_MAX_TABLELOG && ts <= STATES && max_sv1 <= SYMBOLS);
+        assert!(max_sv1 <= norm.len());
+        // Low-probability symbols take the last cells, the others are
+        // spread with the step over the rest.
+        let mut cells = [0u8; STATES];
+        let mut high = ts - 1;
+        let mut s = 0;
+        while s < max_sv1 {
+            if norm[s] == -1 {
+                cells[high] = s as u8;
+                high -= 1;
+            }
+            s += 1;
+        }
+        let step = table_step(ts as u32) as usize;
+        let mask = ts - 1;
+        let mut pos = 0;
+        s = 0;
+        while s < max_sv1 {
+            let mut k = 0;
+            while k < norm[s] {
+                cells[pos] = s as u8;
+                pos = (pos + step) & mask;
+                while pos > high {
+                    pos = (pos + step) & mask;
+                }
+                k += 1;
+            }
+            s += 1;
+        }
+        assert!(pos == 0);
+        // Next states, sorted by symbol.
+        let mut cumul = [0u32; 257];
+        let mut sum = 0u32;
+        s = 0;
+        while s < max_sv1 {
+            cumul[s] = sum;
+            sum += if norm[s] == -1 { 1 } else { norm[s] as u32 };
+            s += 1;
+        }
+        assert!(sum == ts as u32);
+        let mut u = 0;
+        while u < ts {
+            let c = cells[u] as usize;
+            t.state_table[cumul[c] as usize] = (ts + u) as u16;
+            cumul[c] += 1;
+            u += 1;
+        }
+        // Symbol transforms (as `build`).
+        let mut total: u32 = 0;
+        s = 0;
+        while s < max_sv1 {
+            let n = norm[s];
+            t.symbol_tt[s] = if n == 0 {
+                SymbolTransform {
+                    delta_find_state: 0,
+                    delta_nb_bits: ((table_log + 1) << 16).wrapping_sub(1 << table_log),
+                }
+            } else if n == -1 || n == 1 {
+                total += 1;
+                SymbolTransform {
+                    delta_find_state: total as i32 - 2,
+                    delta_nb_bits: (table_log << 16).wrapping_sub(1 << table_log),
+                }
+            } else {
+                let n = n as u32;
+                let max_bits_out = table_log - highbit32(n - 1);
+                let min_state_plus = n << max_bits_out;
+                total += n;
+                SymbolTransform {
+                    delta_find_state: (total - n) as i32 - n as i32,
+                    delta_nb_bits: (max_bits_out << 16).wrapping_sub(min_state_plus),
+                }
+            };
+            s += 1;
+        }
+        t.table_log = table_log;
+        t.max_symbol_value = max_symbol_value;
+        t
+    }
+
+    /// Copies what [`Self::build`] writes, the table's header, its
+    /// `1 << table_log` next states and its `max_symbol_value + 1`
+    /// transforms, from `src` (a [`Self::predefined`] table): the same
+    /// table as building it again, when every symbol has a probability
+    /// (`build` leaves `delta_find_state` of the others as it was; libzstd's
+    /// predefined distributions have none).
+    #[inline]
+    pub(crate) fn copy_used(&mut self, src: &Self) {
+        let ts = 1usize << src.table_log;
+        let n = src.max_symbol_value as usize + 1;
+        self.table_log = src.table_log;
+        self.max_symbol_value = src.max_symbol_value;
+        self.state_table[..ts].copy_from_slice(&src.state_table[..ts]);
+        self.symbol_tt[..n].copy_from_slice(&src.symbol_tt[..n]);
+    }
+
     /// libzstd's `FSE_buildCTable_rle`: a table that encodes only `symbol`,
     /// with 0 bits.
     pub(crate) fn build_rle(&mut self, symbol: u8) {
@@ -960,6 +1066,22 @@ mod tests {
                             &reference_state_table(&norm, log)[..],
                             "log {log} norm {norm:?}"
                         );
+                        // The compile-time builder: what `build` writes.
+                        let p = FseCTable::<N, S>::predefined(&norm, max_sv1 as u32 - 1, log);
+                        assert_eq!(
+                            (p.table_log, p.max_symbol_value),
+                            (ct.table_log, ct.max_symbol_value)
+                        );
+                        assert_eq!(&p.state_table[..size], &ct.state_table[..size]);
+                        for (s, &n) in norm.iter().enumerate() {
+                            // (`build` leaves `delta_find_state` of a
+                            // symbol without probability as it was.)
+                            let (a, b) = (p.symbol_tt[s], ct.symbol_tt[s]);
+                            assert_eq!(a.delta_nb_bits, b.delta_nb_bits);
+                            if n != 0 {
+                                assert_eq!(a.delta_find_state, b.delta_find_state);
+                            }
+                        }
                     }
                 }
             }
