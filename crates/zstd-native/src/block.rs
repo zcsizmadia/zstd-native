@@ -1025,34 +1025,48 @@ mod copy {
                 wildcopy(mop, mp, match_len);
             } else if !SHUF || UNDER8 == UNDER8_SCALAR {
                 if SHUF && match_len > SHUFFLE_MIN {
-                    shuffle::short_copy(mop, mp, offset, match_len);
+                    shuffle::short_copy(mop, mp, offset, match_len, 0);
                 } else {
                     overlap_copy8(&mut mop, &mut mp, offset);
                     if match_len > 8 {
                         wildcopy8(mop, mp, match_len - 8);
                     }
                 }
-            // Each offset range is told apart once (8-15, the common short
-            // offset of integer data, takes no extra test).
+            // The order of the tests is the CPU's. Intel (Alder Lake) is
+            // 6% faster on the decode suite with the length tested first,
+            // as above (each order costs the other 5% on offset-8 integer
+            // data); AMD (Zen 3) 2% faster on Silesia with the offset
+            // first. Offsets 8 to 15 take main's code in both: LLVM
+            // compiles `copy8` and a `wildcopy8` from 8 bytes on
+            // differently, 3-5% slower on Intel.
+            } else if UNDER8 == UNDER8_CALL {
+                if match_len > SHUFFLE_MIN {
+                    shuffle::short_copy(mop, mp, offset, match_len, in_prefix);
+                } else if offset >= 8 {
+                    overlap_copy8(&mut mop, &mut mp, offset);
+                    if match_len > 8 {
+                        wildcopy8(mop, mp, match_len - 8);
+                    }
+                } else {
+                    shuffle::copy_under8(mop, offset, match_len, in_prefix);
+                }
             } else if offset >= 8 {
                 if match_len > SHUFFLE_MIN {
-                    shuffle::short_copy(mop, mp, offset, match_len);
+                    shuffle::short_copy(mop, mp, offset, match_len, 0);
                 } else {
-                    copy8(mop, mp);
+                    overlap_copy8(&mut mop, &mut mp, offset);
                     if match_len > 8 {
-                        wildcopy8(mop.add(8), mp.add(8), match_len - 8);
+                        wildcopy8(mop, mp, match_len - 8);
                     }
                 }
-            } else if UNDER8 == UNDER8_CALL {
-                shuffle::copy_under8(mop, offset, match_len, in_prefix);
             } else if in_prefix >= 8 {
-                if match_len <= 16 {
+                if match_len <= SHUFFLE_MIN {
                     shuffle::pattern16(mop, offset);
                 } else {
-                    shuffle::short_copy_back(mop, offset, match_len);
+                    shuffle::short_copy(mop, mp, offset, match_len, in_prefix);
                 }
             } else if match_len > SHUFFLE_MIN {
-                shuffle::short_copy(mop, mp, offset, match_len);
+                shuffle::short_copy(mop, mp, offset, match_len, 0);
             } else {
                 overlap_copy8(&mut mop, &mut mp, offset);
                 if match_len > 8 {
@@ -1197,12 +1211,15 @@ mod copy {
         }
 
         /// Copies a match of `match_len` bytes from `mp = mop - offset`,
-        /// `1 <= offset < 16`, writing up to 15 bytes past its end. On
-        /// x86-64 the CPU must have SSSE3. Cold and out of line, so the
-        /// sequence loop keeps the exact code (and registers) of the
-        /// scalar copy for the common short matches: inlined, or called
-        /// from inside it, it measured 2-5% slower on short offset-8
-        /// matches and on nci.
+        /// `1 <= offset < 16`, writing up to 15 bytes past its end;
+        /// `in_prefix` (0, or at least `offset`) bytes before it are
+        /// written output: with 8 of them, a match with an offset under 8
+        /// starts from the 8 bytes before it, as [`pattern16`]. On x86-64
+        /// the CPU must have SSSE3. Cold and out of line, so the sequence
+        /// loop keeps the exact code (and registers) of the scalar copy
+        /// for the common short matches: inlined, or called from inside
+        /// it, it measured 2-5% slower on short offset-8 matches and on
+        /// nci.
         #[cold]
         #[inline(never)]
         #[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
@@ -1211,16 +1228,21 @@ mod copy {
             mp: *const u8,
             offset: usize,
             match_len: usize,
+            in_prefix: usize,
         ) {
             debug_assert!((1..16).contains(&offset));
             debug_assert!(match_len > 8);
             debug_assert_eq!(mop as usize - mp as usize, offset);
-            // SAFETY: per the caller: `mp .. mop` is written output and
-            // `mop .. mop + match_len + 15` is writable. The loads read only
-            // written bytes: for offsets under 8, `o - 8 .. o` (just
-            // written by `overlap_copy8`); else `mp .. mp + 8` and
+            // SAFETY: per the caller: `mp .. mop` (and `mop - in_prefix ..
+            // mop`) is written output and `mop .. mop + match_len + 15` is
+            // writable. The loads read only written bytes: for offsets
+            // under 8, `o - 8 .. o` (just written by `overlap_copy8`, or
+            // `mop - 8 .. mop` in `under8_body`); else `mp .. mp + 8` and
             // `mop - 8 .. mop`, both in `mp .. mop`.
             unsafe {
+                if offset < 8 && in_prefix >= 8 {
+                    return under8_body(mop, offset, match_len, in_prefix);
+                }
                 let (mut o, r) = if offset < 8 {
                     let (mut o, mut m) = (mop, mp);
                     super::overlap_copy8(&mut o, &mut m, offset);
@@ -1259,23 +1281,6 @@ mod copy {
             }
         }
 
-        /// [`pattern16`] then the rest of a longer match (`match_len >
-        /// 16`), writing up to 15 bytes past its end. Cold and out of line,
-        /// as [`short_copy`].
-        #[cold]
-        #[inline(never)]
-        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
-        pub(in super::super) unsafe fn short_copy_back(
-            mop: *mut u8,
-            offset: usize,
-            match_len: usize,
-        ) {
-            debug_assert!(match_len > 16);
-            // SAFETY: per the caller: `mop - 8 .. mop` is written output and
-            // `mop .. mop + match_len + 15` writable.
-            unsafe { under8_body(mop, offset, match_len, 8) }
-        }
-
         /// A match with `1 <= offset < 8` at `mop`, writing up to 15
         /// bytes past its end; `in_prefix` bytes before it are written
         /// output. With 8 of them, the pattern comes from the 8 bytes
@@ -1294,7 +1299,7 @@ mod copy {
             unsafe { under8_body(mop, offset, match_len, in_prefix) }
         }
 
-        /// The body of [`copy_under8`] and [`short_copy_back`].
+        /// The body of [`copy_under8`] and [`short_copy`].
         #[inline(always)]
         unsafe fn under8_body(mop: *mut u8, offset: usize, match_len: usize, in_prefix: usize) {
             debug_assert!((1..8).contains(&offset) && offset <= in_prefix);
@@ -1304,7 +1309,7 @@ mod copy {
                 if in_prefix < 8 {
                     let mp: *const u8 = mop.sub(offset);
                     if match_len > super::SHUFFLE_MIN {
-                        short_copy(mop, mp, offset, match_len);
+                        short_copy(mop, mp, offset, match_len, 0);
                     } else {
                         let (mut o, mut m) = (mop, mp);
                         super::overlap_copy8(&mut o, &mut m, offset);
@@ -1350,6 +1355,7 @@ mod copy {
             mp: *const u8,
             offset: usize,
             match_len: usize,
+            _in_prefix: usize,
         ) {
             let (mut o, mut m) = (mop, mp);
             // SAFETY: per the caller.
@@ -1362,15 +1368,6 @@ mod copy {
         pub(in super::super) unsafe fn pattern16(mop: *mut u8, offset: usize) {
             // SAFETY: per the caller.
             unsafe { copy_under8(mop, offset, 16, 8) }
-        }
-
-        pub(in super::super) unsafe fn short_copy_back(
-            mop: *mut u8,
-            offset: usize,
-            match_len: usize,
-        ) {
-            // SAFETY: per the caller.
-            unsafe { copy_under8(mop, offset, match_len, 8) }
         }
 
         pub(in super::super) unsafe fn copy_under8(
