@@ -992,6 +992,10 @@ mod copy {
     /// The pattern from the 8 bytes before the match, no reload of bytes
     /// just stored, inline in the sequence loop ([`shuffle::pattern16`]):
     /// the faster loop on AMD (Zen 3).
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", not(feature = "portable"))),
+        allow(dead_code)
+    )]
     pub(super) const UNDER8_INLINE: u8 = 1;
     /// The same copy out of line ([`shuffle::copy_under8`]): inline, the
     /// loop measured up to 5% slower on Intel (Alder Lake) on data
