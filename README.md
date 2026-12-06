@@ -14,7 +14,7 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
 [![License](https://img.shields.io/crates/l/zstd-native)](LICENSE)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/zcsizmadia/zstd-native/badge)](https://scorecard.dev/viewer/?uri=github.com/zcsizmadia/zstd-native)
 
-> **Status:** 0.1, the first release. Decompression and compression are
+> **Status:** 0.2. Decompression and compression are
 > complete and heavily tested; the encoder output is byte-identical to
 > libzstd 1.6.0 for the same parameters (unless you opt into zstd-native's
 > own, faster mode with `set_libzstd_identical(false)`). The API may still change before
@@ -158,6 +158,32 @@ Frame options follow libzstd's defaults, and can be changed on
 ```rust
 let mut c = zstd_native::Compressor::new(3);
 c.set_checksum(true); // like `zstd` the CLI, which writes one
+let compressed = c.compress(&data)?;
+```
+
+Compression parameters can be set one by one over the level's, as
+libzstd's `ZSTD_CCtx_setParameter`, on `Compressor`, `StreamEncoder` and
+`Encoder`: the strategy, the window, hash, chain and search logs, the
+minimum match, the target length and the literal compression mode. The
+output stays libzstd's for the same parameters:
+
+```rust
+use zstd_native::{Compressor, Strategy};
+let mut c = Compressor::new(3);
+c.set_strategy(Some(Strategy::Lazy2));
+c.set_window_log(20)?; // 1 MiB: less memory for the decoder
+let compressed = c.compress(&data)?;
+```
+
+zstd-native's own mode trades byte identity for speed: a negative level
+compresses 2.2 to 4.8 times as fast as the same level in the default
+mode, with output 4 to 30% larger (so compare at equal ratio, as with a
+different level). The frames are valid zstd that any decoder reads, but
+they differ from libzstd's, and can change between zstd-native versions:
+
+```rust
+let mut c = zstd_native::Compressor::new(-3);
+c.set_libzstd_identical(false);
 let compressed = c.compress(&data)?;
 ```
 

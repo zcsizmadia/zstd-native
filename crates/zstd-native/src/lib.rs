@@ -53,6 +53,39 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 //!
+//! # Compression parameters
+//!
+//! Each level is a set of parameters, and [`Compressor`],
+//! [`StreamEncoder`] and [`Encoder`] can override them one by one, as
+//! libzstd's `ZSTD_CCtx_setParameter`: the [`Strategy`], the window, hash,
+//! chain and search logs, the minimum match, the target length and the
+//! [`LiteralCompression`] mode. The output stays libzstd's for the same
+//! parameters.
+//!
+//! [`set_libzstd_identical(false)`](Compressor::set_libzstd_identical)
+//! lets zstd-native make its own choices where they compress faster
+//! (today the `fast` strategy of the negative levels): the frames are
+//! valid zstd, which any decoder reads, but not libzstd's bytes.
+//!
+//! ```
+//! use zstd_native::{Compressor, LiteralCompression, Strategy};
+//! let data = b"parameters, parameters, parameters, ".repeat(100);
+//!
+//! let mut c = Compressor::new(5);
+//! c.set_strategy(Some(Strategy::Lazy2));
+//! c.set_window_log(18)?;
+//! let tuned = c.compress(&data)?;
+//!
+//! let mut fast = Compressor::new(-3);
+//! fast.set_libzstd_identical(false);
+//! let own = fast.compress(&data)?;
+//!
+//! assert_eq!(zstd_native::decompress(&tuned)?, data);
+//! assert_eq!(zstd_native::decompress(&own)?, data);
+//! # let _ = LiteralCompression::Auto;
+//! # Ok::<(), zstd_native::Error>(())
+//! ```
+//!
 //! # Speed
 //!
 //! The hot loops (4-stream Huffman decoding, sequence decoding and

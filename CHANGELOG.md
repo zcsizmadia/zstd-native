@@ -40,6 +40,10 @@ section.
   Other levels and parameters, and the default, are unchanged.
 - `StreamEncoder::set_window_log` is now public and returns a `Result`
   (it panicked on an invalid value and was hidden).
+- Documentation for the new parameters and the own mode: runnable
+  examples on `Compressor`, `StreamEncoder`, `Encoder` and `Strategy`, a
+  "Compression parameters" section in the crate docs, and README usage
+  (whose status line said 0.1).
 
 ### Changed
 - **Small inputs compress faster** (#118): the predefined sequence tables

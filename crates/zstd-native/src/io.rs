@@ -465,6 +465,17 @@ impl<W: Write> Encoder<W> {
     /// Sets whether the output is byte-identical to libzstd 1.6.0's (see
     /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical)).
     ///
+    /// ```
+    /// use std::io::Write;
+    /// let data = b"written in zstd-native's own mode, ".repeat(50);
+    /// let mut enc = zstd_native::Encoder::new(Vec::new(), -3);
+    /// enc.set_libzstd_identical(false)?;
+    /// enc.write_all(&data)?;
+    /// let compressed = enc.finish()?;
+    /// assert_eq!(zstd_native::decompress(&compressed).unwrap(), data);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`io::ErrorKind::InvalidInput`] after the first write.

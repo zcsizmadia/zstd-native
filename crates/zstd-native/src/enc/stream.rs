@@ -354,7 +354,25 @@ impl StreamEncoder {
     }
 
     /// Sets the match finding strategy of the next frames (see
-    /// [`Compressor::set_strategy`](crate::Compressor::set_strategy)).
+    /// [`Compressor::set_strategy`](crate::Compressor::set_strategy)). This
+    /// and the other compression parameter setters work between frames
+    /// only: in the middle of one they fail and change nothing.
+    ///
+    /// ```
+    /// use zstd_native::{EndOp, Error, StreamEncoder, Strategy};
+    /// let mut enc = StreamEncoder::new(3);
+    /// enc.set_strategy(Some(Strategy::BtOpt))?;
+    /// enc.set_window_log(20)?;
+    /// let mut out = [0u8; 256];
+    /// let p = enc.compress(b"tuned, tuned, tuned", &mut out, EndOp::Continue)?;
+    /// // A frame is open now.
+    /// assert!(matches!(enc.set_window_log(21), Err(Error::StageWrong)));
+    /// let q = enc.compress(&[], &mut out[p.written..], EndOp::End)?;
+    /// assert_eq!(q.remaining, 0);
+    /// let frame = &out[..p.written + q.written];
+    /// assert_eq!(zstd_native::decompress(frame)?, b"tuned, tuned, tuned");
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -451,6 +469,18 @@ impl StreamEncoder {
     /// Sets whether the next frames are byte-identical to libzstd 1.6.0's
     /// (see
     /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical)).
+    ///
+    /// ```
+    /// use zstd_native::{EndOp, StreamEncoder};
+    /// let data = b"streamed in zstd-native's own mode, ".repeat(50);
+    /// let mut enc = StreamEncoder::new(-3);
+    /// enc.set_libzstd_identical(false)?;
+    /// let mut out = vec![0u8; zstd_native::compress_bound(data.len())];
+    /// let p = enc.compress(&data, &mut out, EndOp::End)?;
+    /// assert_eq!(p.remaining, 0);
+    /// assert_eq!(zstd_native::decompress(&out[..p.written])?, data);
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
