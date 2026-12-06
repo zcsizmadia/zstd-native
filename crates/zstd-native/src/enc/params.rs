@@ -23,6 +23,17 @@
 /// [`Compressor::set_strategy`](crate::Compressor::set_strategy)); the
 /// levels below are those for inputs over 256 KiB (smaller inputs get
 /// stronger strategies at some levels).
+///
+/// ```
+/// use zstd_native::{Compressor, Strategy};
+/// let data = b"optimal parsing at level 9's table sizes, ".repeat(50);
+/// let mut c = Compressor::new(9);
+/// c.set_strategy(Some(Strategy::BtUltra));
+/// let tuned = c.compress(&data)?;
+/// assert_eq!(zstd_native::decompress(&tuned)?, data);
+/// assert!(Strategy::Fast < Strategy::BtUltra2);
+/// # Ok::<(), zstd_native::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum Strategy {

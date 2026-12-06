@@ -268,18 +268,22 @@ impl Compressor {
     /// to the input size, as libzstd does: a small input gets smaller
     /// tables and window.
     ///
-    /// For example, Huffman-coded literals with a minimum match of 7 at
-    /// negative levels compress text noticeably better than the level
-    /// alone, at about the same speed:
+    /// The setters apply to the next [`compress`](Self::compress) calls
+    /// and stay set until changed; [`set_level`](Self::set_level) keeps
+    /// them.
     ///
     /// ```
-    /// use zstd_native::{Compressor, LiteralCompression};
-    /// let text = b"a fast level with Huffman-coded literals, ".repeat(100);
-    /// let mut c = Compressor::new(-5);
-    /// c.set_literal_compression(LiteralCompression::Enabled);
-    /// c.set_min_match(7)?;
-    /// let frame = c.compress(&text)?;
-    /// assert_eq!(zstd_native::decompress(&frame)?, text);
+    /// use zstd_native::{Compressor, Strategy};
+    /// let data = b"level 3's tables, with the lazy2 search of level 8, ".repeat(100);
+    /// let mut c = Compressor::new(3);
+    /// c.set_strategy(Some(Strategy::Lazy2));
+    /// c.set_search_log(4)?;
+    /// let frame = c.compress(&data)?;
+    /// assert_eq!(zstd_native::decompress(&frame)?, data);
+    ///
+    /// c.set_strategy(None); // back to level 3's (`dfast`)
+    /// c.set_search_log(0)?;
+    /// assert_eq!(c.compress(&data)?, zstd_native::compress(&data, 3)?);
     /// # Ok::<(), zstd_native::Error>(())
     /// ```
     pub fn set_strategy(&mut self, strategy: Option<Strategy>) {
@@ -288,7 +292,22 @@ impl Compressor {
 
     /// Sets the window log (libzstd's `ZSTD_c_windowLog`): matches reach
     /// back at most `1 << log` bytes, and decoders need a window that
-    /// large. 0 restores the level's.
+    /// large. 0 restores the level's. Inputs smaller than the window get
+    /// a smaller one, as in libzstd. Over 27 (128 MiB), streaming decoders
+    /// refuse the frame unless their limit is raised
+    /// ([`StreamDecoder::set_window_log_max`](crate::StreamDecoder::set_window_log_max),
+    /// [`Decoder::set_window_log_max`](crate::Decoder::set_window_log_max);
+    /// `zstd -d --long=31` with the CLI).
+    ///
+    /// ```
+    /// let data = b"a smaller window: less memory to compress and decompress, ".repeat(100);
+    /// let mut c = zstd_native::Compressor::new(19);
+    /// c.set_window_log(16)?; // 64 KiB instead of level 19's 8 MiB
+    /// let frame = c.compress(&data)?;
+    /// assert_eq!(zstd_native::decompress(&frame)?, data);
+    /// assert!(c.set_window_log(9).is_err());
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -365,6 +384,21 @@ impl Compressor {
     /// ([`LiteralCompression::Auto`]) they are, except with `fast` at
     /// negative levels; [`LiteralCompression::Enabled`] Huffman-codes them
     /// there too (better ratio, a little slower to compress and decompress).
+    ///
+    /// For example, Huffman-coded literals with a minimum match of 7 at
+    /// negative levels compress text noticeably better than the level
+    /// alone, at about the same speed:
+    ///
+    /// ```
+    /// use zstd_native::{Compressor, LiteralCompression};
+    /// let text = b"a fast level with Huffman-coded literals, ".repeat(100);
+    /// let mut c = Compressor::new(-5);
+    /// c.set_literal_compression(LiteralCompression::Enabled);
+    /// c.set_min_match(7)?;
+    /// let frame = c.compress(&text)?;
+    /// assert_eq!(zstd_native::decompress(&frame)?, text);
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
     pub fn set_literal_compression(&mut self, mode: LiteralCompression) {
         self.params.literals = mode;
     }
@@ -387,10 +421,14 @@ impl Compressor {
     /// levels and parameters are unchanged (and stay byte-identical).
     ///
     /// ```
-    /// let mut c = zstd_native::Compressor::new(-1);
-    /// c.set_libzstd_identical(false);
     /// let data = b"repeat, repeat, repeat, repeat, repeat, repeat".repeat(100);
+    /// let mut c = zstd_native::Compressor::new(-1);
+    /// // The default: libzstd's bytes.
+    /// assert_eq!(c.compress(&data)?, zstd_native::compress(&data, -1)?);
+    ///
+    /// c.set_libzstd_identical(false);
     /// let a = c.compress(&data)?;
+    /// // Any zstd decoder reads it (libzstd, the `zstd` CLI, this crate).
     /// assert_eq!(zstd_native::decompress(&a)?, data);
     /// # Ok::<(), zstd_native::Error>(())
     /// ```
