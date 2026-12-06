@@ -20,6 +20,9 @@ pub(crate) struct Features {
     /// Intel (Alder Lake) they are 12% faster than the Rust loops; on AMD
     /// (Zen 3) 6% slower (their `movb %ah` stores).
     pub huf_asm: bool,
+    /// An AMD (or Hygon) CPU with BMI2: the BMI2 sequence loop with the
+    /// short-offset copy inline (see `block::copy::UNDER8_INLINE`).
+    pub amd: bool,
 }
 
 impl Features {
@@ -32,7 +35,16 @@ impl Features {
                 ASM_OFF => false,
                 _ => !amd(),
             };
-        Features { bmi2, huf_asm }
+        Features {
+            bmi2,
+            huf_asm,
+            amd: bmi2
+                && match AMD_LOOP.load(Ordering::Relaxed) {
+                    ASM_ON => true,
+                    ASM_OFF => false,
+                    _ => amd(),
+                },
+        }
     }
 }
 
@@ -92,6 +104,23 @@ pub fn set_asm(mode: Option<bool>) {
         Some(false) => ASM_OFF,
     };
     ASM.store(v, Ordering::Relaxed);
+}
+
+/// [`set_amd_loop`]'s choice: auto, on or off (as [`ASM`]).
+static AMD_LOOP: AtomicU8 = AtomicU8::new(ASM_AUTO);
+
+/// Forces the AMD variant of the BMI2 sequence loop on (`Some(true)`) or
+/// off (`Some(false)`) on any CPU with BMI2, or back to the vendor's
+/// (`None`; see `Features::amd`). For tests and benchmarks; results are
+/// identical either way.
+#[doc(hidden)]
+pub fn set_amd_loop(mode: Option<bool>) {
+    let v = match mode {
+        None => ASM_AUTO,
+        Some(true) => ASM_ON,
+        Some(false) => ASM_OFF,
+    };
+    AMD_LOOP.store(v, Ordering::Relaxed);
 }
 
 /// AMD or Hygon CPU (CPUID vendor string), where the Rust Huffman loops

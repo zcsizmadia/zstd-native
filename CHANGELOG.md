@@ -56,6 +56,15 @@ section.
   zstd-native's own mode (osdb in 64 KiB frames at -2: 1.36x) and the
   `portable` build (default output, 1-16 KiB frames: 1.11x on average);
   default x86-64 builds, which run assembly loops there, are unchanged.
+- **Faster decoding of matches with offsets under 8** (#111): on x86-64
+  with BMI2, their first 16 bytes come from one shuffle of the 8 bytes
+  before the match, where libzstd (and zstd-native before) stored 4
+  single bytes and read them back as 4 (a store-forwarding stall). The
+  copy is inline in the sequence loop on AMD and out of line on Intel,
+  which measured faster on each. On the EPYC benchmark host, over four
+  code layouts: Silesia levels 1-19 decode 1.8% faster (1.03x C libzstd's
+  `dev` branch, from 1.01x), integer data with short runs up to 1.19x;
+  8-byte integer data 1.4-2.4% slower (still 1.06-1.42x C).
 
 ## [0.2.0+zstd.1.6.0]
 
