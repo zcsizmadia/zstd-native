@@ -216,3 +216,57 @@ fn multithreaded() {
         }
     }
 }
+
+/// A multithreaded frame with a dictionary keeps libzstd's choices in
+/// every job, not only in the first (the later ones start from a prefix,
+/// without the dictionary's tables).
+#[test]
+fn multithreaded_dictionary() {
+    let data = log_corpus(2_000_000);
+    let dict = &source_corpus()[..20_000];
+    let mut c = Compressor::new(-2);
+    c.set_libzstd_identical(false);
+    c.set_dictionary(dict).unwrap();
+    c.set_workers(2);
+    c.set_job_size(512 * 1024);
+    let got = c.compress(&data).unwrap();
+    let mut cc = zstd::bulk::Compressor::with_dictionary(-2, dict).unwrap();
+    cc.set_parameter(zstd::zstd_safe::CParameter::NbWorkers(2))
+        .unwrap();
+    cc.set_parameter(zstd::zstd_safe::CParameter::JobSize(512 * 1024))
+        .unwrap();
+    assert!(
+        got == cc.compress(&data).unwrap(),
+        "L-2 mt with a dictionary"
+    );
+}
+
+/// A frame with long distance matching after one whose last block had
+/// Huffman literals (`literal_heavy`): the same bytes as a new encoder's.
+#[test]
+fn ldm_after_huffman_block() {
+    // Letters from a small alphabet: no matches, compressible literals.
+    let mut r = Rng::new(11);
+    let letters: Vec<u8> = (0..300_000).map(|_| b'a' + r.below(12) as u8).collect();
+    let frame = |e: &mut StreamEncoder, data: &[u8]| {
+        let mut out = vec![0u8; zstd_native::compress_bound(data.len())];
+        let p = e.compress(data, &mut out, EndOp::End).unwrap();
+        assert_eq!(p.remaining, 0);
+        out.truncate(p.written);
+        out
+    };
+    let mut e = StreamEncoder::new(-3);
+    e.set_libzstd_identical(false).unwrap();
+    let first = frame(&mut e, &letters);
+    assert!(
+        first.len() < letters.len() * 3 / 4,
+        "Huffman literals expected"
+    );
+    e.set_long_distance_matching(true);
+    let second = frame(&mut e, &letters);
+    let mut fresh = StreamEncoder::new(-3);
+    fresh.set_libzstd_identical(false).unwrap();
+    fresh.set_long_distance_matching(true);
+    assert!(second == frame(&mut fresh, &letters), "LDM frame differs");
+    round_trip("ldm after huffman", &second, &letters);
+}

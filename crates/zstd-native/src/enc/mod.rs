@@ -318,7 +318,12 @@ impl Compressor {
     }
 
     /// Sets the hash log (libzstd's `ZSTD_c_hashLog`): the main match
-    /// finder table has `1 << log` entries. 0 restores the level's.
+    /// finder table has `1 << log` entries of 4 bytes. 0 restores the
+    /// level's. On 32-bit targets, a frame whose tables (after the
+    /// adjustment to its size) don't fit in the address space fails with
+    /// [`Error::MemoryAllocation`](crate::Error::MemoryAllocation), as in
+    /// libzstd: a hash log of 30, or a chain log of 29, on a large input
+    /// or a stream of unknown size.
     ///
     /// # Errors
     ///
@@ -330,7 +335,9 @@ impl Compressor {
 
     /// Sets the chain log (libzstd's `ZSTD_c_chainLog`): the size of the
     /// second table (match chains or binary trees; the long-match table of
-    /// `dfast`). 0 restores the level's.
+    /// `dfast`), `1 << log` entries of 4 bytes. 0 restores the level's.
+    /// (On 32-bit targets, see [`set_hash_log`](Self::set_hash_log) for
+    /// tables too large.)
     ///
     /// # Errors
     ///
@@ -545,7 +552,7 @@ impl Compressor {
         }
         Some((|| {
             let (cd, level) = self.dict.for_frame(self.level, &self.params)?;
-            let cp = cdict::frame_cparams(level, cd.as_deref(), pledged, &self.params, false);
+            let cp = cdict::frame_cparams(level, cd.as_deref(), pledged, &self.params, false)?;
             let ldm = params::ldm_enabled(&cp);
             let fp = self.frame_params();
             let m = self
