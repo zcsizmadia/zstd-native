@@ -1033,12 +1033,13 @@ mod copy {
                     }
                 }
             // The order of the tests is the CPU's. Intel (Alder Lake) is
-            // 6% faster on the decode suite with the length tested first,
-            // as above (each order costs the other 5% on offset-8 integer
-            // data); AMD (Zen 3) 2% faster on Silesia with the offset
-            // first. Offsets 8 to 15 take main's code in both: LLVM
-            // compiles `copy8` and a `wildcopy8` from 8 bytes on
-            // differently, 3-5% slower on Intel.
+            // 6% faster with the length tested first, as above (9 cases of
+            // integer data and text on one core; u64delta 8%); AMD (Zen 3)
+            // with the offset first, 1.6% on Silesia and 1.8% on
+            // dictionary frames (the decode suite, 4 code layouts). Offsets
+            // 8 to 15 take main's code in both: LLVM compiles `copy8` and a
+            // `wildcopy8` from 8 bytes on differently, 2.7% slower on Intel
+            // over those 9 cases (u64delta 6-8%).
             } else if UNDER8 == UNDER8_CALL {
                 if match_len > SHUFFLE_MIN {
                     shuffle::short_copy(mop, mp, offset, match_len, in_prefix);
