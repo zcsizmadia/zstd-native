@@ -165,6 +165,9 @@ impl CDict {
         let mut cp = get_cparams_internal(level, unknown, dict_size, mode);
         ov.apply(&mut cp);
         let cparams = adjust_cparams_internal(cp, unknown, dict_size, mode, ParamSwitch::Auto);
+        if ov.hash_log != 0 || ov.chain_log != 0 {
+            MatchState::check_tables_fit(&cparams, true)?;
+        }
         let use_row = row_match_finder_used(
             cparams.strategy,
             resolve_row_match_finder_mode(ParamSwitch::Auto, &cparams),
@@ -277,7 +280,7 @@ pub(crate) fn frame_cparams(
     pledged: Option<u64>,
     ov: &CParamOverrides,
     force_ldm: bool,
-) -> CParams {
+) -> Result<CParams> {
     let size = pledged.unwrap_or(CONTENTSIZE_UNKNOWN);
     let dict_size = cd.map_or(0, |c| c.content.len() as u64);
     let mode = match cd {
@@ -289,7 +292,14 @@ pub(crate) fn frame_cparams(
         cp.window_log = super::ldm::LDM_DEFAULT_WINDOW_LOG;
     }
     ov.apply(&mut cp); // ZSTD_overrideCParams
-    adjust_cparams_internal(cp, size, dict_size, mode, ParamSwitch::Auto)
+    let cp = adjust_cparams_internal(cp, size, dict_size, mode, ParamSwitch::Auto);
+    // Only the table size overrides reach tables too large (every level's
+    // fit, see the `tables_fit` test), so frames without them skip the
+    // check.
+    if ov.hash_log != 0 || ov.chain_log != 0 {
+        MatchState::check_tables_fit(&cp, false)?;
+    }
+    Ok(cp)
 }
 
 /// `ZSTD_dictNCountRepeat()`: a dictionary's FSE table is `valid` only if
@@ -839,7 +849,8 @@ mod tests {
                     pledged,
                     &CParamOverrides::default(),
                     false,
-                );
+                )
+                .unwrap();
                 let mut slot = None;
                 let fc = FrameCompressor::start_frame(&mut slot, cp, Some(&cd), pledged, false);
                 let attached = fc.ms.dms;

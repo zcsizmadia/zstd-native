@@ -653,7 +653,7 @@ impl StreamEncoder {
             self.pledged,
             &self.params,
             self.force_ldm,
-        );
+        )?;
         // ZSTD_resolveEnableLdm
         let ldm = self.force_ldm || ldm_enabled(&cp);
         let fp = self.frame_params();

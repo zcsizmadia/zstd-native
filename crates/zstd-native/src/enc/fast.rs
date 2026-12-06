@@ -568,6 +568,42 @@ impl MatchState {
         self.reset_impl(cparams, use_row, false, true);
     }
 
+    /// Whether the tables of [`reset_with`](Self::reset_with) for
+    /// `cparams` fit in the address space: libzstd fails to allocate its
+    /// workspace otherwise (`memory_allocation`). Only the advanced
+    /// parameters reach such sizes (a hash log of 30 is 4 GiB of
+    /// entries, over a 32-bit address space); on 64-bit targets they
+    /// always fit, and the allocation itself decides.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryAllocation`](crate::Error::MemoryAllocation) if they
+    /// don't.
+    pub(crate) fn check_tables_fit(cparams: &CParams, for_cdict: bool) -> crate::error::Result<()> {
+        let use_row = row_match_finder_used(
+            cparams.strategy,
+            resolve_row_match_finder_mode(ParamSwitch::Auto, cparams),
+        );
+        let entries = |log: u32| 1usize.checked_shl(log).filter(|&n| n.leading_zeros() > 0);
+        let bytes = (|| {
+            let h = entries(cparams.hash_log)?;
+            let mut total = h.checked_mul(4)?;
+            if use_row {
+                total = total.checked_add(h)?; // tag table, 1 byte an entry
+            } else if cparams.strategy != Strategy::Fast {
+                total = total.checked_add(entries(cparams.chain_log)?.checked_mul(4)?)?;
+            }
+            if cparams.min_match == 3 && !for_cdict {
+                total = total.checked_add(4 << HASHLOG3_MAX.min(cparams.window_log))?;
+            }
+            Some(total)
+        })();
+        match bytes {
+            Some(n) if n <= isize::MAX as usize => Ok(()),
+            _ => Err(crate::error::Error::MemoryAllocation),
+        }
+    }
+
     fn reset_impl(&mut self, cparams: CParams, use_row: bool, for_cdict: bool, keep: bool) {
         let h_size = 1usize << cparams.hash_log;
         // ZSTD_allocateChainTable: none for `fast` and the row match finder.
@@ -2812,6 +2848,72 @@ pub(super) mod tests {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
+
+    /// Every level's tables fit on every target; a hash log of 30 (4 GiB
+    /// of entries) or a chain log of 29 (2 GiB) only on 64-bit ones.
+    #[test]
+    fn tables_fit() {
+        use super::super::params::{
+            CONTENTSIZE_UNKNOWN, CParamMode, adjust_cparams_internal, get_cparams_internal,
+        };
+        for level in -7..=22 {
+            for size in [1 << 10, 1 << 20, 1 << 30, CONTENTSIZE_UNKNOWN] {
+                let cp = get_cparams_internal(level, size, 0, CParamMode::NoAttachDict);
+                let cp = adjust_cparams_internal(
+                    cp,
+                    size,
+                    0,
+                    CParamMode::NoAttachDict,
+                    ParamSwitch::Auto,
+                );
+                assert!(
+                    MatchState::check_tables_fit(&cp, false).is_ok(),
+                    "L{level} {size}"
+                );
+                assert!(
+                    MatchState::check_tables_fit(&cp, true).is_ok(),
+                    "L{level} {size}"
+                );
+            }
+        }
+        let wide = cfg!(target_pointer_width = "64");
+        let mut cp = one_shot_cparams(1, CONTENTSIZE_UNKNOWN);
+        cp.hash_log = 30;
+        assert_eq!(MatchState::check_tables_fit(&cp, false).is_ok(), wide);
+        let mut cp = one_shot_cparams(19, CONTENTSIZE_UNKNOWN);
+        cp.chain_log = 29;
+        assert_eq!(MatchState::check_tables_fit(&cp, false).is_ok(), wide);
+        // `fast` has no chain table.
+        let mut cp = one_shot_cparams(1, CONTENTSIZE_UNKNOWN);
+        cp.chain_log = 29;
+        assert!(MatchState::check_tables_fit(&cp, false).is_ok());
+    }
+
+    /// On 32-bit targets, tables too large for the address space fail the
+    /// frame with `MemoryAllocation` (as libzstd), instead of panicking.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn tables_too_large_fail() {
+        use crate::{Compressor, EndOp, Error, StreamEncoder};
+        let mut e = StreamEncoder::new(1);
+        e.set_hash_log(30).unwrap();
+        let mut out = [0u8; 64];
+        assert_eq!(
+            e.compress(b"data", &mut out, EndOp::Continue).err(),
+            Some(Error::MemoryAllocation)
+        );
+        let mut c = Compressor::new(19);
+        c.set_chain_log(29).unwrap();
+        c.set_window_log(29).unwrap();
+        let mut d = Compressor::new(19);
+        d.set_hash_log(30).unwrap();
+        // One-shot frames (and loaded dictionaries) size the tables to
+        // their input: these fit.
+        assert!(c.compress(b"data").is_ok() && d.compress(b"data").is_ok());
+        let mut c = Compressor::with_dictionary(19, b"dictionary content").unwrap();
+        c.set_hash_log(30).unwrap();
+        assert!(c.compress(&[7u8; 100_000]).is_ok());
+    }
 
     /// Replays the sequences of `ss` (with repcode history `rep`) onto
     /// `out`, as a decoder would.

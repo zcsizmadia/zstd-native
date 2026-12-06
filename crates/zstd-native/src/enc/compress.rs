@@ -644,14 +644,17 @@ impl FrameCompressor {
     pub(crate) fn set_frame_params(&mut self, fp: FrameParams) {
         debug_assert!(self.stage == FrameStage::Init && self.consumed == 0);
         self.fparams = fp;
-        self.set_job_params(fp.literals, fp.native);
+        let dict = self.dict_frame;
+        self.set_job_params(fp.literals, fp.native, dict);
     }
 
     /// Sets the literal compression mode and zstd-native's own mode alone,
     /// for the jobs of a multithreaded frame after the first (which get the
     /// frame's other parameters through the first job only), before their
-    /// prefix is loaded.
-    pub(crate) fn set_job_params(&mut self, mode: LiteralCompression, native: bool) {
+    /// prefix is loaded. `dict`: the frame has a dictionary (only the
+    /// first job loads it, but the whole frame keeps libzstd's choices).
+    pub(crate) fn set_job_params(&mut self, mode: LiteralCompression, native: bool, dict: bool) {
+        self.dict_frame = dict;
         self.fparams.literals = mode;
         self.fparams.native = native;
         if let Some(o) = self.ms.opt.as_deref_mut() {
@@ -871,6 +874,9 @@ impl FrameCompressor {
         start: usize,
         end: usize,
     ) -> Result<bool> {
+        // Set by `build_seq_store` alone: the LDM and external sequence
+        // paths keep raw literals.
+        self.ms.huf_block = false;
         if !self.ext.seq.is_empty() {
             return Ok(build_seq_store_ext(
                 &mut self.ms,
@@ -1232,7 +1238,7 @@ pub(crate) fn compress_dict_to_slice_with(
 ) -> Result<usize> {
     let (cd, level) = dict.for_frame(level, ov)?;
     let pledged = Some(src.len() as u64);
-    let frame_cp = frame_cparams(level, cd.as_deref(), pledged, ov, false);
+    let frame_cp = frame_cparams(level, cd.as_deref(), pledged, ov, false)?;
     if let Some(f) = fc.as_deref_mut().filter(|_| fresh) {
         f.ms.clear_hash_salt();
     }
