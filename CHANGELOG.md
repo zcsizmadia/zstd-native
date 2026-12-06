@@ -9,6 +9,16 @@ section.
 
 ## [Unreleased]
 
+## [0.2.1+zstd.1.6.0]
+
+Advanced compression parameters and zstd-native's own, faster
+compression mode, both new API: existing code and the default output are
+unchanged, so this is a patch release (see the README's Versioning
+section). Decompression is faster: 1.04x C libzstd 1.6.0 on Silesia on
+the EPYC benchmark host. On the same host, decoding the same frames is
+1.21x as fast as zrip 0.8.35 on Silesia and 1.42x over the benchmark's 92
+cases (zrip is ahead on x-ray at level 1 by 3%, and level on random data).
+
 ### Added
 - **Advanced compression parameters** (#118), on `Compressor`,
   `StreamEncoder` and `Encoder`: `set_strategy`, `set_window_log`,
@@ -71,7 +81,7 @@ section.
   `dev` branch, from 1.01x), integer data with short runs up to 1.17x,
   8-byte delta-coded integers 1.5% slower (still 1.04-1.24x C). On an
   Intel i7-12800H, 4.3% faster on the cases measured there (integer data
-  and text), none slower.
+  and text), none slower beyond noise (u64runs 0.99-1.00x).
 
 ## [0.2.0+zstd.1.6.0]
 
@@ -280,7 +290,8 @@ compressed input.
   - MSRV 1.89
   - fuzzing, Miri, cargo-deny and OpenSSF Scorecard
 
-[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.2.1...HEAD
+[0.2.1+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.2.1
 [0.2.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.2.0
 [0.1.2+zstd.1.5.7]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.1.2
 [0.1.1+zstd.1.5.7]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.1.1
