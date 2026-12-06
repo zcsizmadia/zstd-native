@@ -7,7 +7,7 @@
 use super::fast::{
     DmsView, ExtWindow, HASH_READ_SIZE, K_SEARCH_STRENGTH, MatchState, SHORT_CACHE_TAG_BITS,
     TableLoadMethod, cand_match, compare_packed_tags, hash_mls, hash_prime, hash_with,
-    index_overlap_check, write_tagged_index,
+    index_overlap_check, then_valid, write_tagged_index,
 };
 use super::params::Strategy;
 use super::seq_store::{
@@ -229,7 +229,7 @@ unsafe fn search_rust<const MLS: u32>(s: &Search, c: &mut Cursor, offset_1: u32)
             if l0_valid {
                 chk(matchl0_safe, 8);
             }
-            if read_le64(matchl0_safe) == read_le64(ip) && l0_valid {
+            if then_valid(read_le64(matchl0_safe) == read_le64(ip), l0_valid) {
                 *c = Cursor {
                     ip,
                     ip1,
@@ -249,7 +249,7 @@ unsafe fn search_rust<const MLS: u32>(s: &Search, c: &mut Cursor, offset_1: u32)
             if s0_valid {
                 chk(matchs0_safe, 4);
             }
-            if read32(matchs0_safe) == read32(ip) && s0_valid {
+            if then_valid(read32(matchs0_safe) == read32(ip), s0_valid) {
                 *c = Cursor {
                     ip,
                     ip1,

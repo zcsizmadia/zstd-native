@@ -33,10 +33,10 @@ section.
   sequence tables, a raw block when the matches cover little, and
   Huffman-coded literals in blocks over 32 KiB that are almost all
   literals and compressible. Each
-  level then compresses about 2 to 4.4 times as fast, with 4-30% larger
+  level then compresses about 2.2 to 4.8 times as fast, with 4-30% larger
   output. On the EPYC benchmark host, at equal ratio on the Silesia files
-  in 1-16 KiB frames, it compresses 1.01-2.09x as fast as zrip at each of
-  zrip's levels -7 to 4; in 64 KiB frames, 1.07-1.42x (except -7, 0.97x).
+  in 1-64 KiB frames, it compresses 1.06-2.09x as fast as zrip at each of
+  zrip's levels -7 to 4.
   Other levels and parameters, and the default, are unchanged.
 - `StreamEncoder::set_window_log` is now public and returns a `Result`
   (it panicked on an invalid value and was hidden).
@@ -48,6 +48,14 @@ section.
   EPYC benchmark host, 1 KiB frames: 1.43x at level -5, 1.22x at -1,
   1.08x at 1, 1.05x at 3; 4 KiB frames up to 1.06x. Larger inputs and the
   output are unchanged.
+- **Fewer mispredicted branches in the `fast` and `dfast` searches**
+  (#118): a table candidate's bytes are compared before its index is
+  checked, as libzstd does (`ZSTD_match4Found_cmov`); the compiler had
+  moved the index check first, a branch that mispredicts on the empty
+  entries of a fresh table. The output is unchanged. This speeds up
+  zstd-native's own mode (osdb in 64 KiB frames at -2: 1.36x) and the
+  `portable` build (default output, 1-16 KiB frames: 1.11x on average);
+  default x86-64 builds, which run assembly loops there, are unchanged.
 
 ## [0.2.0+zstd.1.6.0]
 
