@@ -1180,10 +1180,9 @@ unsafe fn fast_search_rust<const MLS: u32, const USE_CMOV: bool>(
                 if valid {
                     chk(mval_addr, key_len);
                 }
-                if key(cur) != key(mval_addr) {
-                    return false;
-                }
-                valid
+                // The bytes first, the validity only when they match:
+                // tested first, a stale or empty entry would mispredict.
+                then_valid(key(cur) == key(mval_addr), valid)
             } else {
                 // ZSTD_match4Found_branch
                 let mval = if match_idx >= low {
