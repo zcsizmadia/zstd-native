@@ -37,7 +37,8 @@ On this Windows machine, cargo is in `~/.cargo/bin` (not on PATH in Bash).
 - `unsafe` is denied by default and allowed only in hot paths, each block
   with a SAFETY comment and debug assertions: `bits.rs` (raw-pointer bit
   reader, `FastBits` of the sequence loop), `huf.rs` fast loops,
-  `huf_asm.rs` (asm! port of libzstd's Huffman loops), `block.rs`
+  `huf_asm.rs` (asm! port of libzstd's Huffman loops, and the short
+  single-symbol loop for AMD), `block.rs`
   sequence execution and copies (and the match-source prefetch of the
   prefetching sequence loop, `prefetch_l1`), the encoder's match finders
   and `enc/block_asm.rs` (asm! noDict block loops of `fast` and `dfast`,

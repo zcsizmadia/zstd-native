@@ -9,6 +9,12 @@ section.
 
 ## [Unreleased]
 
+### Changed
+- **Faster single-symbol Huffman literals on AMD**: a 4-instruction-per-
+  symbol `asm!` loop for AMD CPUs with BMI2, and with it the double-symbol
+  decoder only where most of its lookups decode two symbols. 1.11x
+  on x-ray at level 1, 1.06x on sao at level 1 on Zen 3.
+
 ## [0.2.1+zstd.1.6.0]
 
 Advanced compression parameters and zstd-native's own, faster
