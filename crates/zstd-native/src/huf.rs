@@ -20,10 +20,17 @@ const FAST_TABLELOG: u32 = 11;
 
 /// A single-symbol (X1) table: all a dictionary keeps (8 KiB). The
 /// decoder's own [`HufTable`] adds the double-symbol table and its scratch.
+/// `dt` is first and 64-byte aligned: `huf_asm::x1_short` takes the low 6
+/// bits of its address plus 53 as its shift count.
 #[derive(Clone)]
+#[repr(C, align(64))]
 pub(crate) struct HufDt {
     pub dt: [u16; 1 << HUF_TABLELOG_MAX],
     pub log: u32,
+    /// Symbols per weight and the tree's own log, for [`HufDt::pair_rate`]
+    /// (kept rather than computed: most tables never need it).
+    rank: [u32; 16],
+    table_log: u32,
 }
 
 /// The decoder's own Huffman table: the X1 table, plus its double-symbol
@@ -99,6 +106,8 @@ impl HufDt {
         HufDt {
             dt: [0; 1 << HUF_TABLELOG_MAX],
             log: 0,
+            rank: [0; 16],
+            table_log: 0,
         }
     }
 
@@ -186,6 +195,8 @@ impl HufDt {
         if rank[1] < 2 || rank[1] & 1 != 0 {
             return Err(Error::Corrupted);
         }
+        self.rank = rank;
+        self.table_log = table_log;
         let nb_symbols = osize + 1;
 
         // The table has at least FAST_TABLELOG bits (libzstd's
@@ -337,6 +348,8 @@ impl HufDt {
         if rank[1] < 2 || rank[1] & 1 != 0 {
             return Err(Error::Corrupted);
         }
+        self.rank = rank;
+        self.table_log = table_log;
         let log = table_log.max(FAST_TABLELOG);
         let scale = log - table_log;
 
@@ -459,6 +472,47 @@ fn ratio_class(dst_size: usize, csrc_size: usize) -> usize {
         csrc_size * 16 / dst_size
     }
 }
+
+/// How often a lookup in the double-symbol table (of log
+/// [`FAST_TABLELOG`]) decodes two symbols, in 1024ths: the probability
+/// that two codes drawn from the stream fit in its 11 bits together. A
+/// weight-`w` code (`table_log + 1 - w` bits) comes up with probability
+/// `2^(w - 1) / 2^table_log`, so this is the sum over the pairs of
+/// weights whose lengths add up to 11 bits or less.
+fn pair_rate(rank: &[u32; 16], table_log: u32) -> u32 {
+    debug_assert!(table_log <= HUF_TABLELOG_MAX);
+    let mut num = 0u64;
+    for w1 in 1..=table_log {
+        let m1 = u64::from(rank[w1 as usize]) << (w1 - 1);
+        if m1 == 0 {
+            continue;
+        }
+        let l1 = table_log + 1 - w1;
+        for w2 in 1..=table_log {
+            let l2 = table_log + 1 - w2;
+            if l1 + l2 <= FAST_TABLELOG {
+                num += m1 * (u64::from(rank[w2 as usize]) << (w2 - 1));
+            }
+        }
+    }
+    ((num << 10) >> (2 * table_log)) as u32
+}
+
+impl HufDt {
+    /// [`pair_rate`] of this table.
+    pub(crate) fn pair_rate(&self) -> u32 {
+        pair_rate(&self.rank, self.table_log)
+    }
+}
+
+/// The lowest [`pair_rate`] that takes the double-symbol decoder where
+/// the short single-symbol loop ([`crate::huf_asm::x1_short`]) runs: that
+/// loop moves the crossover. On AMD Zen 3 (EPYC 7543) x-ray's literals
+/// (rates 160-320, which libzstd's table sends to X2) decode 1.06-1.11x
+/// faster one symbol at a time, while the skewed dataset (rates 460-500,
+/// the same compression ratio class as x-ray at level 1) is 14% slower
+/// that way, and text (700-900) more.
+pub(crate) const X2_MIN_PAIR_RATE_SHORT: u32 = 400;
 
 /// libzstd's `HUF_selectDecoder`: whether the double-symbol decoder is
 /// expected to be faster, from the literals' size and compression ratio
@@ -686,8 +740,16 @@ fn fast_loop_dispatch(
     cpu: Features,
 ) {
     #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
-    if cpu.huf_asm {
-        fast_loop_asm(st, out, src, starts, None, dt.as_ptr().cast());
+    if cpu.huf_x1_short || cpu.huf_asm {
+        fast_loop_asm(
+            st,
+            out,
+            src,
+            starts,
+            None,
+            dt.as_ptr().cast(),
+            cpu.huf_x1_short,
+        );
         return;
     }
     #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
@@ -827,7 +889,15 @@ fn fast_loop_x2_dispatch(
     #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
     if cpu.bmi2 {
         if cpu.huf_asm {
-            fast_loop_asm(st, out, src, starts, Some(seg_ends), dt2.as_ptr().cast());
+            fast_loop_asm(
+                st,
+                out,
+                src,
+                starts,
+                Some(seg_ends),
+                dt2.as_ptr().cast(),
+                false,
+            );
         } else {
             #[allow(unsafe_code)]
             // SAFETY: the caller detected BMI2 (and BMI1/LZCNT) on this CPU.
@@ -1109,6 +1179,7 @@ fn fast_loop_asm(
     starts: &[usize; 4],
     seg_ends: Option<&[usize; 4]>,
     dt: *const u8,
+    short: bool,
 ) {
     use crate::huf_asm::{self, AsmArgs};
     let srcp = src.as_ptr();
@@ -1140,6 +1211,8 @@ fn fast_loop_asm(
             };
             if seg_ends.is_some() {
                 huf_asm::x2(&mut a);
+            } else if short {
+                huf_asm::x1_short(&mut a);
             } else {
                 huf_asm::x1(&mut a);
             }
@@ -1232,5 +1305,28 @@ mod tests {
             }
         }
         assert!(valid > 100, "only {valid} valid cases");
+    }
+}
+
+#[cfg(test)]
+mod pair_rate_tests {
+    use super::pair_rate;
+
+    #[test]
+    fn pair_rate_bounds() {
+        // 16 symbols of 4 bits: every pair fits in 11 bits.
+        let mut rank = [0u32; 16];
+        rank[1] = 16;
+        assert_eq!(pair_rate(&rank, 4), 1024);
+        // 256 symbols of 8 bits: none does.
+        let mut rank = [0u32; 16];
+        rank[1] = 256;
+        assert_eq!(pair_rate(&rank, 8), 0);
+        // Half the mass at 1 bit, the rest at 6 bits (32 symbols): the
+        // pairs (1, 1), (1, 6) and (6, 1) fit, (6, 6) doesn't: 3/4.
+        let mut rank = [0u32; 16];
+        rank[6] = 1;
+        rank[1] = 32;
+        assert_eq!(pair_rate(&rank, 6), 768);
     }
 }

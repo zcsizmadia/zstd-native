@@ -23,6 +23,12 @@ pub(crate) struct Features {
     /// An AMD (or Hygon) CPU with BMI2: the BMI2 sequence loop with the
     /// short-offset copy inline (see `block::copy::UNDER8_INLINE`).
     pub amd: bool,
+    /// The short single-symbol Huffman loop (`huf_asm::x1_short`): x86-64
+    /// with BMI2 on AMD (or forced with [`set_x1_short`]), and with it the
+    /// double-symbol loop only for codes short enough that most of its
+    /// lookups decode two symbols (`huf::X2_MIN_PAIR_RATE_SHORT`). Not
+    /// measured on Intel, which keeps the libzstd-shaped loops.
+    pub huf_x1_short: bool,
 }
 
 impl Features {
@@ -35,9 +41,16 @@ impl Features {
                 ASM_OFF => false,
                 _ => !amd(),
             };
+        let huf_x1_short = bmi2
+            && match X1_SHORT.load(Ordering::Relaxed) {
+                ASM_ON => true,
+                ASM_OFF => false,
+                _ => amd(),
+            };
         Features {
             bmi2,
             huf_asm,
+            huf_x1_short,
             amd: bmi2
                 && match AMD_LOOP.load(Ordering::Relaxed) {
                     ASM_ON => true,
@@ -104,6 +117,22 @@ pub fn set_asm(mode: Option<bool>) {
         Some(false) => ASM_OFF,
     };
     ASM.store(v, Ordering::Relaxed);
+}
+
+/// [`set_x1_short`]'s choice: auto, on or off (as [`ASM`]).
+static X1_SHORT: AtomicU8 = AtomicU8::new(ASM_AUTO);
+
+/// Forces the short single-symbol Huffman loop on or off on any CPU with
+/// BMI2, or back to the vendor's default (`None`). For tests and
+/// benchmarks; results are identical either way.
+#[doc(hidden)]
+pub fn set_x1_short(mode: Option<bool>) {
+    let v = match mode {
+        None => ASM_AUTO,
+        Some(true) => ASM_ON,
+        Some(false) => ASM_OFF,
+    };
+    X1_SHORT.store(v, Ordering::Relaxed);
 }
 
 /// [`set_amd_loop`]'s choice: auto, on or off (as [`ASM`]).

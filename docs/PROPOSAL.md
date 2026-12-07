@@ -121,6 +121,12 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
   Intel Alder Lake and 6% slower on AMD Zen 3 (its `movb %ah` stores), so
   it runs on non-AMD CPUs with BMI2 and the Rust loops run on AMD. On
   literal-heavy data (`skewed`) zstd-native is 1.04x libzstd on Zen 3.
+  On AMD with BMI2, single-symbol literals take a shorter asm loop of
+  zstd-native's own (`huf_asm::x1_short`): 4 instructions per symbol (no
+  look-ahead lookup, the `shrx` count in the table pointer's low bits,
+  no stack in the loop), and with it the double-symbol loop only for
+  codes short enough that most of its lookups decode two symbols
+  (`huf::X2_MIN_PAIR_RATE_SHORT`). Not yet measured on Intel.
 
 ## Roadmap
 

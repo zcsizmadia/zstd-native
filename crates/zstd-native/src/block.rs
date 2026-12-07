@@ -410,10 +410,15 @@ impl BlockDecoder {
                         (HufRef::Shared(&e.huf, dt2), x2)
                     }
                     (true, None) => return Err(Error::Corrupted),
-                    (false, _) => (
-                        HufRef::Own(&mut self.ent.huf),
-                        !single && huf::prefer_x2(lit_size, lit_csize),
-                    ),
+                    (false, _) => {
+                        // With the short single-symbol loop, the double-
+                        // symbol one only where most lookups decode two.
+                        let x2 = !single
+                            && huf::prefer_x2(lit_size, lit_csize)
+                            && (!cpu.huf_x1_short
+                                || self.ent.huf.pair_rate() >= huf::X2_MIN_PAIR_RATE_SHORT);
+                        (HufRef::Own(&mut self.ent.huf), x2)
+                    }
                 };
                 let out = &mut self.lit_buf[..lit_size];
                 if single {

@@ -1,6 +1,8 @@
 //! x86-64 assembly for the 4-stream Huffman fast loops: a port of
 //! libzstd's `huf_decompress_amd64.S` (same registers and instruction
-//! sequence) to `asm!`.
+//! sequence) to `asm!` (`x1`, `x2`), and a shorter single-symbol loop of
+//! zstd-native's own for AMD Zen (`x1_short`: 4 instructions per symbol,
+//! all its state in registers).
 //!
 //! The asm only runs the inner loop until `op[3]` reaches `olimit`; the
 //! caller (`huf::fast_loop_asm`) computes `olimit` from the input and output
@@ -497,6 +499,166 @@ macro_rules! x2_loop {
     };
 }
 
+macro_rules! x1_short_loop {
+    () => {
+        concat!(
+            "pushq %rbx\n",
+            "pushq %rbp\n",
+            "pushq %rax\n",
+            "movq 0(%rax), %r12\n",
+            "movq 8(%rax), %r13\n",
+            "movq 16(%rax), %r14\n",
+            "movq 24(%rax), %r15\n",
+            "movq 32(%rax), %rbx\n",
+            "movq 40(%rax), %rcx\n",
+            "movq 48(%rax), %rsi\n",
+            "movq 56(%rax), %rdi\n",
+            "movq 64(%rax), %r8\n",
+            "movq 72(%rax), %r9\n",
+            "movq 80(%rax), %r10\n",
+            "movq 88(%rax), %r11\n",
+            "movq 96(%rax), %rdx\n",
+            "movq 104(%rax), %rbp\n",
+            "addq $53, %rdx\n",
+            ".p2align 6\n",
+            "2:\n",
+            "shrxq %rdx, %r8, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r8, %r8\n",
+            "movb %ah, 0(%rbx)\n",
+            "shrxq %rdx, %r9, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r9, %r9\n",
+            "movb %ah, 0(%rcx)\n",
+            "shrxq %rdx, %r10, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r10, %r10\n",
+            "movb %ah, 0(%rsi)\n",
+            "shrxq %rdx, %r11, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r11, %r11\n",
+            "movb %ah, 0(%rdi)\n",
+            "shrxq %rdx, %r8, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r8, %r8\n",
+            "movb %ah, 1(%rbx)\n",
+            "shrxq %rdx, %r9, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r9, %r9\n",
+            "movb %ah, 1(%rcx)\n",
+            "shrxq %rdx, %r10, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r10, %r10\n",
+            "movb %ah, 1(%rsi)\n",
+            "shrxq %rdx, %r11, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r11, %r11\n",
+            "movb %ah, 1(%rdi)\n",
+            "shrxq %rdx, %r8, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r8, %r8\n",
+            "movb %ah, 2(%rbx)\n",
+            "shrxq %rdx, %r9, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r9, %r9\n",
+            "movb %ah, 2(%rcx)\n",
+            "shrxq %rdx, %r10, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r10, %r10\n",
+            "movb %ah, 2(%rsi)\n",
+            "shrxq %rdx, %r11, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r11, %r11\n",
+            "movb %ah, 2(%rdi)\n",
+            "shrxq %rdx, %r8, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r8, %r8\n",
+            "movb %ah, 3(%rbx)\n",
+            "shrxq %rdx, %r9, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r9, %r9\n",
+            "movb %ah, 3(%rcx)\n",
+            "shrxq %rdx, %r10, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r10, %r10\n",
+            "movb %ah, 3(%rsi)\n",
+            "shrxq %rdx, %r11, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r11, %r11\n",
+            "movb %ah, 3(%rdi)\n",
+            "shrxq %rdx, %r8, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r8, %r8\n",
+            "movb %ah, 4(%rbx)\n",
+            "shrxq %rdx, %r9, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r9, %r9\n",
+            "movb %ah, 4(%rcx)\n",
+            "shrxq %rdx, %r10, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r10, %r10\n",
+            "movb %ah, 4(%rsi)\n",
+            "shrxq %rdx, %r11, %rax\n",
+            "movzwl -53(%rdx,%rax,2), %eax\n",
+            "shlxq %rax, %r11, %r11\n",
+            "movb %ah, 4(%rdi)\n",
+            "tzcntq %r8, %r8\n",
+            "movq %r8, %rax\n",
+            "andl $7, %eax\n",
+            "shrq $3, %r8\n",
+            "subq %r8, %r12\n",
+            "movq (%r12), %r8\n",
+            "orq $1, %r8\n",
+            "shlxq %rax, %r8, %r8\n",
+            "addq $5, %rbx\n",
+            "tzcntq %r9, %r9\n",
+            "movq %r9, %rax\n",
+            "andl $7, %eax\n",
+            "shrq $3, %r9\n",
+            "subq %r9, %r13\n",
+            "movq (%r13), %r9\n",
+            "orq $1, %r9\n",
+            "shlxq %rax, %r9, %r9\n",
+            "addq $5, %rcx\n",
+            "tzcntq %r10, %r10\n",
+            "movq %r10, %rax\n",
+            "andl $7, %eax\n",
+            "shrq $3, %r10\n",
+            "subq %r10, %r14\n",
+            "movq (%r14), %r10\n",
+            "orq $1, %r10\n",
+            "shlxq %rax, %r10, %r10\n",
+            "addq $5, %rsi\n",
+            "tzcntq %r11, %r11\n",
+            "movq %r11, %rax\n",
+            "andl $7, %eax\n",
+            "shrq $3, %r11\n",
+            "subq %r11, %r15\n",
+            "movq (%r15), %r11\n",
+            "orq $1, %r11\n",
+            "shlxq %rax, %r11, %r11\n",
+            "addq $5, %rdi\n",
+            "cmpq %rdi, %rbp\n",
+            "ja 2b\n",
+            "popq %rax\n",
+            "movq %r12, 0(%rax)\n",
+            "movq %r13, 8(%rax)\n",
+            "movq %r14, 16(%rax)\n",
+            "movq %r15, 24(%rax)\n",
+            "movq %rbx, 32(%rax)\n",
+            "movq %rcx, 40(%rax)\n",
+            "movq %rsi, 48(%rax)\n",
+            "movq %rdi, 56(%rax)\n",
+            "movq %r8, 64(%rax)\n",
+            "movq %r9, 72(%rax)\n",
+            "movq %r10, 80(%rax)\n",
+            "movq %r11, 88(%rax)\n",
+            "popq %rbp\n",
+            "popq %rbx\n",
+        )
+    };
+}
+
 /// Single-symbol loop: 5 symbols per stream per iteration, until
 /// `op[3] >= olimit`.
 ///
@@ -534,6 +696,50 @@ pub(crate) unsafe fn x2(args: &mut AsmArgs) {
     unsafe {
         asm!(
             x2_loop!(),
+            inout("rax") args as *mut AsmArgs => _,
+            out("rcx") _, out("rdx") _, out("rsi") _, out("rdi") _,
+            out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+            out("r12") _, out("r13") _, out("r14") _, out("r15") _,
+            options(att_syntax),
+        );
+    }
+}
+
+/// Short single-symbol loop, for AMD Zen: 5 symbols per stream per
+/// iteration, until `op[3] >= olimit`, as [`x1`], in 4 instructions per
+/// symbol (`shrx`, the table load, `shlx`, a `%ah` store at a constant
+/// offset) instead of 6.
+///
+/// Unlike [`x1`] it doesn't look the next symbol up before the current
+/// shift, and keeps all its state in registers: the 4 bit containers
+/// (`r8`-`r11`), output pointers (`rbx`, `rcx`, `rsi`, `rdi`: registers a
+/// `%ah` store can address without a REX prefix) and input pointers
+/// (`r12`-`r15`), `olimit` (`rbp`) and the table pointer plus 53 (`rdx`),
+/// which is also the `shrx` count: `dt` is 64-byte aligned, so its low 6
+/// bits are 53 = 64 - 11. `rax` is the only temporary. The reload is
+/// libzstd's (`tzcnt` on the sentinel, step back, 8-byte load, sentinel).
+///
+/// # Safety
+///
+/// As [`x1`]. `dt` must be 64-byte aligned (`HufDt` is); an unaligned
+/// table runs [`x1`] instead.
+pub(crate) unsafe fn x1_short(args: &mut AsmArgs) {
+    debug_assert!(args.olimit > args.op[3]);
+    debug_assert!((args.dt as usize).is_multiple_of(64));
+    if !(args.dt as usize).is_multiple_of(64) {
+        // SAFETY: the same contract.
+        unsafe { x1(args) };
+        return;
+    }
+    // SAFETY: per the caller (the iteration bound of `x1`, and the 2048-
+    // entry table: every index is `bits >> 53`); `dt + 53` keeps the
+    // table address (`-53(%rdx, index, 2)`) and its low 6 bits are the
+    // shift. All registers the template touches are declared clobbered
+    // or saved by the template itself (`rbx`, `rbp`, the argument pointer
+    // on the stack, outside the loop).
+    unsafe {
+        asm!(
+            x1_short_loop!(),
             inout("rax") args as *mut AsmArgs => _,
             out("rcx") _, out("rdx") _, out("rsi") _, out("rdi") _,
             out("r8") _, out("r9") _, out("r10") _, out("r11") _,
