@@ -45,6 +45,11 @@
 //! `identical=off` turns on zstd-native's own mode
 //! (`Compressor::set_libzstd_identical(false)`; libzstd has none, and
 //! compresses as without it).
+//!
+//! `ZSTD_BENCH_VERIFY=1` decodes the last frame (one-shot `native`, `c` or
+//! `zrip`, without chunks) with both zstd-native and libzstd, and
+//! `ZSTD_BENCH_SAVE=path` writes it to a file (for `profile_decode`'s
+//! `ZSTD_BENCH_FRAME`).
 
 use std::time::Instant;
 
@@ -261,6 +266,21 @@ fn main() {
         n += 1;
     }
     let el = t.elapsed().as_secs_f64();
+    // `ZSTD_BENCH_VERIFY=1`: decode the last frame (one-shot `native` or
+    // `c`, no chunks) with both libraries; `ZSTD_BENCH_SAVE=path` writes it.
+    let one = chunk == 0 && off == 0 && (lib == "native" || lib == "c" || lib == "zrip");
+    if one && std::env::var("ZSTD_BENCH_VERIFY").is_ok_and(|v| v == "1") {
+        let f = &out[..size];
+        assert!(zstd_native::decompress(f).unwrap() == data, "native decode");
+        assert!(
+            zstd::bulk::decompress(f, data.len()).unwrap() == data,
+            "c decode"
+        );
+        eprintln!("verified: both decoders");
+    }
+    if let (true, Ok(p)) = (one, std::env::var("ZSTD_BENCH_SAVE")) {
+        std::fs::write(p, &out[..size]).unwrap();
+    }
     println!(
         "{lib} {ds} L{level}{cparams}: ratio {:.3}, {:.3} MiB/s, {size} bytes",
         data.len() as f64 / size as f64,

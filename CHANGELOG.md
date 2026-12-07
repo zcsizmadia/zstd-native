@@ -9,6 +9,20 @@ section.
 
 ## [Unreleased]
 
+### Changed
+- **Own mode at level 1** (Part of #118): `set_libzstd_identical(false)`
+  now also changes level 1 (without a dictionary): it uses the own `fast`
+  search of the negative levels (8-byte matches and repcodes, the faster
+  step) with libzstd's Huffman-coded literals and sequence coding. On the
+  EPYC benchmark host, on the Silesia files, it compresses about 1.23x as
+  fast as level 1 in the default mode, to output 8.3% larger, and its
+  frames decode about 8% faster (7% with C libzstd). At equal ratio that
+  is 1.05x the default levels, but 0.87x the curve of the own negative
+  levels and default level 1 (0.61-0.75x in 1-64 KiB frames): it sits
+  between own level -1 and default level 1 in ratio, below the own-mode
+  frontier. Level 2 is unchanged (its own search was no faster at equal
+  ratio). The default mode is unchanged and byte-identical.
+
 ## [0.2.1+zstd.1.6.0]
 
 Advanced compression parameters and zstd-native's own, faster

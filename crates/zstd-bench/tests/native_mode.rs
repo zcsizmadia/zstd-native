@@ -3,8 +3,9 @@
 //! libraries: one-shot frames on a reused context, streaming with small
 //! windows and flushes (blocks searched against the earlier ones of the
 //! frame), multithreading (jobs after the first start from a prefix), and
-//! every input kind. Where the mode doesn't apply (positive levels, Huffman
-//! literals, dictionaries), the output must stay libzstd's.
+//! every input kind. Where the mode doesn't apply (levels 2 and up, Huffman
+//! literals at negative levels, dictionaries), the output must stay
+//! libzstd's.
 
 use zstd_bench::{
     Rng, c_compress, int_column_corpus, log_corpus, numeric_corpus, random_corpus,
@@ -59,7 +60,7 @@ fn round_trip(what: &str, compressed: &[u8], data: &[u8]) {
 fn one_shot() {
     let mut differs = 0;
     for (name, data) in inputs() {
-        for level in [-1, -2, -5, -17, -1000, -131_072] {
+        for level in [1, -1, -2, -5, -17, -1000, -131_072] {
             let mut c = Compressor::new(level);
             c.set_libzstd_identical(false);
             for &n in SIZES.iter().chain([data.len()].iter()) {
@@ -114,7 +115,7 @@ fn literal_heavy_blocks() {
 #[test]
 fn identical_where_unchanged() {
     let data = &inputs()[0].1[..200_000];
-    for level in [1, 3, 9, 19] {
+    for level in [2, 3, 9, 19] {
         let mut c = Compressor::new(level);
         c.set_libzstd_identical(false);
         assert!(
@@ -140,19 +141,67 @@ fn identical_where_unchanged() {
     );
     // A dictionary.
     let dict = &inputs()[1].1[..20_000];
-    let mut c = Compressor::new(-2);
+    for level in [-2, 1] {
+        let mut c = Compressor::new(level);
+        c.set_libzstd_identical(false);
+        c.set_dictionary(dict).unwrap();
+        let mut cc = zstd::bulk::Compressor::with_dictionary(level, dict).unwrap();
+        let got = c.compress(&data[..50_000]).unwrap();
+        assert!(
+            got == cc.compress(&data[..50_000]).unwrap(),
+            "L{level} with a dictionary"
+        );
+        let back = zstd_native::Decompressor::with_dictionary(Dictionary::new(dict).unwrap())
+            .decompress(&got)
+            .unwrap();
+        assert!(back == data[..50_000], "L{level} dictionary round trip");
+    }
+}
+
+/// Level 1 takes the mode's search with Huffman-coded literals: smaller
+/// than the raw-literal levels, larger than libzstd's level 1, and the
+/// same bytes from a one-shot compressor, a stream and an `Encoder`.
+#[test]
+fn level1_huffman_literals() {
+    let data = &inputs()[0].1;
+    let mut c = Compressor::new(1);
     c.set_libzstd_identical(false);
-    c.set_dictionary(dict).unwrap();
-    let mut cc = zstd::bulk::Compressor::with_dictionary(-2, dict).unwrap();
-    let got = c.compress(&data[..50_000]).unwrap();
+    let got = c.compress(data).unwrap();
+    round_trip("source L1", &got, data);
+    let lib = c_compress(data, 1);
+    assert!(got != lib, "level 1 uses the mode's search");
+    let mut raw = Compressor::new(-1);
+    raw.set_libzstd_identical(false);
+    let raw = raw.compress(data).unwrap();
+    assert!(got.len() < raw.len(), "{} vs L-1 {}", got.len(), raw.len());
     assert!(
-        got == cc.compress(&data[..50_000]).unwrap(),
-        "L-2 with a dictionary"
+        got.len() < lib.len() * 6 / 5,
+        "{} vs {}",
+        got.len(),
+        lib.len()
     );
-    let back = zstd_native::Decompressor::with_dictionary(Dictionary::new(dict).unwrap())
-        .decompress(&got)
-        .unwrap();
-    assert!(back == data[..50_000], "dictionary round trip");
+    let mut e = StreamEncoder::new(1);
+    e.set_libzstd_identical(false).unwrap();
+    e.set_pledged_src_size(Some(data.len() as u64)).unwrap();
+    let mut out = vec![0u8; zstd_native::compress_bound(data.len())];
+    let p = e.compress(data, &mut out, EndOp::End).unwrap();
+    assert_eq!(p.remaining, 0);
+    assert!(out[..p.written] == got[..], "stream differs from one-shot");
+    // Raw literals at level 1 take the raw-literal mode, which may store a
+    // block raw: still decodable.
+    let mut c = Compressor::new(1);
+    c.set_libzstd_identical(false);
+    c.set_literal_compression(LiteralCompression::Disabled);
+    round_trip("source L1 raw literals", &c.compress(data).unwrap(), data);
+    // Long distance matching runs the mode's search between long matches.
+    let twice = data.repeat(2);
+    let mut e = StreamEncoder::new(1);
+    e.set_libzstd_identical(false).unwrap();
+    e.set_long_distance_matching(true);
+    let mut out = vec![0u8; zstd_native::compress_bound(twice.len())];
+    let p = e.compress(&twice, &mut out, EndOp::End).unwrap();
+    assert_eq!(p.remaining, 0);
+    round_trip("source L1 ldm", &out[..p.written], &twice);
 }
 
 /// Streaming with small windows and flushes: blocks are then searched
@@ -163,7 +212,7 @@ fn streaming() {
     for (name, data) in inputs() {
         let data = &data[..data.len().min(400_000)];
         for _ in 0..4 {
-            let level = -[1, 2, 4, 9, 40][r.below(5) as usize];
+            let level = [1, -1, -2, -4, -9, -40][r.below(6) as usize];
             let wlog = [10, 11, 14, 17, 0][r.below(5) as usize];
             let chunk = [1, 100, 3000, 70_000][r.below(4) as usize];
             let flush_every = [0, 1, 3, 20][r.below(4) as usize];
@@ -203,7 +252,7 @@ fn streaming() {
 fn multithreaded() {
     for (name, data) in inputs() {
         let data = data.repeat(4);
-        for level in [-1, -6] {
+        for level in [1, -1, -6] {
             let mut c = Compressor::new(level);
             c.set_libzstd_identical(false);
             c.set_workers(3);

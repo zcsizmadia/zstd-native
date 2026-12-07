@@ -255,6 +255,7 @@ impl Compressor {
         FrameParams {
             literals: self.params.literals,
             native: self.params.native,
+            native_level1: self.params.native && self.level == 1,
             ..self.fparams
         }
     }
@@ -416,16 +417,24 @@ impl Compressor {
     /// reads, but differs from libzstd's, and from one zstd-native version
     /// to the next.
     ///
-    /// Today the choices are those of the `fast` strategy with raw literals
-    /// (negative levels, or [`LiteralCompression::Disabled`]) and no
-    /// dictionary: matches of 8 bytes or more only, a search that steps
-    /// over unmatched data faster, the predefined sequence tables, a raw
-    /// block when the matches cover little, and Huffman-coded literals in
-    /// blocks over 32 KiB that are almost all literals and compressible
-    /// (text, for example). Such a level compresses
-    /// about 2.2 to 4.8 times as fast, to output 4 to 30% larger: it is a
-    /// different speed for ratio trade-off, so compare at equal ratio. Other
-    /// levels and parameters are unchanged (and stay byte-identical).
+    /// Today the choices are those of the `fast` strategy without a
+    /// dictionary:
+    /// - With raw literals (negative levels, or
+    ///   [`LiteralCompression::Disabled`]): matches of 8 bytes or more only,
+    ///   a search that steps over unmatched data faster, the predefined
+    ///   sequence tables, a raw block when the matches cover little, and
+    ///   Huffman-coded literals in blocks over 32 KiB that are almost all
+    ///   literals and compressible (text, for example). Such a level
+    ///   compresses about 2.2 to 4.8 times as fast, to output 4 to 30%
+    ///   larger.
+    /// - At level 1 (Huffman-coded literals): the same search, with
+    ///   libzstd's literal and sequence coding. It compresses about 1.2
+    ///   times as fast, to output about 8% larger, and its frames decode
+    ///   about 8% faster.
+    ///
+    /// Each is a different speed for ratio trade-off, so compare at equal
+    /// ratio. Other levels and parameters are unchanged (and stay
+    /// byte-identical).
     ///
     /// ```
     /// let data = b"repeat, repeat, repeat, repeat, repeat, repeat".repeat(100);

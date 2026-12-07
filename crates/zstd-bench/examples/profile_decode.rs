@@ -8,6 +8,10 @@
 //! or the fused sequence loop (`native` takes the prefetching loop only for
 //! the first block after a dictionary is installed).
 //!
+//! `$ZSTD_BENCH_FRAME=path` decodes that file (a frame of the dataset, for
+//! example from `profile_encode`'s `ZSTD_BENCH_SAVE`) instead of
+//! compressing the dataset with libzstd.
+//!
 //! Dataset `cat` is every file of `$ZSTD_BENCH_CORPUS` catenated in name
 //! order (the Silesia corpus as one stream), cut to `$ZSTD_BENCH_CAT_MB`
 //! MiB if set. libzstd compresses at `<level>` with `$ZSTD_BENCH_WLOG`
@@ -56,8 +60,12 @@ fn main() {
     });
     // `ZSTD_BENCH_COMP_CACHE=dir` keeps the compressed input on disk, so
     // repeated A/B runs at high levels don't recompress every time.
+    // `ZSTD_BENCH_FRAME=path`: decode that frame (of the dataset) instead.
     let comp = match std::env::var("ZSTD_BENCH_COMP_CACHE") {
         _ if dict_mode.is_some() => Vec::new(),
+        _ if std::env::var("ZSTD_BENCH_FRAME").is_ok() => {
+            std::fs::read(std::env::var("ZSTD_BENCH_FRAME").unwrap()).expect("frame")
+        }
         Ok(dir) => {
             let cut = match std::env::var("ZSTD_BENCH_CAT_MB") {
                 Ok(mb) if ds.starts_with("cat") => format!(".{mb}m"),

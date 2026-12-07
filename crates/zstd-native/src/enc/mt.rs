@@ -479,7 +479,12 @@ fn run_job(fc: &mut Option<Box<FrameCompressor>>, job: &Job) -> Result<(Vec<u8>,
     } else {
         // the job's size, the previous job's end as a prefix
         let fc = FrameCompressor::start_frame_for_prefix(fc, f.cp, Some(size as u64), false);
-        fc.set_job_params(f.fparams.literals, f.fparams.native, f.cdict.is_some());
+        fc.set_job_params(
+            f.fparams.literals,
+            f.fparams.native,
+            f.fparams.native_level1,
+            f.cdict.is_some(),
+        );
         load_prefix(&mut fc.ms, buf, 0, src_start);
         fc
     };

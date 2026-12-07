@@ -451,6 +451,10 @@ pub(crate) struct FrameParams {
     /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical));
     /// carried as the literal mode is.
     pub(crate) native: bool,
+    /// With `native`: the frame's level is 1, whose `fast` search is then
+    /// zstd-native's own with Huffman-coded literals (see
+    /// [`MatchState::native_fast`]).
+    pub(crate) native_level1: bool,
 }
 
 impl Default for FrameParams {
@@ -461,6 +465,7 @@ impl Default for FrameParams {
             dict_id: true,
             literals: LiteralCompression::Auto,
             native: false,
+            native_level1: false,
         }
     }
 }
@@ -634,6 +639,7 @@ impl FrameCompressor {
         self.ext.pos_in_sequence = 0;
         self.fparams = FrameParams::default();
         self.ms.native_fast = false;
+        self.ms.native_raw = false;
         self.dict_frame = false;
         self.xxh = Xxh64::new();
     }
@@ -645,7 +651,7 @@ impl FrameCompressor {
         debug_assert!(self.stage == FrameStage::Init && self.consumed == 0);
         self.fparams = fp;
         let dict = self.dict_frame;
-        self.set_job_params(fp.literals, fp.native, dict);
+        self.set_job_params(fp.literals, fp.native, fp.native_level1, dict);
     }
 
     /// Sets the literal compression mode and zstd-native's own mode alone,
@@ -653,24 +659,31 @@ impl FrameCompressor {
     /// frame's other parameters through the first job only), before their
     /// prefix is loaded. `dict`: the frame has a dictionary (only the
     /// first job loads it, but the whole frame keeps libzstd's choices).
-    pub(crate) fn set_job_params(&mut self, mode: LiteralCompression, native: bool, dict: bool) {
+    pub(crate) fn set_job_params(
+        &mut self,
+        mode: LiteralCompression,
+        native: bool,
+        native_level1: bool,
+        dict: bool,
+    ) {
         self.dict_frame = dict;
         self.fparams.literals = mode;
         self.fparams.native = native;
+        self.fparams.native_level1 = native_level1;
         if let Some(o) = self.ms.opt.as_deref_mut() {
             // ZSTD_buildSeqStore: tell the optimal parser how we expect to
             // compress literals
             o.stats.lit_compressed = mode != LiteralCompression::Disabled;
         }
         // zstd-native's own fast search: with raw literals (negative
-        // levels), and without a dictionary, whose tables are libzstd's.
-        // Set before any content is in the tables (a prefix is loaded with
-        // its hash).
+        // levels) or at level 1 (Huffman literals), and without a
+        // dictionary, whose tables are libzstd's. Set before any content is
+        // in the tables (a prefix is loaded with its hash).
         let cp = &self.ms.cparams;
-        self.ms.native_fast = native
-            && cp.strategy == Strategy::Fast
-            && literals_compression_disabled(cp, mode)
-            && !self.dict_frame;
+        let raw = literals_compression_disabled(cp, mode);
+        self.ms.native_fast =
+            native && cp.strategy == Strategy::Fast && (raw || native_level1) && !self.dict_frame;
+        self.ms.native_raw = self.ms.native_fast && raw;
     }
 
     /// Starts a frame of `pledged` bytes (`None`: unknown) with the frame
@@ -925,12 +938,12 @@ impl FrameCompressor {
                 &self.cp,
                 // zstd-native's own mode: Huffman literals for large blocks
                 // of almost only literals (`MatchState::huf_block`).
-                if self.ms.native_fast && self.ms.huf_block {
+                if self.ms.native_raw && self.ms.huf_block {
                     LiteralCompression::Enabled
                 } else {
                     self.fparams.literals
                 },
-                self.ms.native_fast,
+                self.ms.native_raw,
                 end - start,
             )?;
             if !self.first_block && c < RLE_MAX_LENGTH && is_rle(&src[start..end]) {

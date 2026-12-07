@@ -507,6 +507,7 @@ impl StreamEncoder {
         FrameParams {
             literals: self.params.literals,
             native: self.params.native,
+            native_level1: self.params.native && self.level == 1,
             ..self.fparams
         }
     }

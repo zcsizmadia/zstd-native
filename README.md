@@ -180,7 +180,8 @@ let compressed = c.compress(&data)?;
 
 zstd-native's own mode trades byte identity for speed: a negative level
 compresses 2.2 to 4.8 times as fast as the same level in the default
-mode, with output 4 to 30% larger (so compare at equal ratio, as with a
+mode, with output 4 to 30% larger, and level 1 about 1.2 times as fast,
+with output about 8% larger (so compare at equal ratio, as with a
 different level). The frames are valid zstd that any decoder reads, but
 they differ from libzstd's, and can change between zstd-native versions:
 

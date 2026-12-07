@@ -76,9 +76,9 @@ pub(crate) const K_SEARCH_STRENGTH: u32 = 8;
 /// 1)`, 128, and at most one per search iteration).
 const NATIVE_STEP_INCR: usize = 16;
 
-/// zstd-native's own mode ([`MatchState::native_fast`]) Huffman-codes the
-/// literals of blocks over this size whose matches cover under 1/8 of
-/// them, when [`literal_heavy`] finds them compressible.
+/// zstd-native's own mode with raw literals ([`MatchState::native_raw`])
+/// Huffman-codes the literals of blocks over this size whose matches cover
+/// under 1/8 of them, when [`literal_heavy`] finds them compressible.
 const LITERAL_HEAVY_MIN_BLOCK: usize = 32 * 1024;
 /// The bytes at the start of a block that [`literal_heavy`] samples.
 const LITERAL_HEAVY_SAMPLE: usize = 4096;
@@ -458,12 +458,18 @@ pub(crate) struct MatchState {
     pub(crate) lazy_skipping: bool,
     /// The `fast` search of zstd-native's own mode, not libzstd's (see
     /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical)):
-    /// 8-byte matches, a quicker step increase on misses, and a raw block
-    /// when the matches cover little. Set for each block.
+    /// 8-byte matches and repcodes, and a quicker step increase on misses.
+    /// With raw literals (negative levels) or at level 1 (Huffman
+    /// literals). Set for each frame (and multithreaded job).
     pub(crate) native_fast: bool,
-    /// In zstd-native's own mode ([`native_fast`](Self::native_fast)): the
-    /// last block searched is a large one of almost only literals, which
-    /// compress with Huffman (see [`literal_heavy`]). Set by
+    /// [`native_fast`](Self::native_fast) with raw literals: the block
+    /// choices that only pay with raw literals apply too (a raw block when
+    /// the matches cover little, Huffman literals for literal-heavy blocks,
+    /// the predefined sequence tables).
+    pub(crate) native_raw: bool,
+    /// In zstd-native's own mode with raw literals
+    /// ([`native_raw`](Self::native_raw)): the last block searched is a
+    /// large one of almost only literals, which compress with Huffman (see [`literal_heavy`]). Set by
     /// [`build_seq_store`].
     pub(crate) huf_block: bool,
     /// `hashLog3`: `min(ZSTD_HASHLOG3_MAX, windowLog)` for the optimal
@@ -518,6 +524,7 @@ impl MatchState {
             hash_salt_entropy: 0,
             lazy_skipping: false,
             native_fast: false,
+            native_raw: false,
             huf_block: false,
             hash_log3: 0,
             hash_table3: super::table::Table::new(),
@@ -886,8 +893,9 @@ fn hash_at_buf(buf: &[u8], pos: usize, h_bits: u32, mls: u32) -> usize {
 /// `nextCBlock->rep`) and holds this block's on return. Returns `false`
 /// (`ZSTDbss_noCompress`) for blocks under 7 bytes, which libzstd stores
 /// raw without running the match finder, and in zstd-native's own mode
-/// ([`MatchState::native_fast`]) for blocks whose matches cover little,
-/// unless their literals compress with Huffman ([`MatchState::huf_block`]).
+/// with raw literals ([`MatchState::native_raw`]) for blocks whose matches
+/// cover little, unless their literals compress with Huffman
+/// ([`MatchState::huf_block`]).
 pub(crate) fn build_seq_store(
     ms: &mut MatchState,
     ss: &mut SeqStore,
@@ -947,12 +955,12 @@ pub(crate) fn build_seq_store(
             }
         }
     };
-    // zstd-native's own mode keeps literals raw (`MatchState::native_fast`),
-    // except in large blocks of almost only literals, which compress with
-    // Huffman (`literal_heavy`). Otherwise, when the matches cover at most
-    // 3 bytes per sequence, the sequences barely beat a raw block, which
-    // skips the entropy stage and the copy of the literals.
-    if ms.native_fast {
+    // zstd-native's own mode with raw literals (`MatchState::native_raw`)
+    // keeps them raw, except in large blocks of almost only literals, which
+    // compress with Huffman (`literal_heavy`). Otherwise, when the matches
+    // cover at most 3 bytes per sequence, the sequences barely beat a raw
+    // block, which skips the entropy stage and the copy of the literals.
+    if ms.native_raw {
         let matched = end - start - ss.lit_len - last_ll_size;
         ms.huf_block = literal_heavy(&buf[start..end], matched);
         if !ms.huf_block && matched <= 3 * ss.nb_seq {

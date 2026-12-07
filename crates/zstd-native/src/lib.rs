@@ -64,8 +64,8 @@
 //!
 //! [`set_libzstd_identical(false)`](Compressor::set_libzstd_identical)
 //! lets zstd-native make its own choices where they compress faster
-//! (today the `fast` strategy of the negative levels): the frames are
-//! valid zstd, which any decoder reads, but not libzstd's bytes.
+//! (today the `fast` strategy of the negative levels and of level 1): the
+//! frames are valid zstd, which any decoder reads, but not libzstd's bytes.
 //!
 //! ```
 //! use zstd_native::{Compressor, LiteralCompression, Strategy};
