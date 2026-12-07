@@ -87,6 +87,7 @@ fn mutated_frames() {
         // Alternate the asm and Rust Huffman loops (where the CPU has both),
         // and the fused and the prefetching sequence loops.
         zstd_native::__private::set_asm(Some(i % 2 == 0));
+        zstd_native::__private::set_x1_short(Some(i % 4 < 2));
         zstd_native::__private::set_seq_loop(Some(i / 2 % 2 == 0));
         let native = dec.decompress(&m);
         let mut buf = vec![0u8; orig_len + 100];
@@ -109,6 +110,7 @@ fn mutated_frames() {
         }
     }
     zstd_native::__private::set_asm(None);
+    zstd_native::__private::set_x1_short(None);
     zstd_native::__private::set_seq_loop(None);
     eprintln!("{accepted} of {iters} mutated inputs decoded");
 }
@@ -147,6 +149,7 @@ fn mutated_streams() {
             m.truncate(n);
         }
         zstd_native::__private::set_asm(Some(i % 2 == 0));
+        zstd_native::__private::set_x1_short(Some(i % 4 < 2));
         zstd_native::__private::set_seq_loop(Some(i / 2 % 2 == 0));
         let mut dec = zstd_native::StreamDecoder::new();
         let mut out = Vec::new();
@@ -180,6 +183,7 @@ fn mutated_streams() {
         }
     }
     zstd_native::__private::set_asm(None);
+    zstd_native::__private::set_x1_short(None);
     zstd_native::__private::set_seq_loop(None);
     eprintln!("{accepted} of {iters} mutated streams decoded");
 }
@@ -252,6 +256,7 @@ fn mutated_streams_direct() {
             m.truncate(n);
         }
         zstd_native::__private::set_asm(Some(i % 2 == 0));
+        zstd_native::__private::set_x1_short(Some(i % 4 < 2));
         zstd_native::__private::set_seq_loop(Some(i / 2 % 2 == 0));
         // Direct: one call with all the input and room for everything.
         let mut dec = zstd_native::StreamDecoder::new();
@@ -290,6 +295,7 @@ fn mutated_streams_direct() {
         }
     }
     zstd_native::__private::set_asm(None);
+    zstd_native::__private::set_x1_short(None);
     zstd_native::__private::set_seq_loop(None);
     eprintln!("{accepted} of {iters} mutated streams decoded");
 }
@@ -348,6 +354,7 @@ fn mutated_dictionary_frames() {
             m.truncate(n);
         }
         zstd_native::__private::set_asm(Some(i % 2 == 0));
+        zstd_native::__private::set_x1_short(Some(i % 4 < 2));
         zstd_native::__private::set_seq_loop(match i / 2 % 3 {
             0 => None,
             1 => Some(true),
@@ -412,6 +419,7 @@ fn mutated_dictionary_frames() {
         }
     }
     zstd_native::__private::set_asm(None);
+    zstd_native::__private::set_x1_short(None);
     zstd_native::__private::set_seq_loop(None);
     eprintln!("{accepted} of {iters} mutated dictionary frames decoded");
 }

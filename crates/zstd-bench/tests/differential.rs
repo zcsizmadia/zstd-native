@@ -217,13 +217,19 @@ fn asm_and_rust_huffman_loops_agree() {
         log_corpus(1 << 20),
         numeric_corpus(1 << 20),
     ];
-    for asm in [false, true] {
+    // The libzstd-shaped asm loops (`asm`), and the short single-symbol
+    // loop (`short`, which takes precedence for single-symbol literals).
+    for (asm, short) in [(false, false), (true, false), (false, true), (true, true)] {
         zstd_native::__private::set_asm(Some(asm));
-        eprintln!("asm={asm}: {:?}", zstd_native::__private::selected_paths());
+        zstd_native::__private::set_x1_short(Some(short));
+        eprintln!(
+            "asm={asm} short={short}: {:?}",
+            zstd_native::__private::selected_paths()
+        );
         for (i, data) in datasets.iter().enumerate() {
             for level in [1, 3, 19] {
                 check(
-                    &format!("asm={asm} dataset {i} L{level}"),
+                    &format!("asm={asm} short={short} dataset {i} L{level}"),
                     data,
                     &c_compress(data, level),
                 );
@@ -231,6 +237,7 @@ fn asm_and_rust_huffman_loops_agree() {
         }
     }
     zstd_native::__private::set_asm(None);
+    zstd_native::__private::set_x1_short(None);
 }
 
 /// Four-stream double-symbol literals whose streams decode at different
@@ -253,6 +260,7 @@ fn huffman_streams_of_unequal_rates() {
     ];
     for asm in [false, true] {
         zstd_native::__private::set_asm(Some(asm));
+        zstd_native::__private::set_x1_short(Some(asm));
         for layout in layouts {
             // One block's literals (up to 128 KiB) in four quarters, and
             // a few blocks: different quarter sizes per block.

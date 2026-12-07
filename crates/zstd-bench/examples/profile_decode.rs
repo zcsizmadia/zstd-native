@@ -7,6 +7,8 @@
 //! [`STREAM_MODES`]). `native-long` / `native-short` force the prefetching
 //! or the fused sequence loop (`native` takes the prefetching loop only for
 //! the first block after a dictionary is installed).
+//! `$ZSTD_BENCH_X1S=1` / `0` forces the short single-symbol Huffman loop
+//! (and its choice of the double-symbol loop) on or off (default: on AMD).
 //!
 //! Dataset `cat` is every file of `$ZSTD_BENCH_CORPUS` catenated in name
 //! order (the Silesia corpus as one stream), cut to `$ZSTD_BENCH_CAT_MB`
@@ -84,6 +86,11 @@ fn main() {
     let mut out = vec![0u8; data.len() + 64];
     let mut n = 0u64;
     let t = Instant::now();
+    zstd_native::__private::set_x1_short(match std::env::var("ZSTD_BENCH_X1S").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
     zstd_native::__private::set_asm(match lib {
         "native-noasm" => Some(false),
         "native-asm" => Some(true),

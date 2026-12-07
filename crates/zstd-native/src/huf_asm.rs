@@ -542,3 +542,146 @@ pub(crate) unsafe fn x2(args: &mut AsmArgs) {
         );
     }
 }
+
+/// One symbol of one stream in [`x1_short`]: the entry the top 11 bits
+/// index (`rbp` holds 53, `r12` the table), the container shifted past the
+/// code, the symbol (the entry's high byte, `ch`) stored `$k` bytes past
+/// the stream's output pointer.
+macro_rules! x1s_symbol {
+    ($b:literal, $op:literal, $k:literal) => {
+        concat!(
+            "shrx rcx, ",
+            $b,
+            ", rbp\n",
+            "movzx ecx, word ptr [r12 + rcx*2]\n",
+            "shlx ",
+            $b,
+            ", ",
+            $b,
+            ", rcx\n",
+            "mov byte ptr [",
+            $op,
+            " + ",
+            $k,
+            "], ch\n",
+        )
+    };
+}
+
+/// Symbol `$k` of the four streams.
+macro_rules! x1s_round {
+    ($k:literal) => {
+        concat!(
+            x1s_symbol!("r8", "rsi", $k),
+            x1s_symbol!("r9", "rdi", $k),
+            x1s_symbol!("r10", "rdx", $k),
+            x1s_symbol!("r11", "rax", $k),
+        )
+    };
+}
+
+/// Reload of one stream (libzstd's `HUF_4X1_RELOAD_STREAM`): back over the
+/// whole bytes consumed, read 8, set the sentinel, skip the sub-byte part.
+macro_rules! x1s_reload {
+    ($b:literal, $ip:literal) => {
+        concat!(
+            "tzcnt ",
+            $b,
+            ", ",
+            $b,
+            "\n",
+            "mov rcx, ",
+            $b,
+            "\n",
+            "shr ",
+            $b,
+            ", 3\n",
+            "sub ",
+            $ip,
+            ", ",
+            $b,
+            "\n",
+            "and ecx, 7\n",
+            "mov ",
+            $b,
+            ", qword ptr [",
+            $ip,
+            "]\n",
+            "or ",
+            $b,
+            ", 1\n",
+            "shlx ",
+            $b,
+            ", ",
+            $b,
+            ", rcx\n",
+        )
+    };
+}
+
+/// Single-symbol loop, the same decode as [`x1`] in fewer instructions:
+/// each symbol is a dependent `shrx`, load, `shlx` on its stream's
+/// container with the store off that chain (4 instructions; libzstd's
+/// loop looks the next entry up ahead, 6 with two `mov`s), and every
+/// pointer stays in a register (libzstd's keeps streams 1-3's input
+/// pointers on the stack). Until `op[3] >= olimit`.
+///
+/// # Safety
+///
+/// As [`x1`].
+pub(crate) unsafe fn x1_short(args: &mut AsmArgs) {
+    // `ip[3]` and `olimit`, which go in `rbx` and on the stack (`rbx` and
+    // `rbp` can't be operands).
+    let mut slots = [args.ip[3], args.olimit.cast_const()];
+    let [ip0, ip1, ip2, _] = &mut args.ip;
+    let [op0, op1, op2, op3] = &mut args.op;
+    let [b0, b1, b2, b3] = &mut args.bits;
+    // SAFETY: per the caller; the template saves and restores `rbx` and
+    // `rbp` and gives back the stack it takes.
+    unsafe {
+        asm!(
+            "push rbx",
+            "push rbp",
+            "push rcx",
+            "mov rbx, qword ptr [rcx]",
+            "push qword ptr [rcx + 8]",
+            "mov ebp, 53",
+            ".p2align 6",
+            "2:",
+            x1s_round!("0"),
+            x1s_round!("1"),
+            x1s_round!("2"),
+            x1s_round!("3"),
+            x1s_round!("4"),
+            x1s_reload!("r8", "r13"),
+            x1s_reload!("r9", "r14"),
+            x1s_reload!("r10", "r15"),
+            x1s_reload!("r11", "rbx"),
+            "add rsi, 5",
+            "add rdi, 5",
+            "add rdx, 5",
+            "add rax, 5",
+            "cmp rax, qword ptr [rsp]",
+            "jb 2b",
+            "add rsp, 8",
+            "pop rcx",
+            "mov qword ptr [rcx], rbx",
+            "pop rbp",
+            "pop rbx",
+            inout("r8") *b0,
+            inout("r9") *b1,
+            inout("r10") *b2,
+            inout("r11") *b3,
+            inout("rsi") *op0,
+            inout("rdi") *op1,
+            inout("rdx") *op2,
+            inout("rax") *op3,
+            inout("r13") *ip0,
+            inout("r14") *ip1,
+            inout("r15") *ip2,
+            in("r12") args.dt,
+            inout("rcx") slots.as_mut_ptr() => _,
+        );
+    }
+    args.ip[3] = slots[0];
+}
