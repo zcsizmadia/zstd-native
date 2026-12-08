@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "zstd-bench"
-version = "0.2.1+zstd.1.6.0"
+version = "0.2.2+zstd.1.6.0"
 dependencies = [
  "criterion",
  "ruzstd",
@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "zstd-native"
-version = "0.2.1+zstd.1.6.0"
+version = "0.2.2+zstd.1.6.0"
 
 [[package]]
 name = "zstd-safe"

@@ -9,6 +9,15 @@ section.
 
 ## [Unreleased]
 
+## [0.2.2+zstd.1.6.0]
+
+Faster decompression, with no API change. Frames with a dictionary and
+small frames gain most: on the EPYC benchmark host (Zen 3), 4 KiB frames
+with a dictionary decode 1.14-1.23x as fast as C libzstd 1.6.0 (0.93-1.01x
+in 0.2.1), and frames of 1-32 KiB without one 1.02-1.05x. The asm loops
+run on AMD only until they're measured on Intel; the other changes are
+plain Rust.
+
 ### Changed
 - **Faster single-symbol Huffman literals on AMD**: a 4-instruction-per-
   symbol `asm!` loop for AMD CPUs with BMI2, and with it the double-symbol
@@ -316,7 +325,8 @@ compressed input.
   - MSRV 1.89
   - fuzzing, Miri, cargo-deny and OpenSSF Scorecard
 
-[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.2.2...HEAD
+[0.2.2+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.2.2
 [0.2.1+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.2.1
 [0.2.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.2.0
 [0.1.2+zstd.1.5.7]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.1.2
