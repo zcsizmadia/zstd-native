@@ -27,6 +27,13 @@ section.
   double-symbol table. The single-stream double-symbol decoder goes from
   18% slower than libzstd's to even; 4 KiB warm-dictionary frames decode
   1.02x faster on Zen 3.
+- **Faster sequence table builds** for tables with low-probability
+  symbols, which libzstd's compressor writes for blocks of 2048
+  sequences or more: each cell written with one store, two chains for
+  the symbol spread, and the cells built four at a time. Plain Rust, on
+  every CPU. On Zen 3, frames of 16 KiB decode 1.02x to 1.04x faster
+  (from 0.98x to 1.03x C libzstd 1.6.0 at levels 3 and 19), frames of
+  32 KiB 1.025x, and whole Silesia files up to 1.02x.
 
 ## [0.2.1+zstd.1.6.0]
 
