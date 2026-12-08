@@ -2114,7 +2114,9 @@ mod tests {
             for i in 0..(200 + p * 7) {
                 short.push((i % p) as u8 ^ (p as u8).wrapping_mul(37));
             }
-            short.extend_from_slice(&data[p * 100..p * 100 + p]);
+            // Wraps within the smaller Miri input.
+            let at = p * 100 % (data.len() - 64);
+            short.extend_from_slice(&data[at..at + p]);
         }
         let dict = text(if cfg!(miri) { 500 } else { 20_000 });
         let sizes: &[usize] = if cfg!(miri) {
