@@ -44,6 +44,8 @@
 //! 64 frames of `size` bytes from the same kind of data after the
 //! training samples. `$COLD_DICT_DATA=<file>` takes the samples and frames
 //! from that file (repeated as needed) instead of the generated logs.
+//! `$COLD_DICT_ROUNDS` sets the number of timing rounds (default 7), for
+//! profiling.
 
 use std::time::Instant;
 
@@ -94,8 +96,10 @@ fn main() {
     let copies = 2048;
     let mut out = vec![0u8; size.max(8192)];
     let frame = |i: usize| &frames[i % frames.len()][..];
+    // `$COLD_DICT_ROUNDS`: timing rounds (default 7), more for profiling.
+    let rounds: usize = std::env::var("COLD_DICT_ROUNDS").map_or(7, |s| s.parse().unwrap());
     let mut best = f64::MAX;
-    for _ in 0..7 {
+    for _ in 0..rounds {
         let t;
         match (mode.as_str(), native) {
             ("ctx" | "switch", false) => {

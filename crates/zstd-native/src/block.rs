@@ -432,7 +432,7 @@ impl BlockDecoder {
                 };
                 let out = &mut self.lit_buf[..lit_size];
                 if single {
-                    huf::decode_1x(out, csrc, table.get(), table.shared_x2())?;
+                    huf::decode_1x(out, csrc, table.get(), table.shared_x2(), cpu)?;
                 } else {
                     huf::decode_4x(out, csrc, table, x2, cpu)?;
                 }

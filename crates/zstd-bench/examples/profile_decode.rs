@@ -24,6 +24,9 @@
 //! cut into chunks of that size, each compressed on its own with a 110 KiB
 //! dictionary trained on them, all decoded per iteration by one
 //! decompressor holding the dictionary (lib `native*` or `c`).
+//! `$ZSTD_BENCH_FRAMES=<bytes>` is the same without a dictionary: each
+//! chunk compressed on its own, all decoded per iteration by one
+//! decompressor (small frames).
 
 use std::time::Instant;
 
@@ -48,14 +51,28 @@ fn main() {
     };
     let params = CompressParams::from_env();
     // `$ZSTD_BENCH_DICT`: the dictionary and the chunks' frames.
-    let dict_mode = std::env::var("ZSTD_BENCH_DICT").ok().map(|s| {
-        let chunk: usize = s.parse().unwrap();
-        let chunks: Vec<&[u8]> = data.chunks(chunk).collect();
-        let dict = zstd::dict::from_samples(&chunks, 110 << 10).unwrap();
-        let mut c = zstd::bulk::Compressor::with_dictionary(level, &dict).unwrap();
-        let frames: Vec<Vec<u8>> = chunks.iter().map(|ch| c.compress(ch).unwrap()).collect();
-        (dict, frames)
-    });
+    // `$ZSTD_BENCH_FRAMES`: the same frames without a dictionary.
+    let dict_mode = std::env::var("ZSTD_BENCH_DICT")
+        .ok()
+        .map(|s| {
+            let chunk: usize = s.parse().unwrap();
+            let chunks: Vec<&[u8]> = data.chunks(chunk).collect();
+            let dict = zstd::dict::from_samples(&chunks, 110 << 10).unwrap();
+            let mut c = zstd::bulk::Compressor::with_dictionary(level, &dict).unwrap();
+            let frames: Vec<Vec<u8>> = chunks.iter().map(|ch| c.compress(ch).unwrap()).collect();
+            (Some(dict), frames)
+        })
+        .or_else(|| {
+            std::env::var("ZSTD_BENCH_FRAMES").ok().map(|s| {
+                let chunk: usize = s.parse().unwrap();
+                let mut c = zstd::bulk::Compressor::new(level).unwrap();
+                let frames = data
+                    .chunks(chunk)
+                    .map(|ch| c.compress(ch).unwrap())
+                    .collect();
+                (None, frames)
+            })
+        });
     // `ZSTD_BENCH_COMP_CACHE=dir` keeps the compressed input on disk, so
     // repeated A/B runs at high levels don't recompress every time.
     let comp = match std::env::var("ZSTD_BENCH_COMP_CACHE") {
@@ -104,11 +121,11 @@ fn main() {
         _ => None,
     });
     let (mut native, mut c) = match &dict_mode {
-        Some((dict, _)) => (
+        Some((Some(dict), _)) => (
             zstd_native::Decompressor::with_dictionary(zstd_native::Dictionary::new(dict).unwrap()),
             zstd::bulk::Decompressor::with_dictionary(dict).unwrap(),
         ),
-        None => (
+        _ => (
             zstd_native::Decompressor::new(),
             zstd::bulk::Decompressor::new().unwrap(),
         ),

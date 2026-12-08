@@ -546,8 +546,11 @@ fn decode_symbol(br: &mut BitReader<'_>, dt: &[u16; 1 << HUF_TABLELOG_MAX], log:
 
 /// Decodes `out.len()` symbols from `br` (libzstd's `HUF_decodeStreamX1`).
 #[inline(always)]
-fn decode_stream(out: &mut [u8], br: &mut BitReader<'_>, t: &HufDt) {
+fn decode_stream(out: &mut [u8], reader: &mut BitReader<'_>, t: &HufDt) {
     let (dt, log) = (&t.dt, t.log);
+    // A local copy, so the reader stays in registers.
+    let mut b = *reader;
+    let br = &mut b;
     let mut p = 0;
     let end = out.len();
     if end > 3 {
@@ -565,28 +568,65 @@ fn decode_stream(out: &mut [u8], br: &mut BitReader<'_>, t: &HufDt) {
         out[p] = decode_symbol(br, dt, log);
         p += 1;
     }
+    *reader = b;
 }
 
-/// Decodes `out.len()` symbols from `br` with the double-symbol table, up
-/// to 10 per reload (libzstd's `HUF_decodeStreamX2`), the last ones with
-/// the single-symbol table (the two decode identically).
+/// Decodes `out.len()` symbols from `br` with the double-symbol table
+/// (libzstd's `HUF_decodeStreamX2`): up to 10 per reload, then 2 per
+/// lookup while 2 or more are left (reloading until the start of the
+/// stream, then from the container alone), the last one with the
+/// single-symbol table (the two decode identically).
+#[inline(always)]
+#[allow(unsafe_code)]
 fn decode_stream_x2(out: &mut [u8], br: &mut BitReader<'_>, t: &HufDt, dt2: &X2Table) {
     debug_assert!(t.x2_capable());
+    // A local copy, so the reader stays in registers.
+    let mut b = *br;
     let mut p = 0;
     let end = out.len();
+    let outp = out.as_mut_ptr();
     if end >= 10 {
         // 5 lookups of at most 11 bits each (55 of the 57 available), at
-        // most 10 symbols: each lookup writes 2 bytes and advances 1 or 2.
-        while (br.reload_short() == Status::Unfinished) & (p < end - 9) {
+        // most 10 symbols: each lookup writes 2 bytes and advances 1 or 2
+        // (`build_x2_table` gives every entry a count of 1 or 2).
+        while (b.reload_short() == Status::Unfinished) & (p < end - 9) {
             for _ in 0..5 {
-                let e = dt2[br.peek_fast(FAST_TABLELOG) as usize];
-                out[p] = e as u8;
-                out[p + 1] = (e >> 8) as u8;
-                br.skip((e >> 16) & 0xFF);
+                let e = dt2[b.peek_fast(FAST_TABLELOG) as usize];
+                debug_assert!(e >> 24 <= 2 && p + 2 <= end);
+                // SAFETY: `p < end - 9` at the start of the 5 lookups, each
+                // advancing `p` by at most 2: this store ends at most 10
+                // bytes past that, inside `out`.
+                unsafe {
+                    outp.add(p)
+                        .cast::<u16>()
+                        .write_unaligned((e as u16).to_le())
+                };
+                b.skip((e >> 16) & 0xFF);
                 p += (e >> 24) as usize;
             }
         }
     }
+    if end - p >= 2 {
+        // One lookup per reload until the start of the stream (libzstd's
+        // "closer to end" loop), then the bits left in the container: a
+        // valid stream holds both symbols of a 2-symbol entry while 2 or
+        // more are left.
+        while (b.reload_short() == Status::Unfinished) & (p + 2 <= end) {
+            let e = dt2[b.peek_fast(FAST_TABLELOG) as usize];
+            debug_assert!(matches!(e >> 24, 1 | 2));
+            out[p..p + 2].copy_from_slice(&(e as u16).to_le_bytes());
+            b.skip((e >> 16) & 0xFF);
+            p += (e >> 24) as usize;
+        }
+        while p + 2 <= end {
+            let e = dt2[b.peek_fast(FAST_TABLELOG) as usize];
+            debug_assert!(matches!(e >> 24, 1 | 2));
+            out[p..p + 2].copy_from_slice(&(e as u16).to_le_bytes());
+            b.skip((e >> 16) & 0xFF);
+            p += (e >> 24) as usize;
+        }
+    }
+    *br = b;
     decode_stream(&mut out[p..], br, t);
 }
 
@@ -596,8 +636,58 @@ pub(crate) fn decode_1x(
     src: &[u8],
     t: &HufDt,
     dt2: Option<&X2Table>,
+    cpu: Features,
 ) -> Result<()> {
-    let mut br = BitReader::new(src)?;
+    #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+    if cpu.bmi2 {
+        #[allow(unsafe_code)]
+        // SAFETY: the caller detected BMI2 (and BMI1/LZCNT) on this CPU.
+        return unsafe { decode_1x_bmi2(out, src, t, dt2) };
+    }
+    let _ = cpu;
+    decode_1x_body(out, src, t, dt2)
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+#[target_feature(enable = "bmi1,bmi2,lzcnt")]
+fn decode_1x_bmi2(out: &mut [u8], src: &[u8], t: &HufDt, dt2: Option<&X2Table>) -> Result<()> {
+    decode_1x_body(out, src, t, dt2)
+}
+
+/// [`decode_1x`]: the bulk in the fast loop ([`fast_1x`]), the rest (the
+/// last bytes of the stream or of the output) with the bounds-checked
+/// reader, as [`decode_4x`] does per stream.
+#[inline(always)]
+fn decode_1x_body(out: &mut [u8], src: &[u8], t: &HufDt, dt2: Option<&X2Table>) -> Result<()> {
+    let mut br;
+    let mut op = 0;
+    if src.len() >= 8 {
+        let last = src[src.len() - 1];
+        if last == 0 {
+            return Err(Error::Corrupted);
+        }
+        // `x1_entry` relies on this (true of every table read).
+        if !(1..=HUF_TABLELOG_MAX).contains(&t.log) {
+            return Err(Error::Corrupted);
+        }
+        let ip0 = src.len() - 8;
+        let b0 = (read_u64_le(src, ip0) | 1) << (last.leading_zeros() + 1);
+        let (ip, b);
+        (op, ip, b) = match dt2 {
+            Some(dt2) => fast_1x::<5, 10>(out, src, ip0, b0, |b| {
+                let e = dt2[(b >> 53) as usize];
+                (u32::from(e as u16), (e >> 16) & 0x3F, (e >> 24) as usize)
+            }),
+            None if t.log <= FAST_TABLELOG => {
+                fast_1x::<5, 5>(out, src, ip0, b0, |b| x1_entry(t, b))
+            }
+            None => fast_1x::<4, 4>(out, src, ip0, b0, |b| x1_entry(t, b)),
+        };
+        br = BitReader::from_parts(src, ip, b.trailing_zeros());
+    } else {
+        br = BitReader::new(src)?;
+    }
+    let out = &mut out[op..];
     if let Some(dt2) = dt2 {
         decode_stream_x2(out, &mut br, t, dt2);
     } else {
@@ -607,6 +697,84 @@ pub(crate) fn decode_1x(
         return Err(Error::Corrupted);
     }
     Ok(())
+}
+
+/// An X1 lookup for [`fast_1x`]: the symbol, its bit count, 1 symbol.
+/// The caller checks `1 <= t.log <= HUF_TABLELOG_MAX`.
+#[inline(always)]
+#[allow(unsafe_code)]
+fn x1_entry(t: &HufDt, b: u64) -> (u32, u32, usize) {
+    debug_assert!((1..=HUF_TABLELOG_MAX).contains(&t.log));
+    let i = (b >> ((64 - t.log) & 63)) as usize;
+    debug_assert!(i < t.dt.len());
+    // SAFETY: the caller checked `1 <= log <= HUF_TABLELOG_MAX`, so
+    // `i < 1 << log <= dt.len()`. (A mask or a bounds check would add a
+    // cycle or a branch to every lookup.)
+    let e = u32::from(unsafe { *t.dt.get_unchecked(i) });
+    (e >> 8, e & 0x3F, 1)
+}
+
+/// The single-stream fast loop: the 4-stream loops' left-aligned reader
+/// (consumed bits shifted out, a sentinel 1 below the valid ones) on one
+/// stream, `N` lookups per reload, each writing 2 bytes (the second only
+/// for a double-symbol entry, which advances by 2) and advancing by at
+/// most `OUT / N`. The reader is two registers and a lookup depends on
+/// the last one by a shift, a load and a shift: libzstd's
+/// `HUF_decodeStreamX2` keeps a consumed count and a fixed container,
+/// one shift and an add longer per lookup. Runs while 7 bytes are left
+/// before `ip` (up to 7 bits left over plus `N` lookups of at most 11 bits
+/// (12 for `N = 4`) is under 64 bits, so a reload moves back at most 7
+/// bytes) and `OUT + 1` bytes of output. Returns the output position,
+/// `ip` and the left-aligned container; `b.trailing_zeros()` is then the
+/// number of bits of the window at `ip` consumed.
+#[inline(always)]
+#[allow(unsafe_code)]
+fn fast_1x<const N: usize, const OUT: usize>(
+    out: &mut [u8],
+    src: &[u8],
+    mut ip: usize,
+    mut b: u64,
+    lookup: impl Fn(u64) -> (u32, u32, usize),
+) -> (usize, usize, u64) {
+    debug_assert!(ip + 8 <= src.len());
+    debug_assert!(b.trailing_zeros() <= 8);
+    let srcp = src.as_ptr();
+    let outp = out.as_mut_ptr();
+    let n = out.len();
+    let mut op = 0;
+    loop {
+        // `OUT + 1`: the last 2-byte store of an iteration starts at most
+        // `OUT - 1` bytes in.
+        let iters = (ip / 7).min(n.saturating_sub(op) / (OUT + 1));
+        if iters == 0 {
+            break;
+        }
+        // SAFETY: `iters` bounds every access. Output: each iteration
+        // advances `op` by at most `OUT` and its 2-byte stores end at most
+        // `OUT + 1` bytes past its starting `op` (X2 entries advance by 1 or
+        // 2; X1 by 1), inside `out`. Input:
+        // each reload moves `ip` back by `ctz >> 3 <= 7` bytes, so `ip`
+        // stays at or above 0 and the 8-byte window inside `src`.
+        unsafe {
+            align_hot_loop!(0);
+            for _ in 0..iters {
+                for _ in 0..N {
+                    let (sym, bits, adv) = lookup(b);
+                    debug_assert!(adv <= OUT / N);
+                    outp.add(op)
+                        .cast::<u16>()
+                        .write_unaligned((sym as u16).to_le());
+                    b <<= bits;
+                    op += adv;
+                }
+                let ctz = b.trailing_zeros();
+                debug_assert!(ctz <= 63);
+                ip -= (ctz >> 3) as usize;
+                b = (u64::from_le(srcp.add(ip).cast::<u64>().read_unaligned()) | 1) << (ctz & 7);
+            }
+        }
+    }
+    (op, ip, b)
 }
 
 /// The Huffman table a block decodes with: the decoder's own (its
