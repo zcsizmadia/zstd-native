@@ -104,6 +104,8 @@ pub(crate) struct BlockDecoder {
     /// a fresh decompressor's first frame doesn't allocate and fault it in.
     lit_buf: Vec<u8>,
     pub cpu: Features,
+    /// `cpu::generation()` when `cpu` was detected.
+    cpu_gen: u32,
     /// The dictionary was just installed and its content is likely out of
     /// cache (libzstd's `ddictIsCold`): the next compressed block takes
     /// the prefetching loop. Cleared by that block.
@@ -127,6 +129,7 @@ impl BlockDecoder {
             dict_new: true,
             dict_first: false,
             lit_buf: alloc::vec![0; LIT_BUF_MIN],
+            cpu_gen: crate::cpu::generation(),
             cpu: Features::detect(),
             dict_cold: false,
         }
@@ -141,6 +144,13 @@ impl BlockDecoder {
     /// Entropy state at the start of a frame: the dictionary's tables and
     /// repeat offsets (`dict`, used in place), or none.
     pub(crate) fn start_frame(&mut self, dict: Option<&DictEntropy>) {
+        // The test and benchmark overrides (`cpu::set_asm` and the others)
+        // reach decoders made before them.
+        let generation = crate::cpu::generation();
+        if generation != self.cpu_gen {
+            self.cpu_gen = generation;
+            self.cpu = Features::detect();
+        }
         match dict {
             Some(e) => {
                 self.ent.huf_ok = true;
@@ -512,6 +522,30 @@ impl BlockDecoder {
     }
 }
 
+/// History (dictionary plus the frame's output so far) up to which a
+/// dictionary block takes the asm sequence loop by default: the
+/// cache-resident case where it measured faster.
+#[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+const SEQ_ASM_HISTORY: usize = 512 << 10;
+
+/// Whether a block takes the asm sequence loop ([`crate::seq_asm`]): every
+/// block when forced on ([`crate::cpu::set_seq_asm`]), else, where
+/// enabled (AMD), the blocks of a frame with a dictionary while the
+/// history is at most [`SEQ_ASM_HISTORY`]. EPYC 7543, against the Rust
+/// loop: 4 KiB dictionary frames 4.5% to 20% faster at L1 to L19; large
+/// frames without a dictionary mixed (sao, nci, xml up to 3% faster,
+/// dickens L3 5% and short-period data 2% to 8% slower: with match
+/// sources missing L1, the asm loop runs out of integer physical
+/// registers where the Rust loop fills its reorder buffer, and overlaps
+/// fewer misses).
+#[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+#[inline]
+fn use_seq_asm(cpu: Features, out: &Output, prefix: usize, dict: &[u8]) -> bool {
+    cpu.seq_asm
+        && (cpu.seq_asm_all
+            || (!dict.is_empty() && dict.len() + (out.pos - prefix) <= SEQ_ASM_HISTORY))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn run_sequences(
@@ -530,7 +564,9 @@ fn run_sequences(
         #[allow(unsafe_code)]
         // SAFETY: the caller detected BMI2 (and BMI1/LZCNT) on this CPU.
         return unsafe {
-            if cpu.amd {
+            if use_seq_asm(cpu, out, prefix, dict) {
+                sequences_bmi2_asm(t, rep, src, nb_seq, lits, out, prefix, dict)
+            } else if cpu.amd {
                 sequences_bmi2_amd(t, rep, src, nb_seq, lits, out, prefix, dict)
             } else {
                 sequences_bmi2(t, rep, src, nb_seq, lits, out, prefix, dict)
@@ -555,7 +591,9 @@ fn sequences_bmi2(
     dict: &[u8],
 ) -> Result<()> {
     // `cpu.bmi2` includes SSSE3 (see `cpu::bmi2`): the shuffle copies.
-    sequences_body::<true, { copy::UNDER8_CALL }>(t, rep, src, nb_seq, lits, out, prefix, dict)
+    sequences_body::<true, { copy::UNDER8_CALL }, false>(
+        t, rep, src, nb_seq, lits, out, prefix, dict,
+    )
 }
 
 /// [`sequences_bmi2`] on AMD CPUs (`Features::amd`): the copy for offsets
@@ -574,7 +612,29 @@ fn sequences_bmi2_amd(
     prefix: usize,
     dict: &[u8],
 ) -> Result<()> {
-    sequences_body::<true, { copy::UNDER8_INLINE }>(t, rep, src, nb_seq, lits, out, prefix, dict)
+    sequences_body::<true, { copy::UNDER8_INLINE }, false>(
+        t, rep, src, nb_seq, lits, out, prefix, dict,
+    )
+}
+
+/// [`sequences_bmi2_amd`] with the `asm!` loop ([`crate::seq_asm`]) for
+/// the common case first (`Features::seq_asm`).
+#[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+#[target_feature(enable = "bmi1,bmi2,lzcnt,ssse3")]
+#[allow(clippy::too_many_arguments)]
+fn sequences_bmi2_asm(
+    t: &SeqTables,
+    rep: &mut [usize; 3],
+    src: &[u8],
+    nb_seq: usize,
+    lits: &Literals,
+    out: &mut Output,
+    prefix: usize,
+    dict: &[u8],
+) -> Result<()> {
+    sequences_body::<true, { copy::UNDER8_INLINE }, true>(
+        t, rep, src, nb_seq, lits, out, prefix, dict,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -588,7 +648,7 @@ fn sequences_generic(
     prefix: usize,
     dict: &[u8],
 ) -> Result<()> {
-    sequences_body::<{ copy::SHUFFLE_BASELINE }, { copy::UNDER8_SCALAR }>(
+    sequences_body::<{ copy::SHUFFLE_BASELINE }, { copy::UNDER8_SCALAR }, false>(
         t, rep, src, nb_seq, lits, out, prefix, dict,
     )
 }
@@ -626,6 +686,21 @@ std::thread_local! {
 /// assertions (for tests that must prove they reach it).
 #[cfg(debug_assertions)]
 static LONG_BLOCKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Sequences executed by the asm loop (`seq_asm`), in builds with debug
+/// assertions (for tests that must prove they reach it).
+#[cfg(debug_assertions)]
+static ASM_SEQS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The number of sequences the asm loop executed so far (`None` without
+/// debug assertions).
+#[doc(hidden)]
+pub fn asm_seqs() -> Option<usize> {
+    #[cfg(debug_assertions)]
+    return Some(ASM_SEQS.load(Ordering::Relaxed));
+    #[cfg(not(debug_assertions))]
+    None
+}
 
 /// The number of blocks the prefetching loop decoded so far (`None`
 /// without debug assertions).
@@ -1111,7 +1186,7 @@ mod copy {
 
         /// Shuffle indexes for the short-offset copies (meta/zstd#4718). Row
         /// `o` serves offset `o` (row 0 is unused).
-        #[repr(align(16))]
+        #[repr(C, align(16))]
         struct ShufTables {
             /// The first 16 output bytes from the register the copy starts
             /// with. Offsets under 8 (after `overlap_copy8` wrote the first 8
@@ -1154,6 +1229,13 @@ mod copy {
             }
             ShufTables { init, adv, back }
         };
+
+        /// The tables' address, for the asm sequence loop
+        /// (`seq_asm::SeqAsmArgs::shuf`): `init`, `adv`, `back` in order.
+        #[cfg(target_arch = "x86_64")]
+        pub(in super::super) fn tables() -> *const u8 {
+            (&raw const SHUF_TABLES).cast()
+        }
 
         /// `lo[..8]` then `hi[..8]`.
         #[inline(always)]
@@ -1345,6 +1427,12 @@ mod copy {
         }
     }
 
+    /// [`shuffle::tables`].
+    #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+    pub(super) fn shuffle_tables() -> *const u8 {
+        shuffle::tables()
+    }
+
     /// Never selected here (`SHUF` is false): the scalar copies.
     #[cfg(not(any(
         all(target_arch = "x86_64", not(feature = "portable")),
@@ -1466,7 +1554,7 @@ macro_rules! exec_seq {
 /// (x86-64) or NEON (AArch64).
 #[inline(always)]
 #[allow(clippy::too_many_arguments, unsafe_code)]
-fn sequences_body<const SHUF: bool, const UNDER8: u8>(
+fn sequences_body<const SHUF: bool, const UNDER8: u8, const ASM: bool>(
     t: &SeqTables,
     rep: &mut [usize; 3],
     src: &[u8],
@@ -1506,6 +1594,71 @@ fn sequences_body<const SHUF: bool, const UNDER8: u8>(
         let mut fb = br.fast();
         // SAFETY: `pos() >= 16`.
         let limit = unsafe { br.start().add(16) };
+        // The asm loop first (`ASM`, x86-64 only), for every sequence it
+        // executes; a sequence it returns decoded but not executed
+        // (`pending`) runs here, then the asm resumes.
+        #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+        if ASM {
+            while n > 1 && fb.ip >= limit {
+                let mut a = crate::seq_asm::SeqAsmArgs {
+                    bits: fb.raw(),
+                    ip: fb.ip,
+                    ll: tp.wrapping_add(ll),
+                    ml: tp.wrapping_add(ml),
+                    of: tp.wrapping_add(of),
+                    rep: reps,
+                    op,
+                    lp,
+                    n,
+                    tp,
+                    limit,
+                    lit_end: lit_start.wrapping_add(lits.len),
+                    oend_w: base.wrapping_add(cap.saturating_sub(WILDCOPY_OVERLENGTH)),
+                    prefix_start,
+                    dict_end: dict.as_ptr().wrapping_add(dict.len()),
+                    dict_len: dict.len(),
+                    shuf: copy::shuffle_tables(),
+                    pend_lit: 0,
+                    pend_match: 0,
+                    pending: 0,
+                };
+                debug_assert!(ll < fse::SEQ_TABLE_SIZE && ml < fse::SEQ_TABLE_SIZE);
+                debug_assert!(of < fse::SEQ_TABLE_SIZE);
+                // SAFETY: this function runs only on CPUs with BMI1, BMI2
+                // and SSSE3 (`sequences_bmi2_asm`); `n > 1` and `ip >=
+                // limit` (the start of the bitstream plus 16), `fb` is the
+                // reader at `ip`; the states are cells of `t`; the literals
+                // carry `WILDCOPY_OVERLENGTH` readable bytes; `op` is at
+                // most `cap`, with the output from `prefix_start` to `op`
+                // written; the dictionary is another buffer than the
+                // output's writable part (see `dict_match`).
+                unsafe { crate::seq_asm::run(&mut a) };
+                debug_assert!(a.n < n && a.ip >= br.start());
+                debug_assert!(a.op as usize <= base as usize + cap);
+                debug_assert!(a.lp as usize <= lit_end);
+                #[cfg(debug_assertions)]
+                ASM_SEQS.fetch_add(n - a.n - a.pending, Ordering::Relaxed);
+                fb = crate::bits::FastBits::from_raw(a.bits, a.ip);
+                ll = (a.ll as usize - tp as usize) / core::mem::size_of::<SeqSymbol>();
+                ml = (a.ml as usize - tp as usize) / core::mem::size_of::<SeqSymbol>();
+                of = (a.of as usize - tp as usize) / core::mem::size_of::<SeqSymbol>();
+                debug_assert!(ll < fse::SEQ_TABLE_SIZE && ml < fse::SEQ_TABLE_SIZE);
+                debug_assert!(of < fse::SEQ_TABLE_SIZE);
+                reps = a.rep;
+                op = a.op;
+                lp = a.lp;
+                n = a.n;
+                if a.pending == 0 {
+                    break;
+                }
+                let seq = Seq {
+                    lit_len: a.pend_lit,
+                    match_len: a.pend_match,
+                    offset: reps[0],
+                };
+                exec_seq!(SHUF, UNDER8; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+            }
+        }
         // The padding places the loop's code in 64-byte lines: 8 bytes
         // measured best (EPYC 7543: 1.3% over 32 on 100 decode cases, and
         // 0, 16, 24, 40, 48 and 56 tried); re-measure after changes to
@@ -1946,5 +2099,68 @@ mod tests {
             }
         }
         set_thread_seq_loop(None);
+    }
+
+    /// The asm sequence loop (forced on where the CPU has BMI2) decodes
+    /// what the Rust loop does: plain frames of 1 to many sequences,
+    /// dictionary frames (matches into the dictionary, across its end),
+    /// short offsets, and outputs that end exactly (the last sequences
+    /// returned to the Rust loop as pending), or are too small.
+    #[test]
+    fn seq_asm_matches_rust() {
+        let data = text(if cfg!(miri) { 3000 } else { 300_000 });
+        let mut short = Vec::new();
+        for p in 1..40usize {
+            for i in 0..(200 + p * 7) {
+                short.push((i % p) as u8 ^ (p as u8).wrapping_mul(37));
+            }
+            short.extend_from_slice(&data[p * 100..p * 100 + p]);
+        }
+        let dict = text(if cfg!(miri) { 500 } else { 20_000 });
+        let sizes: &[usize] = if cfg!(miri) {
+            &[30, 3000]
+        } else {
+            &[1, 9, 30, 60, 100, 400, 1000, 4096, 20_000, 300_000]
+        };
+        let levels: &[i32] = if cfg!(miri) { &[1] } else { &[1, 3, 9, 19] };
+        for src_all in [&data, &short] {
+            for &n in sizes {
+                let src = &src_all[src_all.len() - n.min(src_all.len())..];
+                for &level in levels {
+                    let plain = crate::compress(src, level).unwrap();
+                    let with_dict = crate::compress_with_dictionary(src, &dict, level).unwrap();
+                    // Off, forced on, and the default (dictionary blocks).
+                    for mode in [Some(false), Some(true), None] {
+                        crate::cpu::set_seq_asm(mode);
+                        let asm = mode == Some(true);
+                        let before = asm_seqs();
+                        let got = crate::decompress(&plain).unwrap();
+                        assert!(got == src, "{n} bytes L{level} asm={asm}");
+                        let mut d =
+                            crate::Decompressor::with_dictionary(crate::Dictionary::raw(&dict));
+                        let got = d.decompress(&with_dict).unwrap();
+                        assert!(got == src, "{n} bytes L{level} dict asm={asm}");
+                        let mut buf = vec![0u8; src.len()];
+                        let k = d.decompress_to_slice(&with_dict, &mut buf).unwrap();
+                        assert!(
+                            k == src.len() && buf == src,
+                            "{n} bytes L{level} exact asm={asm}"
+                        );
+                        if !src.is_empty() {
+                            let mut buf = vec![0u8; src.len() - 1];
+                            assert!(d.decompress_to_slice(&with_dict, &mut buf).is_err());
+                        }
+                        if asm
+                            && before.is_some()
+                            && n >= 4096
+                            && crate::cpu::Features::detect().seq_asm
+                        {
+                            assert!(asm_seqs() > before, "{n} bytes L{level}: asm loop not run");
+                        }
+                    }
+                }
+            }
+        }
+        crate::cpu::set_seq_asm(None);
     }
 }

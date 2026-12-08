@@ -78,6 +78,13 @@ fn main() {
         }
         Err(_) => params.compress(&data, level),
     };
+    // `$ZSTD_BENCH_SEQASM=1` / `0` forces the asm sequence loop on or off
+    // (default: on AMD).
+    zstd_native::__private::set_seq_asm(match std::env::var("ZSTD_BENCH_SEQASM").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
     zstd_native::__private::set_seq_loop(match lib {
         "native-long" => Some(true),
         "native-short" => Some(false),

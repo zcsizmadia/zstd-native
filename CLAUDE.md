@@ -40,7 +40,9 @@ On this Windows machine, cargo is in `~/.cargo/bin` (not on PATH in Bash).
   `huf_asm.rs` (asm! port of libzstd's Huffman loops, and the short
   single-symbol loop for AMD), `block.rs`
   sequence execution and copies (and the match-source prefetch of the
-  prefetching sequence loop, `prefetch_l1`), the encoder's match finders
+  prefetching sequence loop, `prefetch_l1`, and the call of the asm
+  sequence loop), `seq_asm.rs` (asm! fused sequence decode + execute loop
+  for AMD), the encoder's match finders
   and `enc/block_asm.rs` (asm! noDict block loops of `fast` and `dfast`,
   the extDict loop of `dfast`), `enc/seq_asm.rs` (asm! sequence
   bitstream loop, `ZSTD_encodeSequences`, and its call in

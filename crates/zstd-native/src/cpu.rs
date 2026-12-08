@@ -29,6 +29,14 @@ pub(crate) struct Features {
     /// lookups decode two symbols (`huf::X2_MIN_PAIR_RATE_SHORT`). Not
     /// measured on Intel, which keeps the libzstd-shaped loops.
     pub huf_x1_short: bool,
+    /// The `asm!` sequence loop (`seq_asm`): x86-64 with BMI2 on AMD, for
+    /// the blocks of dictionary frames with a short history (see
+    /// `block::use_seq_asm`), or for every block when forced with
+    /// [`set_seq_asm`]. Not enabled on Intel until measured there.
+    pub seq_asm: bool,
+    /// [`set_seq_asm`] forced the asm sequence loop on: every block takes
+    /// it, not only the dictionary blocks.
+    pub seq_asm_all: bool,
 }
 
 impl Features {
@@ -47,10 +55,19 @@ impl Features {
                 ASM_OFF => false,
                 _ => amd(),
             };
+        let seq_asm = bmi2
+            && match SEQ_ASM.load(Ordering::Relaxed) {
+                ASM_ON => true,
+                ASM_OFF => false,
+                _ => amd(),
+            };
+        let seq_asm_all = bmi2 && SEQ_ASM.load(Ordering::Relaxed) == ASM_ON;
         Features {
             bmi2,
             huf_asm,
             huf_x1_short,
+            seq_asm,
+            seq_asm_all,
             amd: bmi2
                 && match AMD_LOOP.load(Ordering::Relaxed) {
                     ASM_ON => true,
@@ -101,6 +118,17 @@ pub fn selected_paths() -> &'static [&'static str] {
     }
 }
 
+/// Bumped by every `set_*` override below, so decoders made before the
+/// call pick it up at their next frame ([`generation`]).
+static GENERATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The number of `set_*` override calls so far: a decoder whose
+/// [`Features`] predate the last one detects them again.
+#[inline]
+pub(crate) fn generation() -> u32 {
+    GENERATION.load(Ordering::Relaxed)
+}
+
 const ASM_AUTO: u8 = 0;
 const ASM_ON: u8 = 1;
 const ASM_OFF: u8 = 2;
@@ -117,6 +145,7 @@ pub fn set_asm(mode: Option<bool>) {
         Some(false) => ASM_OFF,
     };
     ASM.store(v, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// [`set_x1_short`]'s choice: auto, on or off (as [`ASM`]).
@@ -133,6 +162,25 @@ pub fn set_x1_short(mode: Option<bool>) {
         Some(false) => ASM_OFF,
     };
     X1_SHORT.store(v, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// [`set_seq_asm`]'s choice: auto, on or off (as [`ASM`]).
+static SEQ_ASM: AtomicU8 = AtomicU8::new(ASM_AUTO);
+
+/// Forces the `asm!` sequence loop on (`Some(true)`: every block, on any
+/// CPU with BMI2) or off (`Some(false)`), or back to the default (`None`:
+/// on AMD, for dictionary blocks with a short history). For tests and
+/// benchmarks; results are identical either way.
+#[doc(hidden)]
+pub fn set_seq_asm(mode: Option<bool>) {
+    let v = match mode {
+        None => ASM_AUTO,
+        Some(true) => ASM_ON,
+        Some(false) => ASM_OFF,
+    };
+    SEQ_ASM.store(v, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// [`set_amd_loop`]'s choice: auto, on or off (as [`ASM`]).
@@ -150,6 +198,7 @@ pub fn set_amd_loop(mode: Option<bool>) {
         Some(false) => ASM_OFF,
     };
     AMD_LOOP.store(v, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// AMD or Hygon CPU (CPUID vendor string), where the Rust Huffman loops

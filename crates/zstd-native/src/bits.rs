@@ -298,6 +298,21 @@ pub(crate) struct FastBits {
     pub ip: *const u8,
 }
 
+#[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+impl FastBits {
+    /// The container, for the asm sequence loop (`seq_asm`).
+    #[inline(always)]
+    pub(crate) fn raw(&self) -> u64 {
+        self.b
+    }
+
+    /// The reader the asm sequence loop left: its container and window.
+    #[inline(always)]
+    pub(crate) fn from_raw(b: u64, ip: *const u8) -> Self {
+        FastBits { b, ip }
+    }
+}
+
 impl SeqBits for FastBits {
     #[inline(always)]
     fn read_fast(&mut self, n: u32) -> u64 {

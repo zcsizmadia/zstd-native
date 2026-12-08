@@ -179,16 +179,18 @@ fn matches_libzstd() {
     }
 
     // One decompressor switching dictionaries (or keeping the same one)
-    // between frames, in a random order; both sequence loops.
+    // between frames, in a random order; every sequence loop.
     let mut r = Rng::new(7);
     let mut dec = Decompressor::new();
     let mut installed = None;
-    for round in 0..if cfg!(miri) { 2 } else { 4 } {
+    for round in 0..if cfg!(miri) { 2 } else { 5 } {
         zstd_native::__private::set_seq_loop(match round {
             0 => None,
             1 => Some(true),
             _ => Some(false),
         });
+        // The asm fused loop (where the CPU has BMI2) and the Rust one.
+        zstd_native::__private::set_seq_asm(Some(round % 2 == 0));
         for _ in 0..frames.len() {
             let i = r.below(frames.len() as u64) as usize;
             let f = &frames[i];
@@ -207,6 +209,7 @@ fn matches_libzstd() {
         }
     }
     zstd_native::__private::set_seq_loop(None);
+    zstd_native::__private::set_seq_asm(None);
 
     // A wrong dictionary (or none) for a frame with a dictionary ID.
     for f in &frames {
