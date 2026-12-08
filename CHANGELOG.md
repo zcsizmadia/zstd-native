@@ -14,6 +14,13 @@ section.
   symbol `asm!` loop for AMD CPUs with BMI2, and with it the double-symbol
   decoder only where most of its lookups decode two symbols. 1.11x
   on x-ray at level 1, 1.06x on sao at level 1 on Zen 3.
+- **Faster dictionary decompression on AMD**: an `asm!` sequence loop
+  that decodes and executes each sequence with its state in registers,
+  used on AMD CPUs with BMI2 for frames with a dictionary while the
+  dictionary plus the output so far is at most 512 KiB. 4 KiB frames
+  with a dictionary decode 1.12x to 1.20x faster on Zen 3, ahead of C
+  libzstd 1.6.0. Other frames keep the Rust loop, and Intel CPUs are
+  unchanged until measured.
 
 ## [0.2.1+zstd.1.6.0]
 

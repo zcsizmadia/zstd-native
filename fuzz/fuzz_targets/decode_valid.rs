@@ -2,7 +2,7 @@
 //! with arbitrary parameters (level, checksum, content size, window,
 //! long distance matching, dictionary, flush points) must round-trip
 //! exactly through every zstd-native decoding API, with the asm and the
-//! Rust Huffman loops.
+//! Rust Huffman and sequence loops.
 #![no_main]
 
 use std::io::Read;
@@ -74,9 +74,11 @@ fuzz_target!(|input: Input| {
             .as_deref()
             .map(|d| Dictionary::new(d).expect("zstd-native rejects a dictionary libzstd accepts"))
     };
-    // ...and decode the frame, with every API and both Huffman loop kinds.
+    // ...and decode the frame, with every API, with the asm and with the
+    // Rust Huffman and sequence loops.
     for asm in [input.asm, !input.asm] {
         zstd_native::__private::set_asm(Some(asm));
+        zstd_native::__private::set_seq_asm(Some(asm));
         let mut dec = match make_dict() {
             Some(d) => zstd_native::Decompressor::with_dictionary(d),
             None => zstd_native::Decompressor::new(),
@@ -102,6 +104,7 @@ fuzz_target!(|input: Input| {
         }
     }
     zstd_native::__private::set_asm(Some(input.asm));
+    zstd_native::__private::set_seq_asm(Some(input.asm));
     let in_sizes = chunk_sizes(&input.in_sizes);
     let out_sizes = chunk_sizes(&input.out_sizes);
     let s = native_stream_decode(&frame, &in_sizes, &out_sizes, make_dict(), 0, usize::MAX);
@@ -129,6 +132,7 @@ fuzz_target!(|input: Input| {
         first_diff(&io_out, data)
     );
     zstd_native::__private::set_asm(None);
+    zstd_native::__private::set_seq_asm(None);
 
     // The header reports what libzstd wrote.
     let size = zstd_native::content_size(&frame).expect("header");

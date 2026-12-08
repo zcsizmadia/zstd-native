@@ -3,7 +3,8 @@
 //! offsets under 8 inline, the other out of line): both, and the generic
 //! loop, must give the input back. Periods 1 to 15 at every match length,
 //! next to literals and longer offsets, and matches in the first bytes of
-//! a frame (less than 8 bytes of history).
+//! a frame (less than 8 bytes of history). Each also through the asm
+//! sequence loop (`set_seq_asm`), which copies them with its own shuffles.
 //!
 //! The loop selection is process-wide, so the tests of this file run one
 //! at a time.
@@ -11,7 +12,7 @@
 use std::sync::Mutex;
 
 use zstd_bench::{Rng, c_compress, int_column_corpus, short_period_corpus, source_corpus};
-use zstd_native::__private::set_amd_loop;
+use zstd_native::__private::{set_amd_loop, set_seq_asm};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -42,11 +43,16 @@ fn short_period_mix(len: usize, seed: u64) -> Vec<u8> {
 
 fn check(what: &str, data: &[u8], frame: &[u8]) {
     for amd in [None, Some(true), Some(false)] {
-        set_amd_loop(amd);
-        let back = zstd_native::decompress(frame).unwrap_or_else(|e| panic!("{what} {amd:?}: {e}"));
-        assert!(back == data, "{what} {amd:?}: differs");
+        for asm in [false, true] {
+            set_amd_loop(amd);
+            set_seq_asm(Some(asm));
+            let back = zstd_native::decompress(frame)
+                .unwrap_or_else(|e| panic!("{what} {amd:?} asm={asm}: {e}"));
+            assert!(back == data, "{what} {amd:?} asm={asm}: differs");
+        }
     }
     set_amd_loop(None);
+    set_seq_asm(None);
 }
 
 #[test]

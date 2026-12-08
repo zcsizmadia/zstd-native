@@ -240,6 +240,43 @@ fn asm_and_rust_huffman_loops_agree() {
     zstd_native::__private::set_x1_short(None);
 }
 
+#[test]
+fn asm_and_rust_sequence_loops_agree() {
+    // Same results with the asm sequence loop on and off (where the CPU
+    // has BMI2): plain and short-offset data at every kind of level.
+    let mut datasets = vec![
+        source_corpus(),
+        log_corpus(1 << 20),
+        numeric_corpus(1 << 20),
+    ];
+    datasets.extend(
+        short_offset_datasets()
+            .into_iter()
+            .map(|(_, d)| d[..d.len().min(1 << 20)].to_vec()),
+    );
+    for asm in [false, true] {
+        zstd_native::__private::set_seq_asm(Some(asm));
+        let before = zstd_native::__private::asm_seqs();
+        for (i, data) in datasets.iter().enumerate() {
+            for level in [1, 3, 9, 19] {
+                check(
+                    &format!("seq asm={asm} dataset {i} L{level}"),
+                    data,
+                    &c_compress(data, level),
+                );
+            }
+        }
+        // Builds with debug assertions count the asm loop's sequences.
+        if asm
+            && zstd_native::__private::selected_paths().contains(&"bmi2")
+            && let (Some(b), Some(a)) = (before, zstd_native::__private::asm_seqs())
+        {
+            assert!(a > b, "the asm sequence loop never ran");
+        }
+    }
+    zstd_native::__private::set_seq_asm(None);
+}
+
 /// Four-stream double-symbol literals whose streams decode at different
 /// rates: quarters of the literals drawn from 8 symbols (two per table
 /// lookup) or from 128 (one per lookup), so some streams end long before

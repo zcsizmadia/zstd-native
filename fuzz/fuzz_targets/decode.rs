@@ -1,7 +1,7 @@
 //! Decodes arbitrary bytes one-shot: must never crash or hang, the asm
-//! and Rust Huffman loops must agree, and whenever zstd-native accepts the
-//! input, libzstd must accept it with the same output (zstd-native may
-//! reject more).
+//! and Rust Huffman and sequence loops must agree, and whenever
+//! zstd-native accepts the input, libzstd must accept it with the same
+//! output (zstd-native may reject more).
 #![no_main]
 
 use std::cell::RefCell;
@@ -22,25 +22,29 @@ fuzz_target!(|data: &[u8]| {
         let mut buf = buf.borrow_mut();
         let mut dec = zstd_native::Decompressor::new();
 
-        // The asm Huffman loops where the CPU has them, then the Rust ones.
+        // The asm Huffman and sequence loops where the CPU has them, then the
+        // Rust ones.
         zstd_native::__private::set_asm(Some(true));
+        zstd_native::__private::set_seq_asm(Some(true));
         let a = dec.decompress_to_slice(data, &mut buf);
         let a_out = a.as_ref().map(|&n| buf[..n].to_vec()).ok();
         zstd_native::__private::set_asm(Some(false));
+        zstd_native::__private::set_seq_asm(Some(false));
         let b = dec.decompress_to_slice(data, &mut buf);
         assert_eq!(
             format!("{a:?}"),
             format!("{b:?}"),
-            "asm and Rust Huffman loops disagree"
+            "asm and Rust loops disagree"
         );
         if let (Some(a_out), Ok(n)) = (&a_out, b) {
             assert!(
                 a_out[..] == buf[..n],
-                "asm and Rust Huffman loops disagree: {}",
+                "asm and Rust loops disagree: {}",
                 first_diff(a_out, &buf[..n])
             );
         }
         zstd_native::__private::set_asm(None);
+        zstd_native::__private::set_seq_asm(None);
 
         // The growing-vector API agrees with the slice API.
         if let Some(a_out) = &a_out {

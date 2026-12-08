@@ -50,8 +50,10 @@ fuzz_target!(|input: Input| {
     let data = &input.data;
 
     zstd_native::__private::set_asm(Some(input.asm));
+    zstd_native::__private::set_seq_asm(Some(input.asm));
     let n = native_stream_decode(data, &in_sizes, &out_sizes, dict, window_log_max, OUT_CAP);
     zstd_native::__private::set_asm(None);
+    zstd_native::__private::set_seq_asm(None);
     if n.capped {
         return;
     }
