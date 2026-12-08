@@ -1806,6 +1806,124 @@ mod tests {
         }
     }
 
+    /// The single-stream decoder's paths agree: the single- and the
+    /// double-symbol tables, the BMI2 and the generic builds, on outputs
+    /// of every length from 1 symbol up (the fast loop, its hand-off to the
+    /// bounds-checked reader, the 2-symbol tail and the last symbol), and
+    /// on corrupted streams (the same result, error or bytes).
+    #[test]
+    fn decode_1x_paths_agree() {
+        let mut r = Rng(0x1234_5678);
+        let detected = Features::detect();
+        let generic = Features {
+            bmi2: false,
+            huf_asm: false,
+            amd: false,
+            huf_x1_short: false,
+            seq_asm: false,
+            seq_asm_all: false,
+        };
+        let mut dt = Box::new(HufTable::new());
+        let mut scratch = Box::new(HufTable::new());
+        let (iters, max_len) = if MIRI { (6, 300) } else { (400, 3000) };
+        let (mut cases, mut x2_cases, mut short) = (0, 0, 0);
+        for iter in 0..iters {
+            let big = if iter % 3 == 1 {
+                // Fibonacci counts (1, 1, 2, ... 377 of 14 symbols,
+                // shuffled): the code reaches depth 12, a table of log 12,
+                // which gets no double-symbol table.
+                let mut v = Vec::new();
+                let (mut a, mut b) = (1, 1);
+                for sym in 0..14u8 {
+                    v.extend(core::iter::repeat_n(sym, a));
+                    (a, b) = (b, a + b);
+                }
+                for k in (1..v.len()).rev() {
+                    v.swap(k, r.below(k as u64 + 1) as usize);
+                }
+                v
+            } else {
+                let n = 64 + r.below(max_len) as usize;
+                skewed(&mut r, n, iter % 4)
+            };
+            let (count, msv) = histogram(&big);
+            if count.iter().filter(|&&c| c != 0).count() < 2 {
+                continue;
+            }
+            let mut ct = HufCTable::new();
+            let need = huf_min_table_log(huf_cardinality(&count, msv)).min(12);
+            // Log 11 (double-symbol table), 12 (none), or random (tables
+            // under log 11 are read as log 11).
+            let max_bits = match iter % 3 {
+                0 => 11,
+                1 => 12,
+                _ => 5 + r.below(8) as u32,
+            }
+            .max(need);
+            let tl = huf_build_ctable(&mut ct, &count, msv, max_bits).unwrap();
+            let mut hdr = [0u8; 256];
+            let Ok(h_size) = huf_write_ctable(&mut hdr, &ct, msv, tl) else {
+                continue;
+            };
+            dt.read(&hdr[..h_size]).unwrap();
+            let dt2 = dt.x2_capable().then(|| {
+                let mut dt2 = Box::new([0u32; 2048]);
+                scratch.build_x2_of(&dt, &mut dt2);
+                dt2
+            });
+            // Every length up to 40, then random ones.
+            let lens: Vec<usize> = (1..=40.min(big.len()))
+                .chain((0..8).map(|_| 1 + r.below(big.len() as u64) as usize))
+                .collect();
+            for len in lens {
+                let src = &big[..len];
+                let mut buf = alloc::vec![0u8; len + len / 2 + 64];
+                let c = huf_compress1x_using_ctable(&mut buf, src, &ct);
+                if c == 0 {
+                    continue;
+                }
+                let mut stream = buf[..c].to_vec();
+                cases += 1;
+                x2_cases += usize::from(dt2.is_some());
+                short += usize::from(c < 8);
+                // Clean, then corrupted: a flipped bit, or a cut.
+                for round in 0..3 {
+                    if round == 1 {
+                        let bit = r.below(8 * c as u64) as usize;
+                        stream[bit / 8] ^= 1 << (bit % 8);
+                    } else if round == 2 {
+                        stream.truncate(1 + r.below(c as u64) as usize);
+                    }
+                    let mut first: Option<crate::error::Result<Vec<u8>>> = None;
+                    for cpu in [detected, generic] {
+                        for t2 in [None, dt2.as_deref()] {
+                            let mut out = alloc::vec![0u8; len];
+                            let res = decode_1x(&mut out, &stream, &dt, t2, cpu).map(|()| out);
+                            if round == 0 {
+                                assert_eq!(res.as_deref().ok(), Some(src), "iter {iter} len {len}");
+                            }
+                            match &first {
+                                None => first = Some(res),
+                                Some(f) => assert_eq!(
+                                    f,
+                                    &res,
+                                    "iter {iter} len {len} round {round} x2 {}",
+                                    t2.is_some()
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Every kind of case ran: with and without the double-symbol
+        // table, and streams under 8 bytes (no fast loop).
+        assert!(
+            x2_cases > 0 && x2_cases < cases && short > 0,
+            "{cases} {x2_cases} {short}"
+        );
+    }
+
     /// Builds a table, writes it, reads it back with the decoder, and
     /// decodes 1X / 4X streams.
     #[test]
@@ -1855,7 +1973,7 @@ mod tests {
             assert!(c1 > 0);
             assert!(c1 >= estimate && c1 <= estimate + 2, "iter {iter}");
             let mut out = alloc::vec![0u8; len];
-            decode_1x(&mut out, &buf[..c1], &dt, None)
+            decode_1x(&mut out, &buf[..c1], &dt, None, Features::detect())
                 .unwrap_or_else(|e| panic!("iter {iter}: {e:?}"));
             assert_eq!(out, src, "iter {iter}");
             // The double-symbol table built aside, as for a dictionary's.
@@ -1866,7 +1984,7 @@ mod tests {
             });
             if let Some(dt2) = &dt2 {
                 let mut out2 = alloc::vec![0u8; len];
-                decode_1x(&mut out2, &buf[..c1], &dt, Some(dt2))
+                decode_1x(&mut out2, &buf[..c1], &dt, Some(dt2), Features::detect())
                     .unwrap_or_else(|e| panic!("iter {iter} x2: {e:?}"));
                 assert_eq!(out2, src, "iter {iter} x2");
             }
@@ -1928,7 +2046,7 @@ mod tests {
                 let c = huf_compress1x_using_ctable(&mut buf, &src, &ct);
                 if c > 0 {
                     let mut out = alloc::vec![0u8; len];
-                    decode_1x(&mut out, &buf[..c], &dt, None).unwrap();
+                    decode_1x(&mut out, &buf[..c], &dt, None, Features::detect()).unwrap();
                     assert_eq!(out, src);
                 }
                 let _ = huf_compress4x_using_ctable(&mut buf, &src, &ct);
@@ -2000,7 +2118,7 @@ mod tests {
             if four {
                 decode_4x(&mut out, streams, HufRef::Own(&mut dt), iter % 3 == 0, cpu)
             } else {
-                decode_1x(&mut out, streams, &dt, None)
+                decode_1x(&mut out, streams, &dt, None, Features::detect())
             }
             .unwrap_or_else(|e| panic!("iter {iter}: {e:?}"));
             assert_eq!(out, src, "iter {iter}");

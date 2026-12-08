@@ -21,6 +21,12 @@ section.
   with a dictionary decode 1.12x to 1.20x faster on Zen 3, ahead of C
   libzstd 1.6.0. Other frames keep the Rust loop, and Intel CPUs are
   unchanged until measured.
+- **Faster single-stream Huffman literals** (small literals sections,
+  most of them in dictionary frames): the 4-stream loops' bit reader on
+  one stream, BMI2 builds, and the last symbols two at a time with the
+  double-symbol table. The single-stream double-symbol decoder goes from
+  18% slower than libzstd's to even; 4 KiB warm-dictionary frames decode
+  1.02x faster on Zen 3.
 
 ## [0.2.1+zstd.1.6.0]
 
