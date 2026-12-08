@@ -280,6 +280,22 @@ pub(crate) struct SeqSymbol {
     pub base: u32,
 }
 
+impl SeqSymbol {
+    /// The cell whose fields are `v`'s bytes in memory order (little
+    /// endian): `next_state` in bits 0-15, `nb_add_bits` 16-23, `nb_bits`
+    /// 24-31 and `base` 32-63. Built from one value, the fields are
+    /// written with a single 8-byte store.
+    #[inline(always)]
+    const fn from_u64(v: u64) -> Self {
+        SeqSymbol {
+            next_state: v as u16,
+            nb_add_bits: (v >> 16) as u8,
+            nb_bits: (v >> 24) as u8,
+            base: (v >> 32) as u32,
+        }
+    }
+}
+
 const ZERO: SeqSymbol = SeqSymbol {
     next_state: 0,
     nb_add_bits: 0,
@@ -437,11 +453,13 @@ fn build_fast_body(
     // 64-entry local tables indexed with `s & 63` (every code is under 53):
     // no bounds checks in the per-cell loop.
     let mut next = [0u16; 64];
-    let mut sym_base = [0u32; 64];
-    let mut sym_bits = [0u8; 64];
+    // Each symbol's cell without the state fields: `base` in the high
+    // half, `nb_add_bits` in byte 2 and `state_offset - table_size` in the
+    // low half (wrapping: the state term added per cell makes it exact).
+    let mut sym_cell = [0u64; 64];
+    let cell_low = u64::from(state_offset).wrapping_sub(table_size as u64);
     for (s, &n) in norm.iter().enumerate() {
-        sym_base[s] = base[s];
-        sym_bits[s] = bits[s];
+        sym_cell[s] = (u64::from(base[s]) << 32 | u64::from(bits[s]) << 16).wrapping_add(cell_low);
         if n == -1 {
             next[s] = 1;
             low += 1;
@@ -461,17 +479,11 @@ fn build_fast_body(
         pos += n;
     }
     debug_assert_eq!(pos + low, table_size);
-    let mut cell = |d: &mut SeqSymbol, s: usize| {
-        let s = s & 63;
-        let ns = u32::from(next[s]);
-        next[s] += 1;
+    // A cell as one 64-bit value (`SeqSymbol::from_u64`): one store
+    // instead of four.
+    let state = |ns: u32| {
         let nb = table_log - highbit32(ns);
-        *d = SeqSymbol {
-            next_state: ((ns << nb) - table_size as u32) as u16 + state_offset,
-            nb_add_bits: sym_bits[s],
-            nb_bits: nb as u8,
-            base: sym_base[s],
-        };
+        u64::from(ns << nb) | u64::from(nb) << 24
     };
     if low == 0 {
         // Fused spread and build (meta/zstd#4836): cell `u` holds the
@@ -480,7 +492,10 @@ fn build_fast_body(
         let mut si = 0usize;
         for d in dt[..table_size].iter_mut() {
             // `si <= mask < 512`: the `& 511` only drops the bounds check.
-            cell(d, spread[si & CELL_MASK] as usize);
+            let s = usize::from(spread[si & CELL_MASK]) & 63;
+            let ns = u32::from(next[s]);
+            next[s] += 1;
+            *d = SeqSymbol::from_u64(sym_cell[s].wrapping_add(state(ns)));
             si = (si + inv) & mask;
         }
         debug_assert_eq!(si, 0, "visited every cell");
@@ -500,16 +515,23 @@ fn build_fast_body(
     let lim = table_size - low;
     let step = table_step(table_size as u32) as usize;
     let mut syms = [0u8; 1 << LL_FSE_LOG];
-    let mut position = 0usize;
+    // Two cells per step (the table size is even), each position from the
+    // one two strides back: two `add`/`and` chains of half the length.
+    let mut pa = 0usize;
+    let mut pb = step & mask;
+    let step2 = (2 * step) & mask;
     let mut k = 0usize;
-    for _ in 0..table_size {
-        // `position <= mask` and `k <= lim <= 512`: the masks
-        // only drop the bounds checks.
-        syms[position & CELL_MASK] = spread[k & CELL_MASK];
-        k += usize::from(position < lim);
-        position = (position + step) & mask;
+    for _ in 0..table_size / 2 {
+        // `pa, pb <= mask` and `k <= lim <= 512`: the masks only drop the
+        // bounds checks.
+        let ka = usize::from(pa < lim);
+        syms[pa & CELL_MASK] = spread[k & CELL_MASK];
+        syms[pb & CELL_MASK] = spread[(k + ka) & CELL_MASK];
+        k += ka + usize::from(pb < lim);
+        pa = (pa + step2) & mask;
+        pb = (pb + step2) & mask;
     }
-    debug_assert_eq!((position, k + low), (0, table_size));
+    debug_assert_eq!((pa, k + low), (0, table_size));
     // The low-probability symbols, from the top cell down; `top` wraps
     // past cell 0 after the last one when they fill the table.
     let mut top = table_size - 1;
@@ -519,8 +541,35 @@ fn build_fast_body(
             top = top.wrapping_sub(1);
         }
     }
-    for (d, &s) in dt[..table_size].iter_mut().zip(&syms) {
-        cell(d, s as usize);
+    // Four cells at a time. The four counters are read before any is
+    // written back, and a cell's count includes the earlier cells of the
+    // four with the same symbol: one store-to-load forwarding per four
+    // cells where consecutive cells share a symbol, where a counter per
+    // cell chains them all. Every table read from a frame has at least 32
+    // cells (`FSE_MIN_TABLELOG`): a multiple of four.
+    debug_assert_eq!(table_size % 4, 0);
+    for (d, s) in dt[..table_size]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(syms.as_chunks::<4>().0)
+    {
+        let s = s.map(|s| usize::from(s) & 63);
+        let eq = |a: usize, b: usize| u32::from(s[a] == s[b]);
+        let ns = [
+            u32::from(next[s[0]]),
+            u32::from(next[s[1]]) + eq(1, 0),
+            u32::from(next[s[2]]) + eq(2, 0) + eq(2, 1),
+            u32::from(next[s[3]]) + eq(3, 0) + eq(3, 1) + eq(3, 2),
+        ];
+        // In cell order: the last write of a symbol's counter is its
+        // highest.
+        for i in 0..4 {
+            next[s[i]] = ns[i] as u16 + 1;
+        }
+        for i in 0..4 {
+            d[i] = SeqSymbol::from_u64(sym_cell[s[i]].wrapping_add(state(ns[i])));
+        }
     }
 }
 
@@ -999,6 +1048,58 @@ mod build_tests {
                                 (a[u].next_state, a[u].nb_bits, a[u].base, a[u].nb_add_bits),
                                 (b[u].next_state, b[u].nb_bits, b[u].base, b[u].nb_add_bits),
                                 "log {log} low {low} case {case} cell {u}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tables where runs of consecutive cells share a symbol (one symbol
+    /// holding nearly every cell), with and without low-probability
+    /// symbols: the four-cell build counts the repeats within each group
+    /// of four.
+    #[test]
+    fn build_with_repeated_symbols_matches_reference() {
+        let detected = Features::detect();
+        for kind in [LL_KIND, OF_KIND, ML_KIND] {
+            for log in FSE_MIN_TABLELOG..=kind.max_log {
+                for (hot, lows) in [(0, 0), (0, 3), (5, 1), (kind.max, 7), (1, 20)] {
+                    let size = 1i16 << log;
+                    let mut norm = [0i16; MAX_ML + 1];
+                    let max_sv1 = kind.max + 1;
+                    let mut left = size;
+                    for s in (0..max_sv1).filter(|&s| s != hot).take(lows) {
+                        norm[s] = -1;
+                        left -= 1;
+                    }
+                    // Two cells for a symbol next to the hot one, the rest hot.
+                    let other = (hot + lows + 1) % max_sv1;
+                    if other != hot && norm[other] == 0 {
+                        norm[other] = 2;
+                        left -= 2;
+                    }
+                    norm[hot] = left;
+                    let off = kind.region as u16;
+                    let mut a = [ZERO; 512];
+                    build_seq_table(&mut a, &norm, max_sv1, log, kind.base, kind.bits, off);
+                    for cpu in [
+                        detected,
+                        Features {
+                            bmi2: false,
+                            ..detected
+                        },
+                    ] {
+                        let mut b = [ZERO; 512];
+                        build_seq_table_fast(
+                            &mut b, &norm, max_sv1, log, kind.base, kind.bits, off, cpu,
+                        );
+                        for u in 0..1 << log {
+                            assert_eq!(
+                                (a[u].next_state, a[u].nb_bits, a[u].base, a[u].nb_add_bits),
+                                (b[u].next_state, b[u].nb_bits, b[u].base, b[u].nb_add_bits),
+                                "log {log} hot {hot} lows {lows} cell {u}"
                             );
                         }
                     }
