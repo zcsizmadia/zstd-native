@@ -776,6 +776,32 @@ fn long_distance_matching() {
 }
 
 #[test]
+fn long_distance_matching_small_windows() {
+    // windows smaller than a job's LDM chunk (up to 1 MiB): the maximum
+    // distance moves the LDM window's prefix start into the chunk (found
+    // by the `compress` fuzz target, window log 10)
+    let data = input(3 * MB, 2 * MB, 12);
+    for (window_log, level, workers, overlap_log) in [
+        (10, 1, 2, 0),
+        (11, 3, 3, 9),
+        (14, 5, 2, 0),
+        (17, 7, 4, 5),
+        (19, 16, 2, 0),
+    ] {
+        let mut p = Params::new(level, workers, 512 * KB, overlap_log);
+        p.window_log = window_log;
+        p.ldm = true;
+        let f = Frame::streamed(p, data.len(), 700_000, 2);
+        check(
+            "ldm small window",
+            std::slice::from_ref(&f),
+            &data,
+            Dict::None,
+        );
+    }
+}
+
+#[test]
 fn reused_across_frames() {
     let data = input(9 * MB, 2 * MB, 12);
     let job = 512 * KB;

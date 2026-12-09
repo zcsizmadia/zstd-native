@@ -868,7 +868,11 @@ impl LdmState {
         if iend - istart < min_match_length {
             return Ok(iend - anchor);
         }
-        debug_assert!(low_prefix <= istart && iend <= buf.len());
+        // A chunk longer than the window (`windowLog` below 20): the
+        // window's maximum distance (`ZSTD_window_enforceMaxDist`) moves the
+        // prefix start past `istart`, as in libzstd. Candidates stay above
+        // `lowest_index` and backward matches stop at `low_prefix`.
+        debug_assert!(low_prefix <= iend && iend <= buf.len());
 
         // Initialize the rolling hash state with the first minMatchLength
         // bytes
