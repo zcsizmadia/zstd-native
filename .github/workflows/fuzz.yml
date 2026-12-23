@@ -48,6 +48,7 @@ jobs:
           - { target: stream_decode, max_len: "65536", seeds: true }
           - { target: decode_valid, max_len: "131072", seeds: false }
           - { target: compress, max_len: "131072", pr_max_len: "16384", seeds: false }
+          - { target: train, max_len: "65536", pr_max_len: "8192", seeds: false }
     env:
       # Short runs on pushes and PRs, long runs nightly or on demand.
       SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && '1800' || github.event.inputs.seconds || '180' }}

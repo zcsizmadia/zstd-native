@@ -47,6 +47,8 @@
 //!   `ZSTD_compressStream2` drives it with `nbWorkers >= 1`
 //! - `table`: the match finder tables, 64-byte aligned like libzstd's
 //!   workspace tables (`ZSTD_cwksp`)
+//! - `train`: dictionary training, dictBuilder/fastcover.c and parts of
+//!   cover.c and zdict.c (`ZDICT_finalizeDictionary`)
 #![allow(dead_code)] // filled in step by step (issue #6)
 
 pub(crate) mod bitwriter;
@@ -75,6 +77,7 @@ pub(crate) mod sequences;
 pub(crate) mod split;
 pub(crate) mod stream;
 pub(crate) mod table;
+pub(crate) mod train;
 
 pub use cdict::EncoderDictionary;
 use compress::FrameParams;
@@ -82,6 +85,7 @@ pub use compress::compress_bound;
 use params::{CParam, CParamOverrides};
 pub use params::{LiteralCompression, LongDistanceMatching, Strategy};
 pub use stream::{CompressProgress, EndOp, StreamEncoder};
+pub use train::{DictionaryTrainer, train_dictionary};
 
 /// Compresses `src` into one zstd frame at `level` (1 to 22, negative for
 /// faster; 0 means the default, 3), like libzstd's `ZSTD_compress`: the

@@ -156,6 +156,38 @@ impl CDict {
         local: bool,
         ov: &CParamOverrides,
     ) -> Result<CDict> {
+        Self::build(data, level, local, ov, false)
+    }
+
+    /// `ZSTD_createCDict_advanced(.., ZSTD_dct_rawContent, cParams)`: raw
+    /// content, whatever it starts with, with the parameters `cp`
+    /// (adjusted to its size). Frames using it take its parameters
+    /// (`ZSTD_NO_CLEVEL`).
+    pub(crate) fn raw_with_cparams(data: &[u8], cp: &CParams) -> Result<CDict> {
+        // (a target length of 0 is the default level's, as in libzstd,
+        // which is 0 too)
+        let ov = CParamOverrides {
+            window_log: cp.window_log,
+            chain_log: cp.chain_log,
+            hash_log: cp.hash_log,
+            search_log: cp.search_log,
+            min_match: cp.min_match,
+            target_length: cp.target_length,
+            strategy: Some(cp.strategy),
+            ..CParamOverrides::default()
+        };
+        Self::build(data, 0, true, &ov, true)
+    }
+
+    /// `ZSTD_createCDict_advanced2`; `raw`: `ZSTD_dct_rawContent`, else
+    /// `ZSTD_dct_auto`.
+    fn build(
+        data: &[u8],
+        level: i32,
+        local: bool,
+        ov: &CParamOverrides,
+        raw: bool,
+    ) -> Result<CDict> {
         let dict_size = data.len() as u64;
         // ZSTD_getCParamsFromCCtxParams(.., ZSTD_CONTENTSIZE_UNKNOWN,
         // dictSize, ZSTD_cpm_createCDict): ZSTD_getCParams_internal, the
@@ -178,8 +210,8 @@ impl CDict {
         // ZSTD_compress_insertDictionary (ZSTD_dtlm_full, ZSTD_tfp_forCDict)
         let (dict_id, load_start) = if data.len() < 8 {
             (0, None)
-        } else if u32::from_le_bytes(data[..4].try_into().unwrap()) != DICT_MAGIC {
-            (0, Some(0)) // raw content dictionary detected
+        } else if raw || u32::from_le_bytes(data[..4].try_into().unwrap()) != DICT_MAGIC {
+            (0, Some(0)) // raw content dictionary (detected unless `raw`)
         } else {
             let id = u32::from_le_bytes(data[4..8].try_into().unwrap());
             let e_size;
@@ -266,6 +298,31 @@ pub(crate) fn use_cdict_tables(cd: &CDict, pledged_src_size: u64) -> bool {
             || pledged_src_size < len * USE_CDICT_PARAMS_DICTSIZE_MULTIPLIER
             || pledged_src_size == CONTENTSIZE_UNKNOWN
             || cd.level == 0)
+}
+
+/// The parameters of a frame of `src_size` bytes (or
+/// [`CONTENTSIZE_UNKNOWN`]) for `ZSTD_compress_usingCDict`
+/// (`ZSTD_compressBegin_usingCDict_internal`), which differ from those of
+/// `ZSTD_compress2` ([`frame_cparams`]).
+pub(crate) fn using_cdict_cparams(cd: &CDict, src_size: u64) -> CParams {
+    let len = cd.content.len() as u64;
+    let mut cp = if src_size < USE_CDICT_PARAMS_SRCSIZE_CUTOFF
+        || src_size < len * USE_CDICT_PARAMS_DICTSIZE_MULTIPLIER
+        || src_size == CONTENTSIZE_UNKNOWN
+        || cd.level == 0
+    {
+        cd.cparams
+    } else {
+        get_cparams_internal(cd.level, src_size, len, CParamMode::Unknown)
+    };
+    // Increase the window to fit the dictionary and the source, up to 19,
+    // level 1's for the largest sources.
+    if src_size != CONTENTSIZE_UNKNOWN {
+        let size = src_size.min(1 << 19) as u32;
+        let log = if size > 1 { highbit32(size - 1) + 1 } else { 1 };
+        cp.window_log = cp.window_log.max(log);
+    }
+    cp
 }
 
 /// The parameters of a frame of `pledged` bytes (`None`: unknown) at

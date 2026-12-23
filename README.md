@@ -147,6 +147,14 @@ let enc = zstd_native::Encoder::with_prepared_dictionary(Vec::new(), &prepared);
 let mut d = zstd_native::Decompressor::with_dictionary(zstd_native::Dictionary::new(&dict_bytes)?);
 ```
 
+Dictionaries can be trained too, with libzstd's default trainer and its
+exact output (`ZDICT_trainFromBuffer`). `DictionaryTrainer` has the
+parameters:
+
+```rust
+let dict = zstd_native::train_dictionary(&samples, 100 << 10)?; // samples: &[Vec<u8>]
+```
+
 Multithreaded compression, with `std`. The output is the same as libzstd's
 with `ZSTD_c_nbWorkers` set to the same number:
 
@@ -255,6 +263,7 @@ decompressor, `decompress_to_slice` stops at the end of its slice, and
 | Zstandard frames (RFC 8878): every block type, checksums, concatenated and skippable frames | yes | yes (byte-identical to libzstd) |
 | Levels -131072 to 22, every strategy (`fast` to `btultra2`), block splitters | - | yes |
 | Dictionaries: zstd format and raw content, prepared (`ZSTD_DDict` / `ZSTD_CDict`) | yes | yes |
+| Dictionary training (FastCOVER, `ZDICT_trainFromBuffer`), `ZDICT_finalizeDictionary` | - | yes (identical to libzstd) |
 | Long distance matching | yes | yes, set or where libzstd turns it on by itself |
 | Multithreaded compression (`ZSTD_c_nbWorkers`) | - | yes |
 | Streaming: `std::io::Read` / `Write`, push API without `std` | yes | yes |
@@ -272,7 +281,7 @@ The ports follow libzstd 1.6.0's sources, kept read-only in `third_party/zstd`.
 | **Encoder byte identity** | Compressed output is compared byte for byte with C libzstd 1.6.0 on every dataset and size edge. It covers every level and strategy, streaming with flushes and pledged sizes, reused contexts, dictionaries (loaded and prepared), long distance matching and multithreading. Every frame must decode with both libraries. |
 | **Differential decoding** | Everything libzstd produces at levels -5 to 22, with long distance matching, dictionaries, checksums and every block-size edge, must decode to identical bytes. That holds through every API: one-shot, streaming with 1-byte buffers, and `io::Read`. |
 | **Corruption** | Hundreds of thousands of mutated frames (bit flips, truncation, header damage), with debug assertions on. Each must return an error or the same output as libzstd, never panic, and never be accepted when libzstd rejects it. |
-| **Fuzzing** | cargo-fuzz with libFuzzer, differential against libzstd. Four targets: arbitrary bytes into every decoder, streaming with arbitrary piece sizes and dictionaries, libzstd's output with arbitrary parameters, and arbitrary data and parameters through the encoder. They run on every push and PR and nightly. Before the release they ran for 3 hours on 56 cores, under AddressSanitizer and with the portable fallbacks. |
+| **Fuzzing** | cargo-fuzz with libFuzzer, differential against libzstd. Five targets: arbitrary bytes into every decoder, streaming with arbitrary piece sizes and dictionaries, libzstd's output with arbitrary parameters, arbitrary data and parameters through the encoder, and through the dictionary trainer. They run on every push and PR and nightly. Before the release they ran for 3 hours on 56 cores, under AddressSanitizer and with the portable fallbacks. |
 | **SIMD and assembly paths** | The whole suite also runs with `--features portable`, which turns off the BMI2 and assembly paths, so the generic fallbacks are tested on every platform. Hot-path `unsafe` has debug assertions, which the CI-profile tests and the fuzzers run with. |
 | **Miri** | On x86-64 and big-endian s390x, over the portable code paths: a fast set on every push and PR, and every test weekly. |
 
