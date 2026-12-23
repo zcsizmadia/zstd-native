@@ -37,6 +37,14 @@ pub(crate) struct Features {
     /// [`set_seq_asm`] forced the asm sequence loop on: every block takes
     /// it, not only the dictionary blocks.
     pub seq_asm_all: bool,
+    /// The sequence loop that copies 32 bytes of a match up front: x86-64
+    /// with BMI2 on AMD, for the blocks with enough long matches (see
+    /// `block::use_wide_copy`), or for every block when forced with
+    /// [`set_wide_copy`]. Not enabled on Intel until measured there.
+    pub wide_copy: bool,
+    /// [`set_wide_copy`] forced that loop on: every block that doesn't
+    /// take the asm loop takes it.
+    pub wide_copy_all: bool,
 }
 
 impl Features {
@@ -62,12 +70,21 @@ impl Features {
                 _ => amd(),
             };
         let seq_asm_all = bmi2 && SEQ_ASM.load(Ordering::Relaxed) == ASM_ON;
+        let wide_copy = bmi2
+            && match WIDE_COPY.load(Ordering::Relaxed) {
+                ASM_ON => true,
+                ASM_OFF => false,
+                _ => amd(),
+            };
+        let wide_copy_all = bmi2 && WIDE_COPY.load(Ordering::Relaxed) == ASM_ON;
         Features {
             bmi2,
             huf_asm,
             huf_x1_short,
             seq_asm,
             seq_asm_all,
+            wide_copy,
+            wide_copy_all,
             amd: bmi2
                 && match AMD_LOOP.load(Ordering::Relaxed) {
                     ASM_ON => true,
@@ -180,6 +197,25 @@ pub fn set_seq_asm(mode: Option<bool>) {
         Some(false) => ASM_OFF,
     };
     SEQ_ASM.store(v, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// [`set_wide_copy`]'s choice: auto, on or off (as [`ASM`]).
+static WIDE_COPY: AtomicU8 = AtomicU8::new(ASM_AUTO);
+
+/// Forces the sequence loop with 32-byte match copies on (`Some(true)`:
+/// every block that doesn't take the asm loop, on any CPU with BMI2) or
+/// off (`Some(false)`), or back to the default (`None`: on AMD, for blocks
+/// with enough long matches). For tests and benchmarks; results are
+/// identical either way.
+#[doc(hidden)]
+pub fn set_wide_copy(mode: Option<bool>) {
+    let v = match mode {
+        None => ASM_AUTO,
+        Some(true) => ASM_ON,
+        Some(false) => ASM_OFF,
+    };
+    WIDE_COPY.store(v, Ordering::Relaxed);
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 

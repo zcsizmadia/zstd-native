@@ -254,13 +254,15 @@ fn asm_and_rust_sequence_loops_agree() {
             .into_iter()
             .map(|(_, d)| d[..d.len().min(1 << 20)].to_vec()),
     );
-    for asm in [false, true] {
+    // The asm loop, the Rust loop, and the Rust loop with 32-byte copies.
+    for (asm, wide) in [(false, false), (true, false), (false, true)] {
         zstd_native::__private::set_seq_asm(Some(asm));
+        zstd_native::__private::set_wide_copy(Some(wide));
         let before = zstd_native::__private::asm_seqs();
         for (i, data) in datasets.iter().enumerate() {
             for level in [1, 3, 9, 19] {
                 check(
-                    &format!("seq asm={asm} dataset {i} L{level}"),
+                    &format!("seq asm={asm} wide={wide} dataset {i} L{level}"),
                     data,
                     &c_compress(data, level),
                 );
@@ -275,6 +277,7 @@ fn asm_and_rust_sequence_loops_agree() {
         }
     }
     zstd_native::__private::set_seq_asm(None);
+    zstd_native::__private::set_wide_copy(None);
 }
 
 /// Four-stream double-symbol literals whose streams decode at different

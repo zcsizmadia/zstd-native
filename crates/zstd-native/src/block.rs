@@ -546,6 +546,38 @@ fn use_seq_asm(cpu: Features, out: &Output, prefix: usize, dict: &[u8]) -> bool 
             || (!dict.is_empty() && dict.len() + (out.pos - prefix) <= SEQ_ASM_HISTORY))
 }
 
+/// Sequences from which a block's match length table is worth counting in
+/// [`use_wide_copy`] (up to 512 cells).
+#[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+const WIDE_COPY_MIN_SEQS: usize = 256;
+
+/// Whether a block takes the sequence loop that copies 32 bytes of a match
+/// up front instead of 16 ([`sequences_bmi2_wide`]): every block when
+/// forced on ([`crate::cpu::set_wide_copy`]), else, where enabled (AMD),
+/// the blocks whose match length table gives lengths over 16 a probability
+/// of a sixth or more.
+///
+/// A length over 16 costs the 16-byte copy a branch that mispredicts often
+/// when both sides are common; when nearly every match is short, the wider
+/// copy only adds work. EPYC 7543, the wide loop for every block: files
+/// with over 17% long matches up to 5% faster (xml, osdb, samba, log
+/// data), those under 10% up to 6% slower (dickens, mr, x-ray, sao).
+#[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+#[inline]
+fn use_wide_copy(cpu: Features, t: &SeqTables, nb_seq: usize) -> bool {
+    if !cpu.wide_copy || cpu.wide_copy_all {
+        return cpu.wide_copy_all;
+    }
+    if nb_seq < WIDE_COPY_MIN_SEQS {
+        return false;
+    }
+    // A cell of the table is one state, and the states are about equally
+    // likely.
+    let cells = &t.cells[ML_KIND.region..ML_KIND.region + (1 << t.log[ML_KIND.index])];
+    let long: u32 = cells.iter().map(|c| u32::from(c.base > 16)).sum();
+    long as usize * 6 >= cells.len()
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn run_sequences(
@@ -566,6 +598,8 @@ fn run_sequences(
         return unsafe {
             if use_seq_asm(cpu, out, prefix, dict) {
                 sequences_bmi2_asm(t, rep, src, nb_seq, lits, out, prefix, dict)
+            } else if use_wide_copy(cpu, t, nb_seq) {
+                sequences_bmi2_wide(t, rep, src, nb_seq, lits, out, prefix, dict)
             } else if cpu.amd {
                 sequences_bmi2_amd(t, rep, src, nb_seq, lits, out, prefix, dict)
             } else {
@@ -591,7 +625,7 @@ fn sequences_bmi2(
     dict: &[u8],
 ) -> Result<()> {
     // `cpu.bmi2` includes SSSE3 (see `cpu::bmi2`): the shuffle copies.
-    sequences_body::<true, { copy::UNDER8_CALL }, false>(
+    sequences_body::<true, { copy::UNDER8_CALL }, false, false>(
         t, rep, src, nb_seq, lits, out, prefix, dict,
     )
 }
@@ -612,7 +646,27 @@ fn sequences_bmi2_amd(
     prefix: usize,
     dict: &[u8],
 ) -> Result<()> {
-    sequences_body::<true, { copy::UNDER8_INLINE }, false>(
+    sequences_body::<true, { copy::UNDER8_INLINE }, false, false>(
+        t, rep, src, nb_seq, lits, out, prefix, dict,
+    )
+}
+
+/// [`sequences_bmi2_amd`] with 32 bytes of a match copied up front, for
+/// blocks with enough long matches ([`use_wide_copy`]).
+#[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+#[target_feature(enable = "bmi1,bmi2,lzcnt,ssse3")]
+#[allow(clippy::too_many_arguments)]
+fn sequences_bmi2_wide(
+    t: &SeqTables,
+    rep: &mut [usize; 3],
+    src: &[u8],
+    nb_seq: usize,
+    lits: &Literals,
+    out: &mut Output,
+    prefix: usize,
+    dict: &[u8],
+) -> Result<()> {
+    sequences_body::<true, { copy::UNDER8_INLINE }, false, true>(
         t, rep, src, nb_seq, lits, out, prefix, dict,
     )
 }
@@ -632,7 +686,7 @@ fn sequences_bmi2_asm(
     prefix: usize,
     dict: &[u8],
 ) -> Result<()> {
-    sequences_body::<true, { copy::UNDER8_INLINE }, true>(
+    sequences_body::<true, { copy::UNDER8_INLINE }, true, false>(
         t, rep, src, nb_seq, lits, out, prefix, dict,
     )
 }
@@ -648,7 +702,7 @@ fn sequences_generic(
     prefix: usize,
     dict: &[u8],
 ) -> Result<()> {
-    sequences_body::<{ copy::SHUFFLE_BASELINE }, { copy::UNDER8_SCALAR }, false>(
+    sequences_body::<{ copy::SHUFFLE_BASELINE }, { copy::UNDER8_SCALAR }, false, false>(
         t, rep, src, nb_seq, lits, out, prefix, dict,
     )
 }
@@ -999,6 +1053,21 @@ mod copy {
         }
     }
 
+    /// [`wildcopy`] with 32 bytes copied before the first test of `len`.
+    #[inline(always)]
+    pub(super) unsafe fn wildcopy32(dst: *mut u8, src: *const u8, len: usize) {
+        // SAFETY: per the caller, as `wildcopy`: the first 32 bytes end at
+        // most 31 bytes past `len`. With `dst - src` under 32, the second
+        // load reads bytes the first store wrote.
+        unsafe {
+            copy16(dst, src);
+            copy16(dst.add(16), src.add(16));
+            if len > 32 {
+                wildcopy(dst.add(32), src.add(32), len - 32);
+            }
+        }
+    }
+
     /// Wildcopy for `8 <= dst - src < 16`: 8 bytes at a time.
     #[inline(always)]
     pub(super) unsafe fn wildcopy8(dst: *mut u8, src: *const u8, len: usize) {
@@ -1087,9 +1156,10 @@ mod copy {
     /// `offset`) bytes before it are written output. `SHUF` selects the
     /// shuffle copies for offsets under 16 ([`shuffle::short_copy`], and
     /// with `UNDER8` other than [`UNDER8_SCALAR`] those for offsets under
-    /// 8); the caller guarantees the CPU has their instructions.
+    /// 8); the caller guarantees the CPU has their instructions. `WIDE`
+    /// copies 32 bytes up front for offsets of 16 or more, instead of 16.
     #[inline(always)]
-    pub(super) unsafe fn match_copy<const SHUF: bool, const UNDER8: u8>(
+    pub(super) unsafe fn match_copy<const SHUF: bool, const UNDER8: u8, const WIDE: bool>(
         mop: *mut u8,
         offset: usize,
         match_len: usize,
@@ -1102,7 +1172,11 @@ mod copy {
             let mut mop = mop;
             let mut mp: *const u8 = mop.sub(offset);
             if offset >= 16 {
-                wildcopy(mop, mp, match_len);
+                if WIDE {
+                    wildcopy32(mop, mp, match_len);
+                } else {
+                    wildcopy(mop, mp, match_len);
+                }
             } else if !SHUF || UNDER8 == UNDER8_SCALAR {
                 if SHUF && match_len > SHUFFLE_MIN {
                     shuffle::short_copy(mop, mp, offset, match_len, 0);
@@ -1488,7 +1562,7 @@ mod copy {
 /// cursors (`op`, `lp`) and bounds are passed by name so the fast and the
 /// checked loop share it with everything in registers.
 macro_rules! exec_seq {
-    ($shuf:ident, $under8:expr; $seq:expr; $op:ident, $lp:ident; $base:ident, $cap:ident, $prefix_start:ident,
+    ($shuf:ident, $under8:expr, $wide:expr; $seq:expr; $op:ident, $lp:ident; $base:ident, $cap:ident, $prefix_start:ident,
      $oend_w:ident, $lit_start:ident, $lit_end:ident, $lit_total:expr, $prefix:ident,
      $dict:ident) => {{
         let seq = $seq;
@@ -1540,7 +1614,7 @@ macro_rules! exec_seq {
                 $op = op_end;
                 continue;
             }
-            copy::match_copy::<$shuf, { $under8 }>(mop, offset, match_len, in_prefix);
+            copy::match_copy::<$shuf, { $under8 }, { $wide }>(mop, offset, match_len, in_prefix);
             $op = op_end;
         }
     }};
@@ -1550,11 +1624,11 @@ macro_rules! exec_seq {
 /// (Decoding batches of sequences first and executing them after was
 /// measured 15% slower.) `SHUF` enables the byte-shuffle copy for long
 /// matches with offsets under 16, and `UNDER8` selects the copy for
-/// offsets under 8 ([`copy::match_copy`]); the caller guarantees SSSE3
+/// offsets under 8 and `WIDE` the 32-byte copy ([`copy::match_copy`]); the caller guarantees SSSE3
 /// (x86-64) or NEON (AArch64).
 #[inline(always)]
 #[allow(clippy::too_many_arguments, unsafe_code)]
-fn sequences_body<const SHUF: bool, const UNDER8: u8, const ASM: bool>(
+fn sequences_body<const SHUF: bool, const UNDER8: u8, const ASM: bool, const WIDE: bool>(
     t: &SeqTables,
     rep: &mut [usize; 3],
     src: &[u8],
@@ -1656,7 +1730,7 @@ fn sequences_body<const SHUF: bool, const UNDER8: u8, const ASM: bool>(
                     match_len: a.pend_match,
                     offset: reps[0],
                 };
-                exec_seq!(SHUF, UNDER8; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+                exec_seq!(SHUF, UNDER8, WIDE; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
             }
         }
         // The padding places the loop's code in 64-byte lines: 8 bytes
@@ -1667,7 +1741,7 @@ fn sequences_body<const SHUF: bool, const UNDER8: u8, const ASM: bool>(
         while n > 0 && fb.ip >= limit {
             n -= 1;
             let seq = decode_sequence(&mut fb, tp, &mut ll, &mut ml, &mut of, &mut reps, n == 0);
-            exec_seq!(SHUF, UNDER8; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+            exec_seq!(SHUF, UNDER8, WIDE; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
         }
         br = br.resume(fb);
     }
@@ -1675,7 +1749,7 @@ fn sequences_body<const SHUF: bool, const UNDER8: u8, const ASM: bool>(
     while n > 0 {
         n -= 1;
         let seq = decode_sequence(&mut br, tp, &mut ll, &mut ml, &mut of, &mut reps, n == 0);
-        exec_seq!(SHUF, UNDER8; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+        exec_seq!(SHUF, UNDER8, WIDE; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
     }
     *rep = reps;
     if !br.is_end() {
@@ -1779,7 +1853,7 @@ fn sequences_long_body<const SHUF: bool>(
             pf = prefetch_match(pf, &seq, prefix_start, dict_end);
             let exec = core::mem::replace(&mut ring[i % ADVANCED_SEQS], seq);
             i += 1;
-            exec_seq!(SHUF, copy::UNDER8_SCALAR; exec; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+            exec_seq!(SHUF, copy::UNDER8_SCALAR, false; exec; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
         }
         br = br.resume(fb);
     }
@@ -1796,7 +1870,7 @@ fn sequences_long_body<const SHUF: bool>(
         pf = prefetch_match(pf, &seq, prefix_start, dict_end);
         let exec = core::mem::replace(&mut ring[i % ADVANCED_SEQS], seq);
         i += 1;
-        exec_seq!(SHUF, copy::UNDER8_SCALAR; exec; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+        exec_seq!(SHUF, copy::UNDER8_SCALAR, false; exec; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
     }
     if !br.is_end() {
         return Err(Error::Corrupted);
@@ -1806,7 +1880,7 @@ fn sequences_long_body<const SHUF: bool>(
     while i < nb_seq {
         let exec = ring[i % ADVANCED_SEQS];
         i += 1;
-        exec_seq!(SHUF, copy::UNDER8_SCALAR; exec; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+        exec_seq!(SHUF, copy::UNDER8_SCALAR, false; exec; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
     }
     *rep = reps;
     // Last literals.
@@ -1960,7 +2034,7 @@ mod tests {
     /// exactly `WILDCOPY_OVERLENGTH` bytes of room after the match (then
     /// guard bytes that must stay untouched) and the source at the start
     /// of the buffer.
-    fn check_match_copy<const SHUF: bool, const UNDER8: u8>() {
+    fn check_match_copy<const SHUF: bool, const UNDER8: u8, const WIDE: bool>() {
         const GUARD: usize = 16;
         let lens: &[usize] = if cfg!(miri) {
             &[1, 3, 8, 9, 16, 17, 33]
@@ -1989,15 +2063,16 @@ mod tests {
                     // SAFETY: `start` written bytes precede the match and
                     // `len + WILDCOPY_OVERLENGTH` bytes follow it.
                     unsafe {
-                        copy::match_copy::<SHUF, UNDER8>(
+                        copy::match_copy::<SHUF, UNDER8, WIDE>(
                             buf.as_mut_ptr().add(start),
                             offset,
                             len,
                             start,
                         )
                     };
-                    let what =
-                        format!("lead {lead} offset {offset} len {len} shuffle {SHUF} {UNDER8}");
+                    let what = format!(
+                        "lead {lead} offset {offset} len {len} shuffle {SHUF} {UNDER8} wide {WIDE}"
+                    );
                     assert!(buf[..start + len] == want[..], "{what}");
                     assert!(
                         buf[total - GUARD..].iter().all(|&b| b == 0xA5),
@@ -2010,15 +2085,17 @@ mod tests {
 
     #[test]
     fn match_copy_scalar() {
-        check_match_copy::<false, { copy::UNDER8_SCALAR }>();
+        check_match_copy::<false, { copy::UNDER8_SCALAR }, false>();
+        check_match_copy::<false, { copy::UNDER8_SCALAR }, true>();
     }
 
     #[test]
     fn match_copy_shuffle() {
         if shuffle_ok() {
-            check_match_copy::<true, { copy::UNDER8_SCALAR }>();
-            check_match_copy::<true, { copy::UNDER8_INLINE }>();
-            check_match_copy::<true, { copy::UNDER8_CALL }>();
+            check_match_copy::<true, { copy::UNDER8_SCALAR }, false>();
+            check_match_copy::<true, { copy::UNDER8_INLINE }, false>();
+            check_match_copy::<true, { copy::UNDER8_INLINE }, true>();
+            check_match_copy::<true, { copy::UNDER8_CALL }, false>();
         }
     }
 
