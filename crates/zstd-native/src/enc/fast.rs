@@ -501,7 +501,8 @@ impl MatchState {
         ms
     }
 
-    fn empty(cparams: CParams) -> Self {
+    /// Without tables.
+    pub(crate) fn empty(cparams: CParams) -> Self {
         Self {
             window: Window::new(),
             loaded_dict_end: 0,

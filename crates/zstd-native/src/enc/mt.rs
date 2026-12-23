@@ -803,6 +803,12 @@ impl MtCtx {
                     None => g.ldm = Some(Box::new(LdmState::new(&cp, target))),
                 }
                 // (the copy of the round buffer grows as jobs use it)
+                // (a CDict's content isn't loaded, a prefix of any size is)
+                if let (Some(l), Some(cd)) = (g.ldm.as_deref_mut(), &cdict)
+                    && cd.prefix
+                {
+                    l.load_dictionary(cd);
+                }
                 s.cv.notify_all();
             }
             Some(Arc::clone(s))

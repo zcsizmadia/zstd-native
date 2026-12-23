@@ -139,26 +139,52 @@ impl Decompressor {
     /// Any [`Error`] for corrupt, truncated or unsupported input; `dst`
     /// then holds the data decoded before the error.
     pub fn decompress_append(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<()> {
-        self.append_max(src, dst, self.max_output)
+        self.append_max(src, dst, None, self.max_output)
+    }
+
+    /// Like [`decompress`](Self::decompress), with `prefix`, the data the
+    /// frames were compressed against, instead of the dictionary, for this
+    /// call only (libzstd's `ZSTD_DCtx_refPrefix`). The prefix isn't
+    /// copied. See [`Prefix`](crate::Prefix) for an example; one can be
+    /// passed here, but any slice will do.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Error`] for corrupt, truncated or unsupported input. Another
+    /// prefix than the one compressed against gives
+    /// [`Error::Corrupted`] or wrong data: only a
+    /// [checksum](crate::Compressor::set_checksum) tells for sure.
+    pub fn decompress_with_prefix(&mut self, src: &[u8], prefix: &[u8]) -> Result<Vec<u8>> {
+        let mut v = Vec::new();
+        let r = self.append_max(src, &mut v, Some(prefix), self.max_output);
+        // what was built for the dictionary may be gone
+        self.block.dict_changed();
+        r.map(|()| v)
     }
 
     /// [`decompress`](Self::decompress) with at most `max` bytes of output.
     fn decompress_max(&mut self, src: &[u8], max: usize) -> Result<Vec<u8>> {
         let mut v = Vec::new();
-        self.append_max(src, &mut v, max)?;
+        self.append_max(src, &mut v, None, max)?;
         Ok(v)
     }
 
     /// [`decompress_append`](Self::decompress_append) with at most `max`
-    /// bytes of output.
-    fn append_max(&mut self, src: &[u8], dst: &mut Vec<u8>, max: usize) -> Result<()> {
+    /// bytes of output, and with `prefix`, if any, instead of the dictionary.
+    fn append_max(
+        &mut self,
+        src: &[u8],
+        dst: &mut Vec<u8>,
+        prefix: Option<&[u8]>,
+        max: usize,
+    ) -> Result<()> {
         let limit = dst.len().saturating_add(max);
         let mut out = Output {
             ptr: dst.as_mut_ptr(),
             cap: dst.capacity(),
             pos: dst.len(),
         };
-        let res = self.decode_frames(src, &mut out, &mut Sink::Vec(&mut *dst, limit));
+        let res = self.decode_frames(src, prefix, &mut out, &mut Sink::Vec(&mut *dst, limit));
         // SAFETY: `out.pos` only advances over bytes the decoder wrote.
         #[allow(unsafe_code)]
         unsafe {
@@ -180,11 +206,17 @@ impl Decompressor {
             cap: dst.len(),
             pos: 0,
         };
-        self.decode_frames(src, &mut out, &mut Sink::Slice)?;
+        self.decode_frames(src, None, &mut out, &mut Sink::Slice)?;
         Ok(out.pos)
     }
 
-    fn decode_frames(&mut self, src: &[u8], out: &mut Output, sink: &mut Sink<'_>) -> Result<()> {
+    fn decode_frames(
+        &mut self,
+        src: &[u8],
+        raw: Option<&[u8]>,
+        out: &mut Output,
+        sink: &mut Sink<'_>,
+    ) -> Result<()> {
         let mut ip = 0;
         while src.len() - ip >= frame::STARTING_INPUT_LENGTH {
             let magic = frame::read_le32(src, ip);
@@ -199,7 +231,7 @@ impl Decompressor {
                 ip += 8 + size;
                 continue;
             }
-            ip += self.decode_frame(&src[ip..], out, sink)?;
+            ip += self.decode_frame(&src[ip..], raw, out, sink)?;
         }
         if ip != src.len() {
             return Err(Error::Truncated);
@@ -207,8 +239,15 @@ impl Decompressor {
         Ok(())
     }
 
-    /// Decodes one frame; returns the input bytes it used.
-    fn decode_frame(&mut self, src: &[u8], out: &mut Output, sink: &mut Sink<'_>) -> Result<usize> {
+    /// Decodes one frame, with the content `raw` instead of the dictionary
+    /// if given; returns the input bytes it used.
+    fn decode_frame(
+        &mut self,
+        src: &[u8],
+        raw: Option<&[u8]>,
+        out: &mut Output,
+        sink: &mut Sink<'_>,
+    ) -> Result<usize> {
         if src.len() < frame::FRAME_HEADER_SIZE_MIN + frame::BLOCK_HEADER_SIZE {
             return Err(Error::Truncated);
         }
@@ -217,7 +256,12 @@ impl Decompressor {
         if src.len() < ip + frame::BLOCK_HEADER_SIZE {
             return Err(Error::Truncated);
         }
-        let dict: &[u8] = match &self.dict {
+        let own = if raw.is_none() {
+            self.dict.as_ref()
+        } else {
+            None
+        };
+        let dict: &[u8] = match own {
             Some(d) => {
                 if fh.dict_id != 0 && fh.dict_id != d.id() {
                     return Err(Error::DictionaryMismatch);
@@ -230,18 +274,19 @@ impl Decompressor {
                     return Err(Error::DictionaryMismatch);
                 }
                 self.block.start_frame(None);
-                &[]
+                raw.unwrap_or_default()
             }
         };
-        let dict_ent = self.dict.as_ref().and_then(Dictionary::entropy);
+        let dict_ent = own.and_then(Dictionary::entropy);
         // libzstd's `ddictIsCold`: another dictionary than the last frame's
         // (one installed again stays warm, and so does a new one where the
         // last one was, just written; a frame without compressed blocks
         // uses it up too).
-        let end = self
-            .dict
-            .as_ref()
-            .map_or(0, |d| d.content().as_ptr_range().end as usize);
+        let end = if dict.is_empty() {
+            0
+        } else {
+            dict.as_ptr_range().end as usize
+        };
         self.block.dict_cold = end != 0 && end != core::mem::replace(&mut self.dict_end, end);
         let block_max = fh.block_size_max();
         let prefix = out.pos;

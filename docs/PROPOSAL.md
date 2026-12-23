@@ -176,7 +176,11 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    (`ZSTD_CCtx_loadDictionary`) and referenced (`ZSTD_CCtx_refCDict`)
    dictionaries, one-shot, reused and streaming; on par with libzstd's
    speed in first measurements. Not ported: dedicated dictionary search
-   (off by default), prefix dictionaries.
+   (off by default). Prefixes (#153, `ZSTD_CCtx_refPrefix`) are loaded
+   into the context's tables for one frame, one-shot, streaming and
+   multithreaded, with long distance matching. The API takes a shared
+   buffer (`Prefix`) rather than a lifetime: match states and worker
+   threads keep the content alive, so no new `unsafe` is needed.
    Long distance matching (#24, `enc/ldm.rs`): a port of `zstd_ldm.c`
    (gear rolling hash, XXH64-bucketed table, `ZSTD_ldm_generateSequences`
    with its window, `ZSTD_ldm_blockCompress`) and of the optimal parser's
@@ -230,8 +234,8 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    needs measurements on ARM hardware (#45).
 6. Follow libzstd after 1.6.0 (#42), first the frames its next release
    rejects (#150).
-7. Features: prefix dictionaries (#153). ~~Dictionary training~~ (done,
-   #154, `enc/train.rs`): FastCOVER, libzstd's default trainer, and
+7. Features: ~~prefix dictionaries~~ (done, #153, `prefix.rs`).
+   ~~Dictionary training~~ (done, #154, `enc/train.rs`): FastCOVER, libzstd's default trainer, and
    `ZDICT_finalizeDictionary`, with libzstd 1.6.0's dictionaries byte for
    byte. Part of the crate without a feature: it is small, and not linked
    into programs that don't call it. Not ported: plain COVER, the legacy
@@ -256,7 +260,7 @@ input picks its parameters with `arbitrary`:
 | `decode` | arbitrary bytes | never panics; the asm and Rust Huffman loops, the slice and the `Vec` APIs agree; whatever zstd-native accepts, libzstd accepts with the same output |
 | `stream_decode` | arbitrary bytes, input pieces, output sizes, a dictionary from arbitrary bytes (raw, trained, or trained and mutated), a window limit | as `decode` for `StreamDecoder` against `ZSTD_decompressStream`, plus the one-shot and `std::io::Read` decoders |
 | `decode_valid` | arbitrary data and parameters (level -7 to 22, checksum, content size, window log, long distance matching, dictionary, flush points) compressed by libzstd | every zstd-native decoding API returns the data exactly, with input and output pieces of arbitrary sizes |
-| `compress` | arbitrary data and parameters (level, window log, long distance matching, workers, job size, overlap, checksum, content size and dictionary ID flags, loaded or prepared dictionaries from arbitrary bytes), one-shot with a reused context or a streaming script of input pieces, flushes, frame ends and output sizes | byte-identical with libzstd for the same calls; both libraries decode it back |
+| `compress` | arbitrary data and parameters (level, window log, long distance matching, workers, job size, overlap, checksum, content size and dictionary ID flags, loaded or prepared dictionaries or a prefix from arbitrary bytes), one-shot with a reused context or a streaming script of input pieces, flushes, frame ends and output sizes | byte-identical with libzstd for the same calls; both libraries decode it back |
 | `train` | arbitrary samples and training parameters (dictionary, segment and dmer size, steps, counters, acceleration, split, level, ID), or content to finalize | the dictionary is libzstd's, or both fail; both libraries accept it |
 
 The Huffman `asm!` loops are forced on and off per input

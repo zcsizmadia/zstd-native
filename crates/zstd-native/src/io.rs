@@ -275,6 +275,35 @@ impl<W: Write> Encoder<W> {
         }
     }
 
+    /// Compresses against `prefix`, replacing any dictionary (see
+    /// [`Prefix`](crate::Prefix)). Must be called before the first write.
+    ///
+    /// ```
+    /// use std::io::{Read, Write};
+    /// use zstd_native::{Decoder, Dictionary, Encoder, Prefix};
+    ///
+    /// let old = Prefix::from(b"the first version of the text".to_vec());
+    /// let mut enc = Encoder::new(Vec::new(), 3);
+    /// enc.set_prefix(&old)?;
+    /// enc.write_all(b"the second version of the text")?;
+    /// let patch = enc.finish()?;
+    ///
+    /// let mut dec = Decoder::with_dictionary(&patch[..], Dictionary::from(old));
+    /// let mut new = Vec::new();
+    /// dec.read_to_end(&mut new)?;
+    /// assert_eq!(new, b"the second version of the text");
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write.
+    pub fn set_prefix(&mut self, prefix: &crate::Prefix) -> io::Result<()> {
+        self.enc
+            .set_prefix(prefix)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    }
+
     /// Declares the size of the data to be written (see
     /// [`StreamEncoder::set_pledged_src_size`]): the frame header then
     /// holds it. Must be called before the first write.
