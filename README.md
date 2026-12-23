@@ -31,10 +31,11 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
 - **Memory safety on untrusted input.** Decompressors parse hostile data.
   `unsafe` is limited to benchmarked hot loops (bit readers, Huffman and
   sequence decoding, match finders) and the x86-64 assembly, each with a
-  SAFETY argument, debug assertions and a safe fallback that the
-  `portable` feature selects. It's fuzzed against libzstd and checked
+  SAFETY argument and debug assertions. The `portable` feature selects
+  generic fallbacks without the assembly and BMI2 paths (they still use
+  some `unsafe`). It's fuzzed against libzstd and checked
   with Miri.
-- **As fast as libzstd, or faster, and the fastest Rust zstd.** One core
+- **As fast as libzstd 1.6.0, or faster.** zstd-native 0.2.1 on one core
   of an AMD EPYC 7543, geometric mean over the
   [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia),
   against the `zstd` crate's libzstd build (`-O3`, BMI2, asm Huffman
@@ -54,10 +55,13 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
   on every Silesia file and level. It decompresses 3-4% faster than
   libzstd 1.6.0 (and 1.6-1.8% faster than zstd-native 0.2.0): every file
   is 1.01x or more by the best run; by the median, only x-ray at level 1
-  (0.99x, a bimodal cell) is below 1.00x. Decoding small frames with one
-  dictionary is still slower at level 19
+  (0.99x, a bimodal cell) is below 1.00x. 0.2.2 decodes small frames
+  faster still: 4 KiB frames with a dictionary at 1.14-1.23x libzstd
+  1.6.0, and 1-32 KiB frames without one at 1.02-1.05x (see the
+  [changelog](CHANGELOG.md)). libzstd's development branch has a faster
+  decoder than 1.6.0, not compared yet
   ([#111](https://github.com/zcsizmadia/zstd-native/issues/111)).
-  structured-zstd 0.4.4, the fastest other pure-Rust zstd, decodes sao,
+  structured-zstd 0.4.4 (0.5.0 isn't measured yet) decodes sao,
   x-ray, nci, osdb, ooffice and mozilla at some levels up to 8% faster
   than zstd-native (level 3 geomean 0.998x); its compressed output
   differs from libzstd's. [ruzstd](https://crates.io/crates/ruzstd)
@@ -77,7 +81,7 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
     1.04-1.12x at levels 1-4 and 1.27-1.38x at level 19 (geomeans; no
     compression cell below 1.00x). Streaming decompression is 1.03-1.06x, and
     `read_to_end` 1.20-2.16x. Decoding 4 KiB frames with a dictionary is
-    0.93-1.01x warm (libzstd 1.6.0 is faster at level 19), 1.28-1.37x
+    0.93-1.01x warm (1.14-1.23x since 0.2.2), 1.28-1.37x
     right after switching dictionaries and 1.01-1.10x with a new
     decompressor against libzstd's reused one. Parsing a new dictionary
     for every frame is 0.93-1.02x.
@@ -180,9 +184,12 @@ let compressed = c.compress(&data)?;
 
 zstd-native's own mode trades byte identity for speed: a negative level
 compresses 2.2 to 4.8 times as fast as the same level in the default
-mode, with output 4 to 30% larger (so compare at equal ratio, as with a
-different level). The frames are valid zstd that any decoder reads, but
-they differ from libzstd's, and can change between zstd-native versions:
+mode, with output 4 to 30% larger, measured on the Silesia corpus (so
+compare at equal ratio, as with a different level). Other data can differ
+more: some repetitive integer data comes out several times larger
+([#65](https://github.com/zcsizmadia/zstd-native/issues/65)).
+The frames are valid zstd that any decoder reads, but they differ from libzstd's,
+and can change between zstd-native versions:
 
 ```rust
 let mut c = zstd_native::Compressor::new(-3);
@@ -213,8 +220,9 @@ flush pattern, and covers:
 
 It's tested on every dataset and size edge, and fuzzed with arbitrary
 parameters (see [How it's tested](#how-its-tested)). Not ported yet:
-prefix dictionaries (`ZSTD_CCtx_refPrefix`). Another libzstd release
-can change libzstd's output, which is why the version names the release
+prefix dictionaries (`ZSTD_CCtx_refPrefix`,
+[#153](https://github.com/zcsizmadia/zstd-native/issues/153)).
+Another libzstd release can change libzstd's output, which is why the version names the release
 it matches.
 
 ### Untrusted input
@@ -233,7 +241,7 @@ changes the limit.
 | Zstandard frames (RFC 8878): every block type, checksums, concatenated and skippable frames | yes | yes (byte-identical to libzstd) |
 | Levels -131072 to 22, every strategy (`fast` to `btultra2`), block splitters | - | yes |
 | Dictionaries: zstd format and raw content, prepared (`ZSTD_DDict` / `ZSTD_CDict`) | yes | yes |
-| Long distance matching | yes | yes |
+| Long distance matching | yes | yes, where libzstd turns it on by itself (no public setting yet, [#151](https://github.com/zcsizmadia/zstd-native/issues/151)) |
 | Multithreaded compression (`ZSTD_c_nbWorkers`) | - | yes |
 | Streaming: `std::io::Read` / `Write`, push API without `std` | yes | yes |
 | `no_std` + `alloc` | yes | yes |
@@ -250,7 +258,7 @@ The ports follow libzstd 1.6.0's sources, kept read-only in `third_party/zstd`.
 | **Differential decoding** | Everything libzstd produces at levels -5 to 22, with long distance matching, dictionaries, checksums and every block-size edge, must decode to identical bytes. That holds through every API: one-shot, streaming with 1-byte buffers, and `io::Read`. |
 | **Corruption** | Hundreds of thousands of mutated frames (bit flips, truncation, header damage), with debug assertions on. Each must return an error or the same output as libzstd, never panic, and never be accepted when libzstd rejects it. |
 | **Fuzzing** | cargo-fuzz with libFuzzer, differential against libzstd. Four targets: arbitrary bytes into every decoder, streaming with arbitrary piece sizes and dictionaries, libzstd's output with arbitrary parameters, and arbitrary data and parameters through the encoder. They run on every push and PR and nightly. Before the release they ran for 3 hours on 56 cores, under AddressSanitizer and with the portable fallbacks. |
-| **SIMD and assembly paths** | The whole suite also runs with `--features portable`, which turns off the BMI2 and assembly paths, so the safe fallbacks are tested on every platform. Hot-path `unsafe` has debug assertions, which the CI-profile tests and the fuzzers run with. |
+| **SIMD and assembly paths** | The whole suite also runs with `--features portable`, which turns off the BMI2 and assembly paths, so the generic fallbacks are tested on every platform. Hot-path `unsafe` has debug assertions, which the CI-profile tests and the fuzzers run with. |
 | **Miri** | On x86-64 and big-endian s390x, over the portable code paths: a fast set on every push and PR, and every test weekly. |
 
 **CI** (GitHub Actions, every PR):
@@ -287,7 +295,7 @@ Rust version (1.89) is raised only in minor releases. Git tags are
 git clone --recurse-submodules https://github.com/zcsizmadia/zstd-native
 cargo test --workspace --profile ci                               # all tests
 cargo test -p zstd-bench --profile ci --features zstd-native/portable # without the BMI2/asm paths
-cargo bench -p zstd-bench --bench decode                          # vs libzstd, structured-zstd, ruzstd
+cargo bench -p zstd-bench --bench decode                          # vs libzstd and other Rust crates
 cargo +nightly fuzz run decode                                    # in fuzz/
 ```
 

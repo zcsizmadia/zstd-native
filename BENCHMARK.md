@@ -4,6 +4,9 @@ zstd-native 0.2.1 (main `5f37c74`) against C libzstd 1.6.0 and
 [structured-zstd](https://crates.io/crates/structured-zstd) 0.4.4, the
 fastest other pure-Rust zstd crate. [ruzstd](https://crates.io/crates/ruzstd)
 decompresses 3-7x slower than zstd-native, so it isn't in the tables.
+0.2.2 decodes small frames and dictionary frames faster than these tables
+show (see the [changelog](CHANGELOG.md)); neither it nor structured-zstd
+0.5.0 has been measured here yet.
 Other levels and multithreading, measured against C only, are in
 [More levels and multithreading](#more-levels-and-multithreading); small
 frames, flushes, dictionaries and streaming decompression are in
@@ -623,7 +626,7 @@ Both gaps are closed by
 
 - **AArch64.** All hand-written assembly is x86-64; on ARM the Rust
   fallbacks run. CI tests them on Linux and macOS arm64, but speed hasn't
-  been measured ([#14](https://github.com/zcsizmadia/zstd-native/issues/14)).
+  been measured ([#45](https://github.com/zcsizmadia/zstd-native/issues/45)).
 - **Intel.** Changes were checked main-vs-branch on an i7-12800H laptop
   (never slower, often faster), but there's no full Intel table yet
   ([#47](https://github.com/zcsizmadia/zstd-native/issues/47)). The BMI2

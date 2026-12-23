@@ -27,8 +27,9 @@ version and published as a GitHub security advisory and a RustSec advisory.
 
 - **`unsafe` code:** limited to benchmarked hot loops and the x86-64
   assembly, each with a SAFETY comment and debug assertions. The `portable`
-  feature turns all of it off, so the safe fallbacks are tested on every
-  platform.
+  feature turns off the assembly and the BMI2 paths, so the generic
+  fallbacks are tested on every platform. The fallbacks still use `unsafe`
+  for raw-pointer reads, writes and copies; Miri runs over them.
 - **Fuzzing:** every push is fuzzed, differentially against C libzstd, with
   longer nightly runs.
 - **Tests:** the test suite compares decoding of mutated frames and encoder

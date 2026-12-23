@@ -22,7 +22,10 @@ algorithms and is never compiled into the library.
 
 ## Existing crates
 
-| Crate | Type | Decode speed vs libzstd (EPYC 7543, first measurements) |
+First measurements, from the start of the project (against libzstd 1.5.7);
+[BENCHMARK.md](../BENCHMARK.md) has the current ones.
+
+| Crate | Type | Decode speed vs libzstd (EPYC 7543) |
 |---|---|---|
 | `zstd` | Bindings to C libzstd | the reference |
 | `structured-zstd` | Pure Rust | ~0.9x |
@@ -36,12 +39,17 @@ crates/zstd-native/   the library (no_std + alloc; `std` for CPU detection)
   src/fse.rs          FSE: normalized counts, Huffman-weight decoding,
                       sequence tables (one combined LL/OF/ML table)
   src/huf.rs          Huffman: X1 and X2 tables, 4-stream fast loops
+  src/huf_asm.rs      x86-64 asm! Huffman loops
   src/block.rs        literals, sequences header, fused decode+execute loop
+  src/seq_asm.rs      x86-64 asm! sequence loop (dictionary frames, AMD)
   src/frame.rs        frame headers
   src/dict.rs         zstd-format and raw content dictionaries
   src/enc/           the encoder (enc/mod.rs lists its modules;
                       enc/cdict.rs: compression dictionaries)
   src/decoder.rs      Decompressor, one-shot API (Vec / slice)
+  src/stream.rs       StreamDecoder, push-style streaming
+  src/io.rs           Decoder and Encoder over std::io
+  src/error.rs        Error
   src/xxhash.rs       XXH64 content checksum
   src/cpu.rs          run-time CPU feature detection
 crates/zstd-bench/    criterion benchmarks, differential and corruption
@@ -52,7 +60,7 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
 ## Implementation notes (decoder)
 
 - **Output** goes through raw pointers so one code path serves a `Vec`'s
-  spare capacity, a caller's slice and (later) the streaming window. The
+  spare capacity, a caller's slice and the streaming window. The
   fast path copies in 16-byte chunks that overrun by up to 32 bytes, so it
   runs only while the output has that room; the last sequences of a
   buffer take an exact path, as in libzstd. `decompress()` reserves
@@ -98,9 +106,10 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
   derived from the X1 table (cell `i` = X1 at `i`, plus X1 at
   `(i << n1) & 2047` when that code fits), built from one template per code
   length. Fast loops decode 5 lookups per stream per iteration with no
-  bounds checks (iteration count computed up front); stream tails always
-  use X1, and every stream must be consumed exactly, so X1 and X2 accept
-  exactly the same inputs. (libzstd's fast path skips that end check.)
+  bounds checks (iteration count computed up front); stream tails use the
+  X2 table when it's built, else X1, and every stream must be consumed
+  exactly, so X1 and X2 accept exactly the same inputs. (The fast path of libzstd up to 1.6.0 skips
+  that end check.)
 - **CPU features**: hot loops are compiled generic and with BMI2
   (`#[target_feature]`), picked at run time; `portable` forces generic.
 - **Small inputs** (per-frame setup; `examples/small_frames.rs`,
@@ -130,15 +139,15 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
 
 ## Roadmap
 
-1. ~~Decoder speed to >= 1.0x libzstd everywhere~~ (done: Silesia
-   geometric means 1.05x at L1, 1.08x at L3, 1.09x at L9 and L19 on the
-   EPYC host, every file and level above 1.0x except nci L19 at 0.98x).
-   Remaining: nci L19; the per-block table builds (`fse::build_seq_table`
-   and `spread`, `HufTable::read`: ~8% of cycles vs libzstd's ~6%).
+1. Decoder speed at or above libzstd's. Against 1.6.0, whose decoder is
+   7-11% faster than 1.5.7's: Silesia geometric means 1.03-1.04x at levels
+   1-19 (0.2.1, BENCHMARK.md). Next (#111): libzstd's development branch
+   has a rewritten, faster sequence decoder (meta/zstd#5155); measure
+   against it, and catch up where it's ahead.
 2. ~~Streaming decoder~~ (done: `stream.rs`, `io.rs`; window buffer of
    window + 2 blocks + 64 with the old segment as history after a wrap;
-   0.98-1.21x libzstd's streaming decoder). Next: write into the
-   caller's buffer directly when it can hold the frame.
+   0.98-1.21x libzstd's streaming decoder in first measurements), and
+   straight into the caller's buffer when it can hold the frame (#12).
 3. Encoder, byte-identical with libzstd per level (the oracle for tests;
    it makes speed the only variable). Done: fast (levels 1-2 and
    negative; `enc/`, issue #6) and dfast (levels 3-4, #7), 0.90-0.96x
@@ -177,12 +186,16 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    table; byte-identical with libzstd, also forced on at every level
    (a hidden test hook). Not ported: the public LDM parameters
    (`ZSTD_c_enableLongDistanceMatching`, `ZSTD_c_ldm*`).
-   Speed (#17, #50, see BENCHMARK.md): at or above libzstd at every
-   level on one core of the EPYC host (Silesia geomean 1.04-1.05x at
-   levels 1-4, 1.01-1.16x at 5-15 against every C build, 1.30x at 19).
-   Remaining: the zstd C sources in 16 KB frames at levels 2 and 4
-   (0.97-0.98x; per-block table builds, the greedy parser); code
-   placement noise of ±1.5% in the encoder's hot loops.
+   Compression parameters (#118): libzstd's strategy, logs, minimum
+   match, target length and literal compression mode, byte-identical with
+   it at the same values.
+   zstd-native's own mode (#65, `set_libzstd_identical(false)`): faster
+   choices for the `fast` strategy at negative levels; valid zstd, but not
+   libzstd's bytes. At levels 1-19 no change tried beat the existing
+   levels at equal ratio (#118).
+   Speed (#17, #50, see BENCHMARK.md): faster than libzstd 1.6.0 at every
+   level measured on one core of the EPYC host (Silesia geomean 1.06-1.07x
+   at levels 1-4, 1.09-1.26x at 5-15 against every C build, 1.41x at 19).
 4. ~~Multithreaded compression~~ (done, #23, `enc/mt.rs`, with `std`): a
    port of `zstdmt_compress.c` and of how `ZSTD_compressStream2` drives it
    (`nbWorkers >= 1`; still single-threaded for known sizes up to 512
@@ -202,8 +215,8 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    size and overlap log: one-shot (`ZSTD_compress2`) and streaming,
    every strategy, flushes, pledged sizes, dictionaries, LDM. Speed
    (#29): at or above libzstd with 1-16 workers at levels 1-19 on the
-   EPYC host (1.03-1.26x with 16 workers). The job input is placed 2 KiB
-   from the caller's input mod 4 KiB, which avoids glibc's 4K-aliasing
+   EPYC host (1.11-1.52x libzstd 1.6.0 with 16 workers). The job input is
+   placed 2 KiB from the caller's input mod 4 KiB, which avoids glibc's 4K-aliasing
    `memcpy` path. With 8+ workers the job table is twice libzstd's (up to
    256 MiB of job input). Not ported: `ZSTD_c_rsyncable`.
    The frame parameters `ZSTD_c_checksumFlag`, `ZSTD_c_contentSizeFlag` and
@@ -213,7 +226,13 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    the input as it takes it and writes the checksum after the last job.
 5. ~~Fuzzing~~ (done, #13: cargo-fuzz targets differential against
    libzstd, see [Fuzzing](#fuzzing)), Miri, CI matrix (x86-64/AArch64,
-   Linux/Windows/macOS, 32-bit), AArch64 tuning.
+   Linux/Windows/macOS, 32-bit; done). AArch64 tuning is open (#63); it
+   needs measurements on ARM hardware (#45).
+6. Follow libzstd after 1.6.0 (#42), first the frames its next release
+   rejects (#150).
+7. Features: public long distance matching and job settings (#151), an
+   output size limit (#152), prefix dictionaries (#153), dictionary
+   training (#154), frame inspection (#155).
 
 ## Benchmarks
 
