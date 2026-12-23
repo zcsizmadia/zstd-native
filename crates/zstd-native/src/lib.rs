@@ -136,6 +136,7 @@ mod fse;
 pub(crate) mod huf;
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
 mod huf_asm;
+mod inspect;
 #[cfg(feature = "std")]
 mod io;
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
@@ -154,6 +155,7 @@ pub use enc::{
 };
 pub use error::Error;
 pub use frame::FrameHeader;
+pub use inspect::{SkippableFrame, decompress_bound, decompressed_size, frame_compressed_size};
 #[cfg(feature = "std")]
 pub use io::{Decoder, Encoder};
 pub use stream::{Progress, StreamDecoder};

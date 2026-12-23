@@ -17,6 +17,20 @@ fuzz_target!(|data: &[u8]| {
     // Header parsing never panics.
     let _ = zstd_native::content_size(data);
     let _ = zstd_native::FrameHeader::parse(data);
+    let first = zstd_native::frame_compressed_size(data);
+    let bound = zstd_native::decompress_bound(data);
+    let total = zstd_native::decompressed_size(data);
+    // The sizes are libzstd's (which gives some for frames zstd-native
+    // rejects).
+    if let Ok(n) = first {
+        assert_eq!(zstd::zstd_safe::find_frame_compressed_size(data), Ok(n));
+    }
+    if let Ok(n) = bound {
+        assert_eq!(zstd::zstd_safe::decompress_bound(data), Ok(n));
+    }
+    if let Ok(n) = total {
+        assert_eq!(zstd::zstd_safe::find_decompressed_size(data).ok(), Some(n));
+    }
 
     BUF.with(|buf| {
         let mut buf = buf.borrow_mut();
@@ -48,6 +62,12 @@ fuzz_target!(|data: &[u8]| {
 
         // The growing-vector API agrees with the slice API.
         if let Some(a_out) = &a_out {
+            let n = a_out.len() as u64;
+            assert!(bound.is_ok_and(|b| b >= n), "{bound:?} for {n} bytes");
+            assert!(
+                total.is_ok_and(|t| t.is_none_or(|t| t == n)),
+                "{total:?} for {n} bytes"
+            );
             let v = dec
                 .decompress(data)
                 .expect("decompress() after decompress_to_slice() ok");
