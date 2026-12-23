@@ -748,6 +748,14 @@ impl SeqTables {
                     return Err(Error::Corrupted);
                 }
                 self.build(kind, &norm, max_sym + 1, log, cpu);
+                // A table needs two symbols or more (RFC 8878, 4.1.1).
+                // libzstd rejects one symbol after 1.6.0 (meta/zstd#5097).
+                // Dictionaries keep 1.6.0's rule: the encoder must take the
+                // ones libzstd takes. Checked after the build: before it,
+                // 1 KiB frames decode 0.7% slower (EPYC 7543).
+                if norm[max_sym] == 1 << log {
+                    return Err(Error::Corrupted);
+                }
                 Ok(used)
             }
             // Repeat: the region still holds the previous table.

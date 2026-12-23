@@ -9,6 +9,18 @@ section.
 
 ## [Unreleased]
 
+### Changed
+- **Stricter decoding of invalid frames** (#150): these are rejected as
+  `Corrupted`, as libzstd will after 1.6.0. No libzstd compressor writes
+  them.
+  - A sequence table description with a single symbol (meta/zstd#5097).
+  - One-shot: an RLE block in a frame with a window of 0
+    (meta/zstd#5102); the streaming decoder already rejected it.
+  - `FrameHeader::parse` and `content_size`: the reserved content sizes
+    2^64-2 and 2^64-1 (meta/zstd#5114); decoding already failed.
+
+  Dictionaries are accepted as before.
+
 ## [0.2.2+zstd.1.6.0]
 
 Faster decompression, with no API change. Frames with a dictionary and

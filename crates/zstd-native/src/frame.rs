@@ -37,8 +37,9 @@ impl FrameHeader {
     ///
     /// [`Error::UnknownFrame`] if `src` doesn't start with a zstd frame
     /// (skippable frames included), [`Error::Truncated`] if the header is
-    /// incomplete, and [`Error::UnsupportedFrameParameter`] /
-    /// [`Error::WindowTooLarge`] for invalid headers.
+    /// incomplete, and [`Error::UnsupportedFrameParameter`],
+    /// [`Error::WindowTooLarge`] or [`Error::Corrupted`] (a reserved
+    /// content size) for invalid headers.
     pub fn parse(src: &[u8]) -> Result<FrameHeader> {
         if src.len() < 4 {
             return Err(Error::Truncated);
@@ -88,7 +89,13 @@ impl FrameHeader {
             0 => single.then(|| u64::from(src[pos])),
             1 => Some(le(pos, 2) + 256),
             2 => Some(le(pos, 4)),
-            _ => Some(le(pos, 8)),
+            // 2^64-2 and 2^64-1 are reserved (format spec 0.4.7): libzstd
+            // uses them for "error" and "unknown", and rejects them after
+            // 1.6.0 (meta/zstd#5114).
+            _ => match le(pos, 8) {
+                cs if cs >= u64::MAX - 1 => return Err(Error::Corrupted),
+                cs => Some(cs),
+            },
         };
         if single {
             window_size = content_size.unwrap_or(0);

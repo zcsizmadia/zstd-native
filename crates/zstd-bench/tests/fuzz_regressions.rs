@@ -106,6 +106,16 @@ fn native_one_shot(src: &[u8], dict: Option<&[u8]>) -> Result<Vec<u8>, String> {
 /// and its one-shot decoder with libzstd's (`ZSTD_decompressFrame`).
 /// zstd-native may be stricter, never more lenient.
 fn check(src: &[u8], stream_ok: bool, one_shot_ok: bool) {
+    check_apis(src, stream_ok, one_shot_ok, one_shot_ok);
+}
+
+/// As [`check`], for a frame that zstd-native rejects in every API and
+/// libzstd 1.6.0 only in its streaming stages.
+fn check_stricter(src: &[u8], stream_ok: bool, one_shot_ok: bool) {
+    check_apis(src, stream_ok, one_shot_ok, true);
+}
+
+fn check_apis(src: &[u8], stream_ok: bool, one_shot_ok: bool, c_one_shot_ok: bool) {
     for dict in [None, Some(&[255u8][..]), Some(&b"0123456789abcdef"[..])] {
         let what = |api: &str| format!("{api}, dictionary {dict:?}, frame {src:02x?}");
         // libzstd, byte by byte (the streaming stages) and whole (the
@@ -121,7 +131,7 @@ fn check(src: &[u8], stream_ok: bool, one_shot_ok: bool) {
         );
         assert_eq!(
             c_one.is_ok(),
-            one_shot_ok,
+            c_one_shot_ok,
             "{}: {c_one:?}",
             what("libzstd one-shot")
         );
@@ -158,31 +168,32 @@ fn frame(header: &[u8], blocks: &[u8]) -> Vec<u8> {
 /// window and so a largest block (`blockSizeMax`) of 0. libzstd's streaming
 /// stages reject any block whose compressed size exceeds that, and an RLE
 /// block's compressed size is 1 even when it regenerates 0 bytes
-/// (`ZSTD_decompressContinue`, zstd_decompress.c:1315). The one-shot
-/// decoder has no such check.
+/// (`ZSTD_decompressContinue`, zstd_decompress.c:1315). libzstd's one-shot
+/// decoder checks it only after 1.6.0 (meta/zstd#5102); zstd-native rejects
+/// it in every API.
 #[test]
 fn empty_rle_block_in_empty_single_segment_frame() {
     // Single segment, 1-byte content size 0; RLE of 0 bytes (not last),
     // then an empty raw last block: the fuzz input.
-    check(
+    check_stricter(
         &frame(&[0x20, 0x00], &[0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]),
         false,
-        true,
+        false,
     );
     // The RLE block of 0 bytes as the last block.
-    check(
+    check_stricter(
         &frame(&[0x20, 0x00], &[0x03, 0x00, 0x00, 0x5a]),
         false,
-        true,
+        false,
     );
     // With a checksum (of no bytes: XXH64("") = 0xef46db3751d8e999).
-    check(
+    check_stricter(
         &frame(
             &[0x24, 0x00],
             &[0x03, 0x00, 0x00, 0x5a, 0x99, 0xe9, 0xd8, 0x51],
         ),
         false,
-        true,
+        false,
     );
     // An empty raw block is fine everywhere.
     check(&frame(&[0x20, 0x00], &[0x01, 0x00, 0x00]), true, true);
@@ -405,5 +416,173 @@ fn raw_rle_block_larger_than_block_size_max() {
                 }
             }
         }
+    }
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    let digits: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    digits
+        .chunks(2)
+        .map(|d| u8::from_str_radix(std::str::from_utf8(d).unwrap(), 16).unwrap())
+        .collect()
+}
+
+/// Every zstd-native API on `src`, without a dictionary.
+fn native_all(src: &[u8]) -> Vec<Result<Vec<u8>, String>> {
+    let mut all = vec![native_one_shot(src, None), native_read(src, None)];
+    all.extend([1, 2, src.len()].map(|piece| native_stream(src, None, piece)));
+    all
+}
+
+/// The example frames of upstream's `doc/decompressor_permissive.md`
+/// (meta/zstd `dev` at 81d77af): invalid frames that libzstd accepts up to
+/// some release. zstd-native rejects them in every API (#150).
+#[test]
+fn permissive_decoder_examples_are_rejected() {
+    for (what, src) in [
+        (
+            "sequence table description past its input (meta/zstd#5201)",
+            "28b5 2ffd 0000 2000 0061 6263 6475 0000 0001 9480 4444 4444 4444 4400 152a",
+        ),
+        (
+            "weight table description past its input (meta/zstd#5201)",
+            "28b5 2ffd 0000 7d00 0012 c002 0911 3004 3801 27f0 02d6 0300",
+        ),
+        (
+            "content size 2^64-1 (meta/zstd#5114)",
+            "28b5 2ffd c000 ffff ffff ffff ffff 1900 0041 4243",
+        ),
+        (
+            "content size 2^64-2 (meta/zstd#5114)",
+            "28b5 2ffd c000 feff ffff ffff ffff 1900 0041 4243",
+        ),
+        (
+            "sequence table with one symbol (meta/zstd#5097)",
+            "28b5 2ffd 0000 2000 0061 6263 6445 0000 0001 94f0 0302 0080",
+        ),
+        (
+            "RLE block with a window of 0 (meta/zstd#5102)",
+            "28b5 2ffd 2000 0300 0061",
+        ),
+        (
+            "Huffman stream not exactly consumed (meta/zstd#5103)",
+            "28b5 2ffd 0000 bd01 0006 d40c 8121 0a00 0b00 0b00 ffff ffff ffff ffff ff01 \
+             ffff ffff ffff ffff ffff 01ff ffff ffff ffff ffff ff01 ffff ffff ffff ffff ffff 0100",
+        ),
+        (
+            "truncated Huffman state",
+            "28b5 2ffd 0000 5500 0072 8001 0420 7e1f 02aa 00",
+        ),
+        ("offset 0", "28b5 2ffd 0000 4500 0008 0002 002f 430b ae"),
+    ] {
+        for r in native_all(&hex(src)) {
+            assert!(r.is_err(), "{what}: {r:?}");
+        }
+    }
+}
+
+/// Examples from the same document that zstd-native still accepts, like
+/// libzstd 1.6.0 and with its output (#150). libzstd's compressor could
+/// write 12-bit Huffman codes up to 1.6.0, so those (and the weight 12 they
+/// need) stay valid until zstd-native follows the next release. The limit
+/// on the symbols a weight table may name comes with them: a weight above
+/// 12 that is used is rejected already.
+#[test]
+fn permissive_decoder_examples_still_accepted() {
+    for (what, src) in [
+        (
+            "12-bit Huffman codes (meta/zstd#5104)",
+            "28b5 2ffd 0000 6500 0042 0002 8bcb a987 6543 211f 00",
+        ),
+        (
+            "Huffman weight table naming symbol 12 (meta/zstd#5206)",
+            "28b5 2ffd 0000 6d00 0042 4002 0610 f0fb 0142 0400 1000",
+        ),
+        (
+            "Huffman weight table naming symbol 20 (meta/zstd#5206)",
+            "28b5 2ffd 0000 6d00 0042 4002 0610 f0fb 5f42 0400 1000",
+        ),
+    ] {
+        let src = hex(src);
+        let c = c_one_shot(&src, None).expect(what);
+        for r in native_all(&src) {
+            assert_eq!(r.as_ref(), Ok(&c), "{what}");
+        }
+    }
+}
+
+/// The reserved content sizes are rejected when the header is parsed
+/// (meta/zstd#5114); the largest valid one isn't.
+#[test]
+fn reserved_content_sizes() {
+    let header = |cs: u64| frame(&[0xc0, 0x00], &cs.to_le_bytes());
+    for cs in [u64::MAX, u64::MAX - 1] {
+        let corrupted = zstd_native::Error::Corrupted;
+        assert_eq!(zstd_native::content_size(&header(cs)), Err(corrupted));
+        assert_eq!(
+            zstd_native::FrameHeader::parse(&header(cs)).err(),
+            Some(corrupted)
+        );
+    }
+    let cs = u64::MAX - 2;
+    assert_eq!(zstd_native::content_size(&header(cs)), Ok(Some(cs)));
+}
+
+/// Upstream's golden frames (`tests/golden-decompression*` of zstd 1.6.0):
+/// the valid ones decode like libzstd, the invalid ones fail, in every API.
+#[test]
+fn golden_frames() {
+    let tests =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/zstd/tests");
+    let frames = |dir: &str| -> Vec<(String, Vec<u8>)> {
+        let dir = tests.join(dir);
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{}: {e} (git submodule update --init)", dir.display()));
+        let v: Vec<_> = entries
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "zst"))
+            .map(|p| (p.display().to_string(), std::fs::read(&p).unwrap()))
+            .collect();
+        assert!(!v.is_empty(), "no frames in {}", dir.display());
+        v
+    };
+    for (name, src) in frames("golden-decompression") {
+        let c = c_one_shot(&src, None).expect(&name);
+        for r in native_all(&src) {
+            assert!(r.as_ref() == Ok(&c), "{name}: {:?}", r.map(|v| v.len()));
+        }
+    }
+    for (name, src) in frames("golden-decompression-errors") {
+        assert!(c_one_shot(&src, None).is_err(), "{name}");
+        for r in native_all(&src) {
+            assert!(r.is_err(), "{name}: {:?}", r.map(|v| v.len()));
+        }
+    }
+}
+
+/// Frames with single-symbol sequence tables are rejected, but dictionaries
+/// with them still load and compress to libzstd 1.6.0's bytes: they change
+/// when zstd-native follows the next libzstd release (#150).
+#[test]
+fn dictionary_with_single_symbol_tables() {
+    let dict = [
+        &hex("37a4 30ec 2a00 0000")[..],       // magic, ID 42
+        &hex("8010"),                          // Huffman: symbols 0 and 1, 1 bit each
+        &hex("f003 f003 f003"),                // OF, ML, LL: only symbol 0
+        &hex("0100 0000 0400 0000 0800 0000"), // repeat offsets
+        b"The dictionary's content, matched by the frame below.",
+    ]
+    .concat();
+    let data = b"The dictionary's content, matched by the frame below. And more.".repeat(3);
+    for level in [1, 3, 9, 19] {
+        let c = zstd::bulk::Compressor::with_dictionary(level, &dict)
+            .and_then(|mut c| c.compress(&data))
+            .expect("libzstd 1.6.0 takes the dictionary");
+        let n = zstd_native::Compressor::with_dictionary(level, &dict)
+            .and_then(|mut n| n.compress(&data))
+            .expect("zstd-native takes the dictionary");
+        assert!(n == c, "level {level}: output differs from libzstd's");
+        assert_eq!(native_one_shot(&c, Some(&dict)).as_ref(), Ok(&data));
+        assert_eq!(native_stream(&c, Some(&dict), 1).as_ref(), Ok(&data));
     }
 }
