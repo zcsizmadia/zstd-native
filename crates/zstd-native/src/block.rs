@@ -1562,7 +1562,7 @@ mod copy {
 /// cursors (`op`, `lp`) and bounds are passed by name so the fast and the
 /// checked loop share it with everything in registers.
 macro_rules! exec_seq {
-    ($shuf:ident, $under8:expr, $wide:expr; $seq:expr; $op:ident, $lp:ident; $base:ident, $cap:ident, $prefix_start:ident,
+    ($shuf:ident, $under8:expr, $wide:expr, $dict_frame:expr; $seq:expr; $op:ident, $lp:ident; $base:ident, $cap:ident, $prefix_start:ident,
      $oend_w:ident, $lit_start:ident, $lit_end:ident, $lit_total:expr, $prefix:ident,
      $dict:ident) => {{
         let seq = $seq;
@@ -1597,7 +1597,7 @@ macro_rules! exec_seq {
         // output, so every wildcopy write is in bounds; the literals have
         // WILDCOPY_OVERLENGTH readable bytes past their end (see
         // `decode_literals`); match sources are checked to lie in the
-        // dictionary (`dict_match`) or in already written output.
+        // dictionary (here or in `dict_match`) or in already written output.
         unsafe {
             copy::copy16($op, $lp);
             if seq.lit_len > 16 {
@@ -1609,6 +1609,29 @@ macro_rules! exec_seq {
             let match_len = seq.match_len;
             let offset = seq.offset;
             let in_prefix = mop as usize - $prefix_start as usize;
+            // In small frames with a dictionary (`$dict_frame`), whether a
+            // match starts in the dictionary or in the output is close to
+            // random: no branch on it, as in the asm loop (`seq_asm`), which
+            // leaves the last sequences of a block to this one (many of a
+            // 256-byte frame's). `back1` is how far before the dictionary's
+            // end it starts, minus 1; for a match in the output that wraps,
+            // far over any match length. So the copy, which reads up to 31
+            // bytes past the match, stays in the dictionary.
+            if $dict_frame && offset >= 16 {
+                let back1 = offset.wrapping_sub(in_prefix).wrapping_sub(1);
+                if offset <= in_prefix + $dict.len() && back1 >= match_len + 31 {
+                    let in_dict = $dict
+                        .as_ptr_range()
+                        .end
+                        .wrapping_sub(offset.wrapping_sub(in_prefix));
+                    let in_output = mop.cast_const().wrapping_sub(offset);
+                    let mp =
+                        core::hint::select_unpredictable(offset > in_prefix, in_dict, in_output);
+                    copy::wildcopy32(mop, mp, match_len);
+                    $op = op_end;
+                    continue;
+                }
+            }
             if offset > in_prefix {
                 dict_match(mop, offset, in_prefix, match_len, $prefix_start, $dict)?;
                 $op = op_end;
@@ -1625,7 +1648,8 @@ macro_rules! exec_seq {
 /// measured 15% slower.) `SHUF` enables the byte-shuffle copy for long
 /// matches with offsets under 16, and `UNDER8` selects the copy for
 /// offsets under 8 and `WIDE` the 32-byte copy ([`copy::match_copy`]); the caller guarantees SSSE3
-/// (x86-64) or NEON (AArch64).
+/// (x86-64) or NEON (AArch64). `ASM` runs the asm loop first, and copies
+/// matches from the dictionary without a branch (it's for frames with one).
 #[inline(always)]
 #[allow(clippy::too_many_arguments, unsafe_code)]
 fn sequences_body<const SHUF: bool, const UNDER8: u8, const ASM: bool, const WIDE: bool>(
@@ -1730,7 +1754,7 @@ fn sequences_body<const SHUF: bool, const UNDER8: u8, const ASM: bool, const WID
                     match_len: a.pend_match,
                     offset: reps[0],
                 };
-                exec_seq!(SHUF, UNDER8, WIDE; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+                exec_seq!(SHUF, UNDER8, WIDE, ASM; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
             }
         }
         // The padding places the loop's code in 64-byte lines: 8 bytes
@@ -1741,7 +1765,7 @@ fn sequences_body<const SHUF: bool, const UNDER8: u8, const ASM: bool, const WID
         while n > 0 && fb.ip >= limit {
             n -= 1;
             let seq = decode_sequence(&mut fb, tp, &mut ll, &mut ml, &mut of, &mut reps, n == 0);
-            exec_seq!(SHUF, UNDER8, WIDE; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+            exec_seq!(SHUF, UNDER8, WIDE, ASM; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
         }
         br = br.resume(fb);
     }
@@ -1749,7 +1773,7 @@ fn sequences_body<const SHUF: bool, const UNDER8: u8, const ASM: bool, const WID
     while n > 0 {
         n -= 1;
         let seq = decode_sequence(&mut br, tp, &mut ll, &mut ml, &mut of, &mut reps, n == 0);
-        exec_seq!(SHUF, UNDER8, WIDE; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+        exec_seq!(SHUF, UNDER8, WIDE, ASM; seq; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
     }
     *rep = reps;
     if !br.is_end() {
@@ -1853,7 +1877,7 @@ fn sequences_long_body<const SHUF: bool>(
             pf = prefetch_match(pf, &seq, prefix_start, dict_end);
             let exec = core::mem::replace(&mut ring[i % ADVANCED_SEQS], seq);
             i += 1;
-            exec_seq!(SHUF, copy::UNDER8_SCALAR, false; exec; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+            exec_seq!(SHUF, copy::UNDER8_SCALAR, false, false; exec; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
         }
         br = br.resume(fb);
     }
@@ -1870,7 +1894,7 @@ fn sequences_long_body<const SHUF: bool>(
         pf = prefetch_match(pf, &seq, prefix_start, dict_end);
         let exec = core::mem::replace(&mut ring[i % ADVANCED_SEQS], seq);
         i += 1;
-        exec_seq!(SHUF, copy::UNDER8_SCALAR, false; exec; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+        exec_seq!(SHUF, copy::UNDER8_SCALAR, false, false; exec; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
     }
     if !br.is_end() {
         return Err(Error::Corrupted);
@@ -1880,7 +1904,7 @@ fn sequences_long_body<const SHUF: bool>(
     while i < nb_seq {
         let exec = ring[i % ADVANCED_SEQS];
         i += 1;
-        exec_seq!(SHUF, copy::UNDER8_SCALAR, false; exec; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
+        exec_seq!(SHUF, copy::UNDER8_SCALAR, false, false; exec; op, lp; base, cap, prefix_start, oend_w, lit_start, lit_end, lits.len, prefix, dict);
     }
     *rep = reps;
     // Last literals.
