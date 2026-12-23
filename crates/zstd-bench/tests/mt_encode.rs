@@ -846,9 +846,9 @@ fn reused_across_frames() {
 /// `out`, returns (bytes read, bytes written, nothing left to flush).
 type Step<'a> = dyn FnMut(&[u8], &mut [u8], EndOp) -> (usize, usize, bool) + 'a;
 
-/// `a` with `Continue` (whole jobs: every job of the frame is posted), an
-/// `End` without input into `out_size` bytes (the last job is created, the
-/// end flush begins), then `b` with `End` until done. Returns the output
+/// `a` with `Continue` (every whole job is posted), an `End` without input
+/// into `out_size` bytes (the last job is created, the end flush begins),
+/// then `b` with `End` until done. Returns the output
 /// and the number of calls on `b` made while the first frame was still
 /// being written out (none of `b` may be taken by them).
 fn end_then_more(
@@ -1013,11 +1013,22 @@ impl Drop for RawCCtx {
 #[test]
 fn input_during_end_flush() {
     let data = input(2 * MB, MB, 21);
-    // two whole jobs, then the next frame
-    let (a, b) = data.split_at(MB);
-    for (workers, pledged, out_size) in [(2, false, 1000), (3, true, 20_000), (2, false, 1 << 20)] {
+    // Two whole jobs, then the next frame; or 64 KiB less, so that `End`
+    // creates the last job with input in it. Its output doesn't fit in the
+    // smaller buffers, so the end flush takes several calls whatever the
+    // timing. (Fast workers can compress two whole jobs during the
+    // `Continue` calls, which write them out: `End` is then done in one
+    // call, as seen on macOS arm64.)
+    for (len, workers, pledged, out_size) in [
+        (MB, 2, false, 1000),
+        (MB, 3, true, 20_000),
+        (MB, 2, false, 1 << 20),
+        (MB - 64 * KB, 2, false, 1000),
+        (MB - 64 * KB, 3, true, 20_000),
+    ] {
+        let (a, b) = data.split_at(len);
         let p = Params::new(3, workers, 512 * KB, 0);
-        let what = format!("workers {workers} pledged {pledged} out {out_size}");
+        let what = format!("len {len} workers {workers} pledged {pledged} out {out_size}");
         let pledge = pledged.then_some(a.len() as u64);
         let mut c = RawCCtx::new(&p, pledge);
         let mut n = StreamEncoder::new(3);
@@ -1045,7 +1056,7 @@ fn input_during_end_flush() {
             out_size,
             &what,
         );
-        if out_size < 1 << 20 {
+        if len < MB {
             assert!(waiting_n > 0, "{what}: end flush in one call");
         }
         compare(&what, &got, &want);
@@ -1054,12 +1065,9 @@ fn input_during_end_flush() {
         assert!(out == data, "{what}: round trip");
     }
     // `Continue` with input while the end is being flushed: an error in both.
-    // The last 64 KiB of `a` are held back, so the frame's last job is only
-    // created by the `End` call below and its output can't fit in 100 bytes:
-    // the end flush is still going whatever the timing. With exactly two
-    // whole jobs, fast workers (macOS arm64 CI) compressed and flushed both
-    // during the `Continue` calls, and `End` finished in one call.
-    let head = &a[..a.len() - 64 * KB];
+    // As above, 64 KiB less than two whole jobs: the end flush is still going
+    // after `End` whatever the timing.
+    let (head, b) = data.split_at(MB - 64 * KB);
     let p = Params::new(3, 2, 512 * KB, 0);
     let mut c = RawCCtx::new(&p, None);
     let mut n = StreamEncoder::new(3);
