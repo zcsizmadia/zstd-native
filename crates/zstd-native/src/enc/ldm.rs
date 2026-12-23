@@ -531,6 +531,10 @@ impl Gear {
     /// `ZSTD_ldm_gear_feed()`: appends to `splits` the split points (the
     /// number of bytes after which the hash matches the mask) found in
     /// `data`, until `splits` is full. Returns the number of bytes hashed.
+    ///
+    /// Four bytes at a time: their hashes are computed from the hash before
+    /// them, so that only one shift and one addition per group depend on
+    /// the last group, and tested together, as splits are rare.
     #[inline]
     fn feed(
         &mut self,
@@ -541,19 +545,47 @@ impl Gear {
         debug_assert!(*n_splits < LDM_BATCH_SIZE);
         let mut hash = self.rolling;
         let mask = self.stop_mask;
-        for (n, &b) in data.iter().enumerate() {
+        let mut n = 0;
+        let (groups, _) = data.as_chunks::<4>();
+        for group in groups {
+            // `group`'s own part of the hash after each of its bytes
+            let mut part = 0u64;
+            let mut split = false;
+            for (i, &b) in group.iter().enumerate() {
+                part = (part << 1).wrapping_add(GEAR_TAB[b as usize]);
+                split |= (hash << (i + 1)).wrapping_add(part) & mask == 0;
+            }
+            if split {
+                for &b in group {
+                    hash = (hash << 1).wrapping_add(GEAR_TAB[b as usize]);
+                    n += 1;
+                    if hash & mask == 0 {
+                        splits[*n_splits] = n;
+                        *n_splits += 1;
+                        if *n_splits == LDM_BATCH_SIZE {
+                            self.rolling = hash;
+                            return n;
+                        }
+                    }
+                }
+            } else {
+                hash = (hash << 4).wrapping_add(part);
+                n += 4;
+            }
+        }
+        for &b in &data[n..] {
             hash = (hash << 1).wrapping_add(GEAR_TAB[b as usize]);
+            n += 1;
             if hash & mask == 0 {
-                splits[*n_splits] = n + 1;
+                splits[*n_splits] = n;
                 *n_splits += 1;
                 if *n_splits == LDM_BATCH_SIZE {
-                    self.rolling = hash;
-                    return n + 1;
+                    break;
                 }
             }
         }
         self.rolling = hash;
-        data.len()
+        n
     }
 }
 
@@ -1247,6 +1279,48 @@ mod tests {
             total += n;
         }
         assert!((3000..5200).contains(&total), "{total} splits");
+    }
+
+    /// `feed` finds the same splits as one byte at a time, for every
+    /// length and where it stops with a full batch.
+    #[test]
+    fn gear_feed() {
+        let data = random(20_000, 5);
+        for (hash_rate_log, min_match_length) in
+            [(0, 64), (1, 64), (4, 4), (4, 64), (7, 64), (9, 5)]
+        {
+            let p = LdmParams {
+                hash_rate_log,
+                min_match_length,
+                ..LdmParams::new(&one_shot_cparams(3, 1 << 20))
+            };
+            for len in (0..if MIRI { 20 } else { 300 }).chain([if MIRI { 200 } else { data.len() }])
+            {
+                let data = &data[..len];
+                let mut want = Vec::new();
+                let mut g = Gear::new(&p);
+                for (i, &b) in data.iter().enumerate() {
+                    g.reset(&[b]);
+                    if g.rolling & g.stop_mask == 0 {
+                        want.push(i + 1);
+                    }
+                }
+                let end = g.rolling;
+                let mut got = Vec::new();
+                let mut g = Gear::new(&p);
+                let mut pos = 0;
+                while pos < len {
+                    let mut splits = [0; LDM_BATCH_SIZE];
+                    let mut n = 0;
+                    let hashed = g.feed(&data[pos..], &mut splits, &mut n);
+                    got.extend(splits[..n].iter().map(|s| pos + s));
+                    // it stops early only right after the last split
+                    assert!(pos + hashed == len || n == LDM_BATCH_SIZE && splits[n - 1] == hashed);
+                    pos += hashed;
+                }
+                assert_eq!((got, g.rolling), (want, end));
+            }
+        }
     }
 
     fn store(seqs: &[(u32, u32)]) -> RawSeqStore {
