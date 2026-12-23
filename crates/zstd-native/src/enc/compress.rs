@@ -1238,11 +1238,11 @@ pub(crate) fn compress_dict_to_slice_with(
 ) -> Result<usize> {
     let (cd, level) = dict.for_frame(level, ov)?;
     let pledged = Some(src.len() as u64);
-    let frame_cp = frame_cparams(level, cd.as_deref(), pledged, ov, false)?;
+    let frame_cp = frame_cparams(level, cd.as_deref(), pledged, ov)?;
     if let Some(f) = fc.as_deref_mut().filter(|_| fresh) {
         f.ms.clear_hash_salt();
     }
-    let ldm = ldm_enabled(&frame_cp);
+    let ldm = ov.ldm_enabled(&frame_cp);
     let fc = FrameCompressor::start_frame(fc, frame_cp, cd.as_ref(), pledged, ldm);
     fc.set_frame_params(fp);
     fc.compress(dst, src)

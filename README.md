@@ -156,6 +156,9 @@ c.set_workers(4);
 let compressed = c.compress(&large_input)?;
 ```
 
+`set_job_size` and `set_overlap_log` change how the input is cut into jobs
+(`ZSTD_c_jobSize`, `ZSTD_c_overlapLog`).
+
 Frame options follow libzstd's defaults, and can be changed on
 `Compressor`, `StreamEncoder` and `Encoder`:
 - the content checksum is off by default (`ZSTD_c_checksumFlag`);
@@ -171,8 +174,8 @@ let compressed = c.compress(&data)?;
 Compression parameters can be set one by one over the level's, as
 libzstd's `ZSTD_CCtx_setParameter`, on `Compressor`, `StreamEncoder` and
 `Encoder`: the strategy, the window, hash, chain and search logs, the
-minimum match, the target length and the literal compression mode. The
-output stays libzstd's for the same parameters:
+minimum match, the target length, the literal compression mode and long
+distance matching (the CLI's `--long`). The output stays libzstd's for the same parameters:
 
 ```rust
 use zstd_native::{Compressor, Strategy};
@@ -213,8 +216,8 @@ flush pattern, and covers:
 - every level from the negative ones to 22 and every strategy, with
   libzstd's block splitters;
 - dictionaries, attached, copied or reloaded as libzstd would;
-- long distance matching, including where libzstd turns it on by itself
-  (levels 16 and up, with large inputs);
+- long distance matching, set with `set_long_distance_matching` or where
+  libzstd turns it on by itself (levels 16 and up, with large inputs);
 - multithreaded compression, for the same worker count, job size and
   overlap.
 

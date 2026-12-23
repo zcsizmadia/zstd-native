@@ -184,8 +184,8 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    (`btopt` and above with `windowLog >= 27`: level 22 above 64 MiB or
    for unknown sizes), with raw-content dictionaries loaded into its
    table; byte-identical with libzstd, also forced on at every level
-   (a hidden test hook). Not ported: the public LDM parameters
-   (`ZSTD_c_enableLongDistanceMatching`, `ZSTD_c_ldm*`).
+   (`set_long_distance_matching`, #151). Not ported: the parameters that
+   tune it (`ZSTD_c_ldm*`).
    Compression parameters (#118): libzstd's strategy, logs, minimum
    match, target length and literal compression mode, byte-identical with
    it at the same values.
@@ -230,8 +230,7 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    needs measurements on ARM hardware (#45).
 6. Follow libzstd after 1.6.0 (#42), first the frames its next release
    rejects (#150).
-7. Features: public long distance matching and job settings (#151), an
-   output size limit (#152), prefix dictionaries (#153), dictionary
+7. Features: an output size limit (#152), prefix dictionaries (#153), dictionary
    training (#154), frame inspection (#155).
 
 ## Benchmarks

@@ -9,6 +9,15 @@ section.
 
 ## [Unreleased]
 
+### Added
+- **Long distance matching** (#151): `set_long_distance_matching` with
+  `LongDistanceMatching::{Auto, Enabled, Disabled}` on `Compressor`,
+  `StreamEncoder` and `Encoder` (libzstd's
+  `ZSTD_c_enableLongDistanceMatching`, the CLI's `--long`).
+- **Job settings of multithreaded compression** (#151): `set_job_size` and
+  `set_overlap_log` on the same three types (`ZSTD_c_jobSize`,
+  `ZSTD_c_overlapLog`).
+
 ### Performance
 - **Faster decompression of frames with a dictionary on AMD** (#111): the
   asm sequence loop copies 32 bytes of a match up front, and picks the

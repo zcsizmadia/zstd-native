@@ -58,9 +58,9 @@
 //! Each level is a set of parameters, and [`Compressor`],
 //! [`StreamEncoder`] and [`Encoder`] can override them one by one, as
 //! libzstd's `ZSTD_CCtx_setParameter`: the [`Strategy`], the window, hash,
-//! chain and search logs, the minimum match, the target length and the
-//! [`LiteralCompression`] mode. The output stays libzstd's for the same
-//! parameters.
+//! chain and search logs, the minimum match, the target length, the
+//! [`LiteralCompression`] mode and [`LongDistanceMatching`]. The output
+//! stays libzstd's for the same parameters.
 //!
 //! [`set_libzstd_identical(false)`](Compressor::set_libzstd_identical)
 //! lets zstd-native make its own choices where they compress faster
@@ -146,8 +146,9 @@ mod xxhash;
 pub use decoder::{Decompressor, content_size, decompress, decompress_to_slice};
 pub use dict::Dictionary;
 pub use enc::{
-    CompressProgress, Compressor, EncoderDictionary, EndOp, LiteralCompression, Strategy,
-    StreamEncoder, compress, compress_bound, compress_to_slice, compress_with_dictionary,
+    CompressProgress, Compressor, EncoderDictionary, EndOp, LiteralCompression,
+    LongDistanceMatching, Strategy, StreamEncoder, compress, compress_bound, compress_to_slice,
+    compress_with_dictionary,
 };
 pub use error::Error;
 pub use frame::FrameHeader;

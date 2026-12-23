@@ -7,7 +7,9 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::dict::Dictionary;
-use crate::enc::{EncoderDictionary, EndOp, LiteralCompression, Strategy, StreamEncoder};
+use crate::enc::{
+    EncoderDictionary, EndOp, LiteralCompression, LongDistanceMatching, Strategy, StreamEncoder,
+};
 use crate::error::Error;
 use crate::stream::StreamDecoder;
 
@@ -361,6 +363,27 @@ impl<W: Write> Encoder<W> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     }
 
+    /// Sets the job size of multithreaded compression (see
+    /// [`Compressor::set_job_size`](crate::Compressor::set_job_size)). Must
+    /// be called before the first write.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write.
+    pub fn set_job_size(&mut self, size: usize) -> io::Result<()> {
+        Self::param(self.enc.set_job_size(size))
+    }
+
+    /// Sets the overlap between the jobs of multithreaded compression (see
+    /// [`Compressor::set_overlap_log`](crate::Compressor::set_overlap_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write.
+    pub fn set_overlap_log(&mut self, log: u32) -> io::Result<()> {
+        Self::param(self.enc.set_overlap_log(log))
+    }
+
     /// Sets the match finding strategy (see
     /// [`Compressor::set_strategy`](crate::Compressor::set_strategy)). Must
     /// be called before the first write, as the other compression parameter
@@ -460,6 +483,32 @@ impl<W: Write> Encoder<W> {
     /// [`io::ErrorKind::InvalidInput`] after the first write.
     pub fn set_literal_compression(&mut self, mode: LiteralCompression) -> io::Result<()> {
         Self::param(self.enc.set_literal_compression(mode))
+    }
+
+    /// Sets whether long distance matching is used (see
+    /// [`Compressor::set_long_distance_matching`](crate::Compressor::set_long_distance_matching)
+    /// for what it does and what decoders need, and
+    /// [`StreamEncoder::set_long_distance_matching`] for the memory it takes;
+    /// the `zstd` crate's `Encoder::long_distance_matching`).
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use zstd_native::{Encoder, LongDistanceMatching};
+    /// let data = b"far apart ".repeat(1000);
+    /// let mut enc = Encoder::new(Vec::new(), 3);
+    /// enc.set_long_distance_matching(LongDistanceMatching::Enabled)?;
+    /// enc.set_window_log(24)?; // 16 MiB instead of 128 MiB
+    /// enc.write_all(&data)?;
+    /// let compressed = enc.finish()?;
+    /// assert_eq!(zstd_native::decompress(&compressed).unwrap(), data);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write.
+    pub fn set_long_distance_matching(&mut self, mode: LongDistanceMatching) -> io::Result<()> {
+        Self::param(self.enc.set_long_distance_matching(mode))
     }
 
     /// Sets whether the output is byte-identical to libzstd 1.6.0's (see

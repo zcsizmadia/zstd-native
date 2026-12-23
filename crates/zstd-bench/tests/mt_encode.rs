@@ -20,7 +20,9 @@ use std::io::Write;
 use zstd::zstd_safe::zstd_sys::ZSTD_EndDirective;
 use zstd::zstd_safe::{CCtx, CDict, CParameter, InBuffer, OutBuffer};
 use zstd_bench::{Rng, log_corpus, random_corpus, source_corpus};
-use zstd_native::{Compressor, Dictionary, EncoderDictionary, EndOp, StreamEncoder};
+use zstd_native::{
+    Compressor, Dictionary, EncoderDictionary, EndOp, LongDistanceMatching, StreamEncoder,
+};
 
 const KB: usize = 1 << 10;
 const MB: usize = 1 << 20;
@@ -118,13 +120,21 @@ fn set_c(c: &mut CCtx<'_>, p: &Params) {
     c.set_parameter(CParameter::DictIdFlag(p.dict_id)).unwrap();
 }
 
+fn ldm(p: &Params) -> LongDistanceMatching {
+    if p.ldm {
+        LongDistanceMatching::Enabled
+    } else {
+        LongDistanceMatching::Auto
+    }
+}
+
 fn set_native(e: &mut StreamEncoder, p: &Params) {
     e.set_level(p.level);
     e.set_workers(p.workers).unwrap();
-    e.set_job_size(p.job_size);
-    e.set_overlap_log(p.overlap_log);
+    e.set_job_size(p.job_size).unwrap();
+    e.set_overlap_log(p.overlap_log).unwrap();
     e.set_window_log(p.window_log).unwrap();
-    e.set_long_distance_matching(p.ldm);
+    e.set_long_distance_matching(ldm(p)).unwrap();
     e.set_checksum(p.checksum).unwrap();
     e.set_content_size_flag(p.content_size).unwrap();
     e.set_dict_id_flag(p.dict_id).unwrap();
@@ -348,10 +358,11 @@ fn native_compressor(p: &Params, dict: Dict<'_>) -> Compressor {
     c.set_workers(p.workers);
     c.set_job_size(p.job_size);
     c.set_overlap_log(p.overlap_log);
+    c.set_window_log(p.window_log).unwrap();
+    c.set_long_distance_matching(ldm(p));
     c.set_checksum(p.checksum);
     c.set_content_size_flag(p.content_size);
     c.set_dict_id_flag(p.dict_id);
-    assert!(p.window_log == 0 && !p.ldm, "not settable on a Compressor");
     c
 }
 
@@ -405,6 +416,59 @@ fn one_shot_every_strategy() {
 }
 
 #[test]
+fn encoder_job_settings() {
+    // `Encoder`'s setters: the frame `StreamEncoder` (and so libzstd)
+    // writes with the same ones.
+    use std::io::Write;
+    let data = input(3 * MB, 2 * MB, 22);
+    let mut p = Params::new(3, 3, 512 * KB, 9);
+    p.ldm = true;
+    p.window_log = 21;
+    let mut e = StreamEncoder::new(p.level);
+    set_native(&mut e, &p);
+    let mut want = vec![0u8; zstd_native::compress_bound(data.len())];
+    let mut n = 0;
+    let mut piece = &data[..];
+    for op in [EndOp::Continue, EndOp::End] {
+        loop {
+            let r = e.compress(piece, &mut want[n..], op).unwrap();
+            n += r.written;
+            piece = &piece[r.read..];
+            if piece.is_empty() && (op == EndOp::Continue || r.remaining == 0) {
+                break;
+            }
+        }
+    }
+    let mut e = zstd_native::Encoder::new(Vec::new(), p.level);
+    e.set_workers(p.workers).unwrap();
+    e.set_job_size(p.job_size).unwrap();
+    e.set_overlap_log(p.overlap_log).unwrap();
+    e.set_window_log(p.window_log).unwrap();
+    e.set_long_distance_matching(ldm(&p)).unwrap();
+    e.write_all(&data).unwrap();
+    // After the first write: too late.
+    assert!(e.set_job_size(0).is_err() && e.set_overlap_log(0).is_err());
+    assert!(
+        e.set_long_distance_matching(LongDistanceMatching::Auto)
+            .is_err()
+    );
+    let got = e.finish().unwrap();
+    compare("Encoder", &got, &want[..n]);
+}
+
+#[test]
+fn one_shot_ldm() {
+    let data = input(4 * MB, 3 * MB, 21);
+    for (i, level) in [-3, 1, 3, 5, 9, 13, 16, 19].into_iter().enumerate() {
+        let n = if level >= 16 { 1_300_000 } else { data.len() };
+        let mut p = Params::new(level, 1 + i as u32 % 3, 512 * KB, (i % 10) as u32);
+        p.ldm = true;
+        p.window_log = [21, 22, 0][i % 3];
+        check_one_shot("one shot LDM", &p, &data[..n], Dict::None, i == 0);
+    }
+}
+
+#[test]
 fn one_shot_sizes() {
     let data = input(26 * MB, 8 * MB, 2);
     let job = 512 * KB;
@@ -442,7 +506,8 @@ fn one_shot_sizes() {
 fn overlap_logs() {
     let data = input(2 * MB + 99, 1 << 20, 3);
     for level in [3, 7, 13] {
-        for ov in 0..=9 {
+        // over 9: lowered to 9
+        for ov in 0..=11 {
             let p = Params::new(level, 2, 512 * KB, ov);
             check_one_shot("overlap", &p, &data, Dict::None, false);
         }
@@ -620,7 +685,7 @@ fn wrong_pledged_size() {
     for (pledged, n) in [(MB, MB + 1), (MB, MB - 1), (MB, 2 * MB)] {
         let mut e = StreamEncoder::new(3);
         e.set_workers(2).unwrap();
-        e.set_job_size(512 * KB);
+        e.set_job_size(512 * KB).unwrap();
         e.set_pledged_src_size(Some(pledged as u64)).unwrap();
         // the input in pieces, then the end
         let mut err = None;

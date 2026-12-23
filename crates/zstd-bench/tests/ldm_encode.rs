@@ -2,16 +2,17 @@
 //! - where libzstd enables it by itself (`btopt` and above with a window
 //!   of at least 128 MiB: level 22 one-shot on inputs over 64 MiB, level 22
 //!   streaming with an unknown size, levels 16-21 with `windowLog` 27);
-//! - forced on (the hidden `StreamEncoder::set_long_distance_matching`,
-//!   libzstd's `ZSTD_c_enableLongDistanceMatching`) at every level, with
+//! - forced on (`set_long_distance_matching`, libzstd's
+//!   `ZSTD_c_enableLongDistanceMatching`) at every level, with
 //!   small windows to keep the inputs small, one-shot and streaming (with
 //!   a wrapping input buffer), with dictionaries (loaded into the LDM
-//!   table or not).
+//!   table or not); every one-shot frame through `Compressor` too;
+//! - turned off where libzstd would enable it.
 
 use zstd::zstd_safe::zstd_sys::ZSTD_EndDirective;
 use zstd::zstd_safe::{CCtx, CDict, CParameter, InBuffer, OutBuffer};
 use zstd_bench::{Rng, log_corpus, random_corpus, source_corpus};
-use zstd_native::{EncoderDictionary, EndOp, StreamEncoder};
+use zstd_native::{Compressor, EncoderDictionary, EndOp, LongDistanceMatching, StreamEncoder};
 
 /// An input with long repeats: chunks of the corpora and noise, each a new
 /// one or (often) a copy of an earlier chunk, shifted and slightly changed,
@@ -219,7 +220,7 @@ fn run_native(frames: &[Frame], data: &[u8], dict: Dict<'_>) -> Vec<Vec<u8>> {
     let mut pos = 0;
     for f in frames {
         enc.set_level(f.level);
-        enc.set_long_distance_matching(f.ldm);
+        enc.set_long_distance_matching(mode(f.ldm)).unwrap();
         enc.set_window_log(f.window_log).unwrap();
         enc.set_checksum(f.checksum).unwrap();
         if f.pledged.is_some() {
@@ -244,12 +245,51 @@ fn run_native(frames: &[Frame], data: &[u8], dict: Dict<'_>) -> Vec<Vec<u8>> {
     outs
 }
 
+/// The LDM setting of [`Frame::ldm`].
+fn mode(on: bool) -> LongDistanceMatching {
+    if on {
+        LongDistanceMatching::Enabled
+    } else {
+        LongDistanceMatching::Auto
+    }
+}
+
+/// The one-shot frames of `frames` (one `End` call with room for all of
+/// it, which is `ZSTD_compress2`) with one [`Compressor`]; `None` for the
+/// others.
+fn run_native_one_shot(frames: &[Frame], data: &[u8], dict: Dict<'_>) -> Vec<Option<Vec<u8>>> {
+    let mut c = match dict {
+        Dict::None => Compressor::new(frames[0].level),
+        Dict::Loaded(d) => Compressor::with_dictionary(frames[0].level, d).unwrap(),
+        Dict::Prepared(d, level) => {
+            Compressor::with_prepared_dictionary(&EncoderDictionary::new(d, level).unwrap())
+        }
+    };
+    let mut pos = 0;
+    let mut outs = Vec::new();
+    for f in frames {
+        let piece = &data[pos..pos + f.total()];
+        pos += f.total();
+        let one_shot = matches!(f.ops[..], [(_, EndOp::End)])
+            && f.out_size >= zstd_native::compress_bound(piece.len());
+        outs.push(one_shot.then(|| {
+            c.set_level(f.level);
+            c.set_long_distance_matching(mode(f.ldm));
+            c.set_window_log(f.window_log).unwrap();
+            c.set_checksum(f.checksum);
+            c.compress(piece).unwrap()
+        }));
+    }
+    outs
+}
+
 /// Compresses `data` frame by frame with both, compares, and round trips
 /// each frame through the native decoder (with `dict`'s content as the
 /// decoder's dictionary).
 fn check(name: &str, frames: &[Frame], data: &[u8], dict: Dict<'_>) {
     let want = run_c(frames, data, dict);
     let got = run_native(frames, data, dict);
+    let one_shot = run_native_one_shot(frames, data, dict);
     let mut pos = 0;
     for (k, f) in frames.iter().enumerate() {
         let (g, w) = (&got[k], &want[k]);
@@ -268,6 +308,12 @@ fn check(name: &str, frames: &[Frame], data: &[u8], dict: Dict<'_>) {
                 f.total(),
                 g.len(),
                 w.len()
+            );
+        }
+        if let Some(o) = &one_shot[k] {
+            assert!(
+                o == w,
+                "{name} frame {k} {f:?}: Compressor differs from libzstd"
             );
         }
         let n = f.total();
@@ -421,6 +467,95 @@ fn forced_with_dictionaries() {
             );
         }
     }
+}
+
+/// A loaded dictionary larger than the level's window: libzstd prepares it
+/// with the context's parameters, so with LDM's 128 MiB window.
+#[test]
+fn forced_with_large_loaded_dictionary() {
+    let data = input(2 << 20, 1 << 20, 9);
+    let dict = &data[..1_500_000];
+    for level in [-3, 1, 2, 4, 6] {
+        for n in [5_000, 300_000] {
+            let f = Frame::one_shot(level, 0, true, n);
+            check("large dict", &[f], &data[1_000_000..], Dict::Loaded(dict));
+        }
+    }
+}
+
+/// `ZSTD_ps_disable`, where the default would use LDM (`btopt` with a
+/// 128 MiB window and an unknown size).
+#[test]
+#[allow(unsafe_code)] // the safe wrapper can only enable LDM or leave it
+fn disabled() {
+    use zstd::zstd_safe::zstd_sys as sys;
+    let data = input(3 << 20, 2 << 20, 10);
+    let mut out = vec![0u8; zstd_native::compress_bound(data.len())];
+    // SAFETY: a new context, checked and freed once; valid buffers of the
+    // lengths given.
+    let c = unsafe {
+        let c = sys::ZSTD_createCCtx();
+        assert!(!c.is_null());
+        for (p, v) in [
+            (sys::ZSTD_cParameter::ZSTD_c_compressionLevel, 16),
+            (sys::ZSTD_cParameter::ZSTD_c_windowLog, 27),
+            (
+                sys::ZSTD_cParameter::ZSTD_c_enableLongDistanceMatching,
+                2, // ZSTD_ps_disable
+            ),
+        ] {
+            assert_eq!(sys::ZSTD_isError(sys::ZSTD_CCtx_setParameter(c, p, v)), 0);
+        }
+        let mut input = sys::ZSTD_inBuffer {
+            src: data.as_ptr().cast(),
+            size: data.len(),
+            pos: 0,
+        };
+        let mut output = sys::ZSTD_outBuffer {
+            dst: out.as_mut_ptr().cast(),
+            size: out.len(),
+            pos: 0,
+        };
+        for op in [EndOp::Continue, EndOp::End] {
+            loop {
+                let r = sys::ZSTD_compressStream2(c, &mut output, &mut input, directive(op));
+                assert_eq!(sys::ZSTD_isError(r), 0);
+                if input.pos == input.size && (op == EndOp::Continue || r == 0) {
+                    break;
+                }
+            }
+        }
+        sys::ZSTD_freeCCtx(c);
+        out[..output.pos].to_vec()
+    };
+    let native = |mode| {
+        let mut e = StreamEncoder::new(16);
+        e.set_window_log(27).unwrap();
+        e.set_long_distance_matching(mode).unwrap();
+        let mut out = vec![0u8; zstd_native::compress_bound(data.len())];
+        let mut n = 0;
+        let mut piece = &data[..];
+        for op in [EndOp::Continue, EndOp::End] {
+            loop {
+                let p = e.compress(piece, &mut out[n..], op).unwrap();
+                n += p.written;
+                piece = &piece[p.read..];
+                if piece.is_empty() && (op == EndOp::Continue || p.remaining == 0) {
+                    break;
+                }
+            }
+        }
+        out.truncate(n);
+        out
+    };
+    assert!(
+        native(LongDistanceMatching::Disabled) == c,
+        "differs from libzstd"
+    );
+    // The setting matters here: the default uses LDM.
+    let auto = native(LongDistanceMatching::Auto);
+    assert!(auto != c);
+    assert!(auto == native(LongDistanceMatching::Enabled));
 }
 
 /// Levels 16 to 21 with a 128 MiB window and an unknown size: LDM is on

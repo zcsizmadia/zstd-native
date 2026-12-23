@@ -410,6 +410,14 @@ impl EncParams {
             w => w,
         }
     }
+    /// `ZSTD_c_enableLongDistanceMatching`
+    pub fn long_distance_matching(&self) -> zstd_native::LongDistanceMatching {
+        if self.ldm {
+            zstd_native::LongDistanceMatching::Enabled
+        } else {
+            zstd_native::LongDistanceMatching::Auto
+        }
+    }
     pub fn workers(&self) -> u32 {
         (self.workers_n % 4) as u32
     }
@@ -735,10 +743,11 @@ pub fn native_encoder(p: &EncParams) -> Option<zstd_native::StreamEncoder> {
         }
     }
     e.set_window_log(p.window_log()).unwrap();
-    e.set_long_distance_matching(p.ldm);
+    e.set_long_distance_matching(p.long_distance_matching())
+        .unwrap();
     e.set_workers(p.workers()).unwrap();
-    e.set_job_size(p.job_size());
-    e.set_overlap_log(p.overlap_log());
+    e.set_job_size(p.job_size()).unwrap();
+    e.set_overlap_log(p.overlap_log()).unwrap();
     e.set_checksum(p.checksum()).unwrap();
     e.set_content_size_flag(p.content_size()).unwrap();
     e.set_dict_id_flag(p.dict_id()).unwrap();

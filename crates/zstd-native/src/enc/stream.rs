@@ -57,7 +57,8 @@ use alloc::vec::Vec;
 use super::cdict::{DictSlot, EncoderDictionary, frame_cparams};
 use super::compress::{FrameCompressor, FrameParams, FrameStage, compress_bound};
 use super::params::{
-    CONTENTSIZE_UNKNOWN, CParam, CParamOverrides, LiteralCompression, Strategy, ldm_enabled,
+    CONTENTSIZE_UNKNOWN, CParam, CParamOverrides, LiteralCompression, LongDistanceMatching,
+    Strategy,
 };
 use crate::error::{Error, Result};
 
@@ -155,8 +156,6 @@ pub struct StreamEncoder {
     level: i32,
     /// The compression parameters set (`ZSTD_overrideCParams`).
     params: CParamOverrides,
-    /// `ZSTD_c_enableLongDistanceMatching` set to enable (else auto).
-    force_ldm: bool,
     /// `pledgedSrcSizePlusOne - 1` for the next or current frame.
     pledged: Option<u64>,
     /// The frame parameters of the next frames.
@@ -204,7 +203,6 @@ impl StreamEncoder {
         StreamEncoder {
             level,
             params: CParamOverrides::default(),
-            force_ldm: false,
             pledged: None,
             fparams: FrameParams::default(),
             stage: Stage::Init,
@@ -270,27 +268,35 @@ impl StreamEncoder {
         self.mt_params.workers
     }
 
-    /// Sets the job size of multithreaded compression, from the next frame
-    /// on (see [`Compressor::set_job_size`](crate::Compressor::set_job_size)).
-    /// For tests.
+    /// Sets the job size of the next frames' multithreaded compression (see
+    /// [`Compressor::set_job_size`](crate::Compressor::set_job_size)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame.
     #[cfg(feature = "std")]
-    #[doc(hidden)]
-    pub fn set_job_size(&mut self, size: usize) {
+    pub fn set_job_size(&mut self, size: usize) -> Result<()> {
+        if self.stage != Stage::Init {
+            return Err(Error::StageWrong);
+        }
         self.mt_params.set_job_size(size);
+        Ok(())
     }
 
-    /// Sets the overlap log of multithreaded compression, from the next
-    /// frame on (see
+    /// Sets the overlap between the jobs of the next frames' multithreaded
+    /// compression (see
     /// [`Compressor::set_overlap_log`](crate::Compressor::set_overlap_log)).
-    /// For tests.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// If `log` is over 9.
+    /// [`Error::StageWrong`] in the middle of a frame.
     #[cfg(feature = "std")]
-    #[doc(hidden)]
-    pub fn set_overlap_log(&mut self, log: u32) {
+    pub fn set_overlap_log(&mut self, log: u32) -> Result<()> {
+        if self.stage != Stage::Init {
+            return Err(Error::StageWrong);
+        }
         self.mt_params.set_overlap_log(log);
+        Ok(())
     }
 
     /// A streaming compressor for `level` with the dictionary `dict` (see
@@ -511,15 +517,24 @@ impl StreamEncoder {
         }
     }
 
-    /// Forces long distance matching on (libzstd's
-    /// `ZSTD_c_enableLongDistanceMatching` set to `ZSTD_ps_enable`; `false`
-    /// restores the default, where it is enabled for `btopt` and above with
-    /// a window of at least 128 MiB), from the next frame on. The window log
-    /// then defaults to 27 (128 MiB) unless set with
-    /// [`set_window_log`](Self::set_window_log). For tests.
-    #[doc(hidden)]
-    pub fn set_long_distance_matching(&mut self, on: bool) {
-        self.force_ldm = on;
+    /// Sets whether the next frames use long distance matching (see
+    /// [`Compressor::set_long_distance_matching`](crate::Compressor::set_long_distance_matching)
+    /// for what it does, the window it needs and how to decode larger ones).
+    ///
+    /// The encoder buffers a window of input, so with
+    /// [`LongDistanceMatching::Enabled`] it takes over 128 MiB for a frame of
+    /// unknown size. A pledged size
+    /// ([`set_pledged_src_size`](Self::set_pledged_src_size)) or a smaller
+    /// window log reduces that.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_long_distance_matching(&mut self, mode: LongDistanceMatching) -> Result<()> {
+        self.set_params(|p| {
+            p.ldm = mode;
+            Ok(())
+        })
     }
 
     /// Declares the size of the next frame's content (libzstd's
@@ -647,15 +662,9 @@ impl StreamEncoder {
         }
         let (cd, level) = self.dict.for_frame(self.level, &self.params)?;
         // ZSTD_getCParamsFromCCtxParams
-        let cp = frame_cparams(
-            level,
-            cd.as_deref(),
-            self.pledged,
-            &self.params,
-            self.force_ldm,
-        )?;
+        let cp = frame_cparams(level, cd.as_deref(), self.pledged, &self.params)?;
         // ZSTD_resolveEnableLdm
-        let ldm = self.force_ldm || ldm_enabled(&cp);
+        let ldm = self.params.ldm_enabled(&cp);
         let fp = self.frame_params();
         #[cfg(feature = "std")]
         {

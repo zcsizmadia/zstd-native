@@ -55,7 +55,7 @@ fuzz_target!(|input: Input| {
 
     // The content of the frames, and the output of each library.
     let (content, want, got): (Vec<u8>, Vec<u8>, Vec<u8>);
-    if input.one_shot && !p.ldm {
+    if input.one_shot {
         // ZSTD_compress2 against Compressor, twice on the same contexts (the
         // second frame reuses the tables).
         let mut nc = native_compressor(p);
@@ -138,6 +138,7 @@ fn native_compressor(p: &EncParams) -> zstd_native::Compressor {
     c.set_workers(p.workers());
     c.set_job_size(p.job_size());
     c.set_overlap_log(p.overlap_log());
+    c.set_long_distance_matching(p.long_distance_matching());
     c.set_checksum(p.checksum());
     c.set_content_size_flag(p.content_size());
     c.set_dict_id_flag(p.dict_id());

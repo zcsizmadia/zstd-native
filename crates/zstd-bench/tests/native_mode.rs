@@ -10,7 +10,9 @@ use zstd_bench::{
     Rng, c_compress, int_column_corpus, log_corpus, numeric_corpus, random_corpus,
     short_period_corpus, source_corpus,
 };
-use zstd_native::{Compressor, Dictionary, EndOp, LiteralCompression, StreamEncoder};
+use zstd_native::{
+    Compressor, Dictionary, EndOp, LiteralCompression, LongDistanceMatching, StreamEncoder,
+};
 
 /// Inputs from incompressible to highly repetitive, and mixes of them.
 fn inputs() -> Vec<(String, Vec<u8>)> {
@@ -262,11 +264,14 @@ fn ldm_after_huffman_block() {
         first.len() < letters.len() * 3 / 4,
         "Huffman literals expected"
     );
-    e.set_long_distance_matching(true);
+    e.set_long_distance_matching(LongDistanceMatching::Enabled)
+        .unwrap();
     let second = frame(&mut e, &letters);
     let mut fresh = StreamEncoder::new(-3);
     fresh.set_libzstd_identical(false).unwrap();
-    fresh.set_long_distance_matching(true);
+    fresh
+        .set_long_distance_matching(LongDistanceMatching::Enabled)
+        .unwrap();
     assert!(second == frame(&mut fresh, &letters), "LDM frame differs");
     round_trip("ldm after huffman", &second, &letters);
 }

@@ -193,7 +193,9 @@ fn main() {
             .unwrap();
         c.set_parameter(CParameter::WindowLog(if wlog == 0 { 27 } else { wlog }))
             .unwrap();
-        ldm_enc.set_long_distance_matching(true);
+        ldm_enc
+            .set_long_distance_matching(zstd_native::LongDistanceMatching::Enabled)
+            .unwrap();
         ldm_enc.set_window_log(wlog).unwrap();
         if workers > 0 {
             ldm_enc.set_workers(workers).unwrap();
