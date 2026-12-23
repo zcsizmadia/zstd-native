@@ -2,7 +2,8 @@
 //! offsets right after the frame's start, matches that end near the
 //! dictionary's end or cross it, lengths around 16 and 32, and offsets one
 //! past the history. `ZSTD_compressSequences` writes the frames; the asm
-//! and the Rust sequence loops decode them, against a bytewise model.
+//! and the Rust sequence loops (with 16 and 32 bytes of a match copied up
+//! front) decode them, against a bytewise model.
 
 // libzstd's sequence API isn't in the safe wrapper (test code only, never
 // in zstd-native).
@@ -10,7 +11,7 @@
 
 use zstd::zstd_safe::zstd_sys;
 use zstd_bench::Rng;
-use zstd_native::__private::set_seq_asm;
+use zstd_native::__private::{set_seq_asm, set_wide_copy};
 use zstd_native::{Decompressor, Dictionary, Error};
 
 fn sequence(lit: usize, offset: usize, len: usize) -> zstd_sys::ZSTD_Sequence {
@@ -119,9 +120,12 @@ fn matches_at_every_boundary() {
                 let frame = writer.compress(want, &seqs);
                 // The block is compressed (type 2), not stored.
                 assert!(frame.len() < want.len() / 2);
-                for asm in [true, false] {
+                for (asm, wide) in [(true, false), (false, false), (false, true)] {
                     set_seq_asm(Some(asm));
-                    let what = format!("literals {lit}, offset {offset}, length {len}, asm {asm}");
+                    set_wide_copy(Some(wide));
+                    let what = format!(
+                        "literals {lit}, offset {offset}, length {len}, asm {asm}, wide {wide}"
+                    );
                     let got = dec.decompress(&frame);
                     if ok {
                         assert!(
@@ -146,5 +150,6 @@ fn matches_at_every_boundary() {
         }
     }
     set_seq_asm(None);
+    set_wide_copy(None);
     assert!(valid > 10_000 && corrupt > 300, "{valid} {corrupt}");
 }

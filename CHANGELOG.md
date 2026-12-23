@@ -15,6 +15,10 @@ section.
   match's source, dictionary or output, without a branch. EPYC 7543: 1.09x
   as fast for 4 KiB frames, 1.13x for 16 KiB, 1.04x for 1 KiB, and
   unchanged for 256 bytes.
+- **Faster decompression on AMD** of data with many matches over 16 bytes
+  (#111): blocks whose match length table predicts them copy 32 bytes of a
+  match up front instead of 16. EPYC 7543: 1.014x as fast on Silesia, up to
+  1.06x on single files.
 
 ### Changed
 - **Stricter decoding of invalid frames** (#150): these are rejected as

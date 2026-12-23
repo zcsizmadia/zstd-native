@@ -159,7 +159,9 @@ pub use xxhash::xxh64;
 #[doc(hidden)]
 pub mod __private {
     pub use crate::block::{asm_seqs, long_blocks, set_seq_loop};
-    pub use crate::cpu::{selected_paths, set_amd_loop, set_asm, set_seq_asm, set_x1_short};
+    pub use crate::cpu::{
+        selected_paths, set_amd_loop, set_asm, set_seq_asm, set_wide_copy, set_x1_short,
+    };
     pub use crate::huf::{
         bench_read as huf_bench_read, first_tree_description as huf_first_tree_description,
     };

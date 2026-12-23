@@ -1822,6 +1822,8 @@ mod tests {
             huf_x1_short: false,
             seq_asm: false,
             seq_asm_all: false,
+            wide_copy: false,
+            wide_copy_all: false,
         };
         let mut dt = Box::new(HufTable::new());
         let mut scratch = Box::new(HufTable::new());
