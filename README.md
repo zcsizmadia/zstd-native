@@ -14,7 +14,7 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
 [![License](https://img.shields.io/crates/l/zstd-native)](LICENSE)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/zcsizmadia/zstd-native/badge)](https://scorecard.dev/viewer/?uri=github.com/zcsizmadia/zstd-native)
 
-> **Status:** 0.2. Decompression and compression are
+> **Status:** 0.3. Decompression and compression are
 > complete and heavily tested; the encoder output is byte-identical to
 > libzstd 1.6.0 for the same parameters (unless you opt into zstd-native's
 > own, faster mode with `set_libzstd_identical(false)`). The API may still change before
@@ -100,7 +100,7 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
 
 ```toml
 [dependencies]
-zstd-native = "0.2"
+zstd-native = "0.3"
 ```
 
 The full API reference is on [docs.rs](https://docs.rs/zstd-native);
@@ -222,6 +222,16 @@ c.set_libzstd_identical(false);
 let compressed = c.compress(&data)?;
 ```
 
+Look at frames without decompressing them, and store your own data between
+them in skippable frames:
+
+```rust
+let first = zstd_native::frame_compressed_size(&file)?; // where the next frame starts
+let size = zstd_native::decompressed_size(&file)?; // all frames; None if one doesn't say
+
+zstd_native::SkippableFrame::new(0, b"my metadata")?.write_to(&mut file);
+```
+
 Without `std`, the push-style
 [`StreamDecoder`](https://docs.rs/zstd-native/latest/zstd_native/struct.StreamDecoder.html)
 and
@@ -293,7 +303,7 @@ The ports follow libzstd 1.6.0's sources, kept read-only in `third_party/zstd`.
 | **Encoder byte identity** | Compressed output is compared byte for byte with C libzstd 1.6.0 on every dataset and size edge. It covers every level and strategy, streaming with flushes and pledged sizes, reused contexts, dictionaries (loaded and prepared), long distance matching and multithreading. Every frame must decode with both libraries. |
 | **Differential decoding** | Everything libzstd produces at levels -5 to 22, with long distance matching, dictionaries, checksums and every block-size edge, must decode to identical bytes. That holds through every API: one-shot, streaming with 1-byte buffers, and `io::Read`. |
 | **Corruption** | Hundreds of thousands of mutated frames (bit flips, truncation, header damage), with debug assertions on. Each must return an error or the same output as libzstd, never panic, and never be accepted when libzstd rejects it. |
-| **Fuzzing** | cargo-fuzz with libFuzzer, differential against libzstd. Five targets: arbitrary bytes into every decoder, streaming with arbitrary piece sizes and dictionaries, libzstd's output with arbitrary parameters, arbitrary data and parameters through the encoder, and through the dictionary trainer. They run on every push and PR and nightly. Before the release they ran for 3 hours on 56 cores, under AddressSanitizer and with the portable fallbacks. |
+| **Fuzzing** | cargo-fuzz with libFuzzer, differential against libzstd. Five targets: arbitrary bytes into every decoder, streaming with arbitrary piece sizes and dictionaries, libzstd's output with arbitrary parameters, arbitrary data and parameters through the encoder, and through the dictionary trainer. They run on every push and PR and nightly. Before the first release they ran for 3 hours on 56 cores, under AddressSanitizer and with the portable fallbacks. |
 | **SIMD and assembly paths** | The whole suite also runs with `--features portable`, which turns off the BMI2 and assembly paths, so the generic fallbacks are tested on every platform. Hot-path `unsafe` has debug assertions, which the CI-profile tests and the fuzzers run with. |
 | **Miri** | On x86-64 and big-endian s390x, over the portable code paths: a fast set on every push and PR, and every test weekly. |
 
@@ -305,7 +315,7 @@ The ports follow libzstd 1.6.0's sources, kept read-only in `third_party/zstd`.
   Windows x64 and macOS arm64, plus 32-bit Windows (i686)
 - builds for `no_std` (thumbv7em), wasm32, i686 and aarch64
 - MSRV (Rust 1.89)
-- the four fuzz targets and Miri
+- the five fuzz targets and Miri
 - cargo-deny (RustSec advisories, licenses, sources)
 
 The OpenSSF Scorecard watches the workflows themselves: actions are
@@ -314,14 +324,14 @@ pinned by SHA and tokens are read-only.
 ## Versioning
 
 The crate follows SemVer for its own API. The build metadata names the
-libzstd release whose output and behaviour it matches: `0.2.0+zstd.1.6.0`
-is release 0.2.0, compatible with libzstd 1.6.0. Depend on it as
-`zstd-native = "0.2"`; Cargo ignores the metadata.
+libzstd release whose output and behaviour it matches: `0.3.0+zstd.1.6.0`
+is release 0.3.0, compatible with libzstd 1.6.0. Depend on it as
+`zstd-native = "0.3"`; Cargo ignores the metadata.
 
-Before 1.0, a minor release (0.3) may break code, and a patch release
-(0.2.1) adds API or fixes bugs. Following a new libzstd release that
+Before 1.0, a minor release (0.4) may break code, and a patch release
+(0.3.1) adds API or fixes bugs. Following a new libzstd release that
 changes the compressed output is at least a minor release, with new
-metadata (for example `0.3.0+zstd.1.6.1`), never a patch. The minimum
+metadata (for example `0.4.0+zstd.1.6.1`), never a patch. The minimum
 Rust version (1.89) is raised only in minor releases. Git tags are
 `vX.Y.Z`.
 

@@ -87,9 +87,10 @@ impl Decompressor {
         self.dict = dict;
     }
 
-    /// Limits what one [`decompress`](Self::decompress) or
-    /// [`decompress_append`](Self::decompress_append) call may produce, all
-    /// frames of the input together; `None`, the default, is no limit. Set
+    /// Limits what one [`decompress`](Self::decompress),
+    /// [`decompress_append`](Self::decompress_append) or
+    /// [`decompress_with_prefix`](Self::decompress_with_prefix) call may
+    /// produce, all frames of the input together; `None`, the default, is no limit. Set
     /// one for input you don't trust: a few bytes can decompress to
     /// gigabytes.
     ///
