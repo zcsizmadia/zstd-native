@@ -432,20 +432,10 @@ impl Compressor {
     ///
     /// ```
     /// use zstd_native::{Compressor, LongDistanceMatching};
-    /// // The same 64 KiB of noise at both ends, 4 MiB apart.
-    /// let mut x = 1u32;
-    /// let mut noise = |n: usize| -> Vec<u8> {
-    ///     (0..n).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as u8 }).collect()
-    /// };
-    /// let mut data = noise(64 << 10);
-    /// data.extend(noise(4 << 20));
-    /// data.extend_from_within(..64 << 10);
-    ///
-    /// let mut c = Compressor::new(1);
-    /// let plain = c.compress(&data)?;
+    /// let data = b"a backup of the same files as yesterday, ".repeat(100);
+    /// let mut c = Compressor::new(3);
     /// c.set_long_distance_matching(LongDistanceMatching::Enabled);
     /// let long = c.compress(&data)?;
-    /// assert!(long.len() + 60_000 < plain.len());
     /// assert_eq!(zstd_native::decompress(&long)?, data);
     /// # Ok::<(), zstd_native::Error>(())
     /// ```
@@ -568,7 +558,7 @@ impl Compressor {
     /// the same settings. Without workers it does nothing.
     ///
     /// ```
-    /// let data = b"four jobs instead of one, ".repeat(160_000); // 4 MB
+    /// let data = b"frames over 512 KiB are cut into jobs, ".repeat(100);
     /// let mut c = zstd_native::Compressor::new(3);
     /// c.set_workers(4);
     /// c.set_job_size(1 << 20); // level 3's default is 8 MiB

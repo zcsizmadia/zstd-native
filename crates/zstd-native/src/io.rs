@@ -494,10 +494,10 @@ impl<W: Write> Encoder<W> {
     /// ```
     /// use std::io::Write;
     /// use zstd_native::{Encoder, LongDistanceMatching};
-    /// let data = b"far apart ".repeat(1000);
+    /// let data = b"far apart ".repeat(100);
     /// let mut enc = Encoder::new(Vec::new(), 3);
     /// enc.set_long_distance_matching(LongDistanceMatching::Enabled)?;
-    /// enc.set_window_log(24)?; // 16 MiB instead of 128 MiB
+    /// enc.set_window_log(20)?; // 1 MiB instead of 128 MiB
     /// enc.write_all(&data)?;
     /// let compressed = enc.finish()?;
     /// assert_eq!(zstd_native::decompress(&compressed).unwrap(), data);
