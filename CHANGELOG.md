@@ -9,6 +9,13 @@ section.
 
 ## [Unreleased]
 
+### Performance
+- **Faster decompression of frames with a dictionary on AMD** (#111): the
+  asm sequence loop copies 32 bytes of a match up front, and picks the
+  match's source, dictionary or output, without a branch. EPYC 7543: 1.09x
+  as fast for 4 KiB frames, 1.13x for 16 KiB, 1.04x for 1 KiB, and
+  unchanged for 256 bytes.
+
 ### Changed
 - **Stricter decoding of invalid frames** (#150): these are rejected as
   `Corrupted`, as libzstd will after 1.6.0. No libzstd compressor writes

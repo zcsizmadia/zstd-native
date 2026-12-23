@@ -13,10 +13,10 @@
 //!   state) and when fewer than 16 bytes of the bitstream remain before
 //!   the reader's window (the sentinel reader's reloads are unchecked);
 //! - a sequence whose literals or output (with `WILDCOPY_OVERLENGTH` of
-//!   slack) don't fit, whose match is less than 8 bytes into the frame,
-//!   starts in the dictionary with an offset under 16, crosses the
-//!   dictionary's end (or comes within 32 bytes of it), or reaches past
-//!   the dictionary, is decoded but not executed: the asm returns it as
+//!   slack) don't fit, whose offset is under 16 with less than 8 bytes of
+//!   the frame before the match, whose match starts in the dictionary and
+//!   crosses its end (or comes within 32 bytes of it), or reaches past the
+//!   dictionary, is decoded but not executed: the asm returns it as
 //!   `pending` and the caller executes it with the Rust code (which also
 //!   reports the corrupt ones).
 //!
@@ -39,10 +39,17 @@
 //! (one `dec` per sequence, off every dependency chain). No live value is
 //! spilled.
 //!
-//! The copies: literals and matches with offsets of 16 or more copy 32
-//! bytes up front (meta/zstd#5067), then 32 per step; offsets under 16 use
-//! the byte-shuffle copies of `block::copy::shuffle` (`init`, `back` and
-//! `adv` tables).
+//! The copies: matches with offsets of 16 or more copy 32 bytes up front,
+//! then 32 per step, as libzstd after 1.6.0 (meta/zstd#5155): a branch on
+//! more than 16 bytes mispredicts often, one on more than 32 rarely.
+//! Literals copy 16 up front (32 measured slower), then 32 per step.
+//! Offsets under 16 use the byte-shuffle copies of `block::copy::shuffle`
+//! (`init`, `back` and `adv` tables).
+//!
+//! Whether a match starts in the dictionary or in the output is close to
+//! random in small frames, so it isn't a branch: `match - offset` is moved
+//! by the distance from the frame's start to the dictionary's end with a
+//! `cmov`.
 //!
 //! Uses BMI1/BMI2 (`tzcnt`, `shrx`, `shlx`, `bzhi`) and SSSE3 (`pshufb`):
 //! call only when the CPU has them (`cpu::Features::bmi2` checks all).
@@ -171,7 +178,8 @@ macro_rules! copy32 {
 
 /// The loop. Stack frame: the argument pointer (0), the sequence counter
 /// (8), the bitstream limit (16), literal end (24), output end (32), frame
-/// start (40), dictionary end (48) and length (56), shuffle tables (64)
+/// start (40), the distance from the frame start to the dictionary's end
+/// (48), the dictionary's length (56), shuffle tables (64)
 /// and repeat offset 3 (72).
 macro_rules! seq_loop {
     () => {
@@ -203,6 +211,7 @@ macro_rules! seq_loop {
             "mov rcx, qword ptr [rax + 120]\n",
             "mov qword ptr [rsp + 40], rcx\n",
             "mov rcx, qword ptr [rax + 128]\n",
+            "sub rcx, qword ptr [rax + 120]\n",
             "mov qword ptr [rsp + 48], rcx\n",
             "mov rcx, qword ptr [rax + 136]\n",
             "mov qword ptr [rsp + 56], rcx\n",
@@ -266,12 +275,30 @@ macro_rules! seq_loop {
             "cmp rax, qword ptr [rsp + 32]\n",
             "ja 36f\n",
             "mov rax, rdi\n",
+            // rax = output before the match in the frame. The offset is at
+            // most that plus the dictionary (so a corrupt one, all ones,
+            // stops here).
             "sub rax, qword ptr [rsp + 40]\n",
-            "cmp r13, rax\n",
-            "ja 35f\n",
-            "cmp rax, 8\n",
+            "mov r15, qword ptr [rsp + 56]\n",
+            "add r15, rax\n",
+            "cmp r13, r15\n",
+            "ja 36f\n",
+            // r15 = where the match starts before the dictionary's end,
+            // minus 1: negative if it starts in the output. Unsigned, that
+            // is far over `match length + 31`; a match in the dictionary
+            // within 32 bytes of its end is under it.
+            "mov r15, r13\n",
+            "sub r15, rax\n",
+            "dec r15\n",
+            "lea rax, [rdx + 31]\n",
+            "cmp r15, rax\n",
             "jb 36f\n",
-            "mov rax, rdi\n",
+            // The match source: `match - offset`, plus the distance from the
+            // frame's start to the dictionary's end if it starts there.
+            "xor eax, eax\n",
+            "test r15, r15\n",
+            "cmovns rax, qword ptr [rsp + 48]\n",
+            "add rax, rdi\n",
             "sub rax, r13\n",
             // Literals: rax = match source, rdi = match destination.
             "40:\n",
@@ -283,11 +310,10 @@ macro_rules! seq_loop {
             "27:\n",
             "cmp r13, 16\n",
             "jb 31f\n",
-            // Match, offset 16 or more (or in the dictionary).
+            // Match, offset 16 or more.
             "28:\n",
-            "movdqu xmm0, xmmword ptr [rax]\n",
-            "movdqu xmmword ptr [rdi], xmm0\n",
-            "cmp rdx, 16\n",
+            copy32!("rdi", "rax"),
+            "cmp rdx, 32\n",
             "ja 29f\n",
             "30:\n",
             "lea rbx, [rdi + rdx]\n",
@@ -357,9 +383,9 @@ macro_rules! seq_loop {
             "jmp 27b\n",
             // Matches over 16 bytes: rdi + rdx stays the match end.
             "29:\n",
-            "add rax, 16\n",
-            "add rdi, 16\n",
-            "sub rdx, 16\n",
+            "add rax, 32\n",
+            "add rdi, 32\n",
+            "sub rdx, 32\n",
             "41:\n",
             copy32!("rdi", "rax"),
             "add rax, 32\n",
@@ -367,9 +393,14 @@ macro_rules! seq_loop {
             "sub rdx, 32\n",
             "ja 41b\n",
             "jmp 30b\n",
-            // Offsets under 16 (8 or more output bytes before the match):
-            // the shuffle copies. rbx is free until 30.
+            // Offsets under 16 (never in the dictionary: those are within 32
+            // bytes of its end), with 8 or more output bytes before the
+            // match: the shuffle copies. rbx is free until 30.
             "31:\n",
+            "mov rbx, rdi\n",
+            "sub rbx, qword ptr [rsp + 40]\n",
+            "cmp rbx, 8\n",
+            "jb 35f\n",
             "mov rcx, qword ptr [rsp + 64]\n",
             "mov rbx, r13\n",
             "shl rbx, 4\n",
@@ -408,25 +439,13 @@ macro_rules! seq_loop {
             "cmp rax, rbx\n",
             "jb 34b\n",
             "jmp 30b\n",
-            // The match starts in the dictionary (rax = output before it in
-            // the frame): only whole, with 32 readable bytes after it and an
-            // offset of 16 or more.
-            "35:\n",
-            "neg rax\n",
-            "add rax, r13\n",
-            "cmp rax, qword ptr [rsp + 56]\n",
-            "ja 36f\n",
-            "cmp r13, 16\n",
-            "jb 36f\n",
-            "sub rax, 32\n",
-            "jb 36f\n",
-            "cmp rax, rdx\n",
-            "jb 36f\n",
-            "add rax, 32\n",
-            "neg rax\n",
-            "add rax, qword ptr [rsp + 48]\n",
-            "jmp 40b\n",
             // Pending: decoded (states updated, counted), not executed.
+            // Too close to the frame's start for the shuffle copies: back to
+            // before the literals (rcx is still their length).
+            "35:\n",
+            "mov rbx, rdi\n",
+            "sub rbx, rcx\n",
+            "sub rbp, rcx\n",
             "36:\n",
             "mov rax, qword ptr [rsp]\n",
             "mov qword ptr [rax + 152], rcx\n",
