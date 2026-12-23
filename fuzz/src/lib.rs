@@ -177,6 +177,16 @@ pub fn c_decompress(src: &[u8], cap: usize, dict: Option<&[u8]>) -> Result<Vec<u
     Ok(out)
 }
 
+/// As [`c_decompress`], with `prefix` as raw content for every frame
+/// (`ZSTD_DCtx_refPrefix`).
+pub fn c_decompress_prefix(src: &[u8], cap: usize, prefix: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut d = DCtx::create();
+    d.ref_prefix(prefix).map_err(c_error)?;
+    let mut out = Vec::with_capacity(cap);
+    d.decompress(&mut out, src).map_err(c_error)?;
+    Ok(out)
+}
+
 /// What a streaming decode did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamResult {
@@ -274,13 +284,15 @@ pub enum EncDict {
     Loaded(DictSpec),
     /// `ZSTD_createCDict(dict, level)` + `ZSTD_CCtx_refCDict`
     Prepared(DictSpec),
+    /// `ZSTD_CCtx_refPrefix`, for the first frame
+    Prefix(DictSpec),
 }
 
 impl EncDict {
     pub fn spec(&self) -> Option<&DictSpec> {
         match self {
             EncDict::None => None,
-            EncDict::Loaded(s) | EncDict::Prepared(s) => Some(s),
+            EncDict::Loaded(s) | EncDict::Prepared(s) | EncDict::Prefix(s) => Some(s),
         }
     }
 }
@@ -466,6 +478,9 @@ impl EncParams {
 /// then reported as a memory allocation error; so the check is
 /// `ZSTD_createCDict` for both kinds.
 pub fn c_accepts_dict(p: &EncParams) -> bool {
+    if let EncDict::Prefix(_) = p.dict {
+        return true; // raw content
+    }
     match p.dict.spec().and_then(|s| s.bytes()) {
         Some(d) => CDict::try_create(&d, p.level()).is_some(),
         None => true,
@@ -484,6 +499,8 @@ pub struct RawCCtx {
     /// The prepared dictionary it references (`ZSTD_CCtx_refCDict`), freed
     /// after the context.
     cdict: Option<NonNull<ZSTD_CDict>>,
+    /// The prefix it references (`ZSTD_CCtx_refPrefix`).
+    prefix: Vec<u8>,
 }
 
 impl Drop for RawCCtx {
@@ -515,7 +532,27 @@ impl RawCCtx {
     pub fn create() -> Self {
         // SAFETY: no arguments; a null result (allocation failure) panics.
         let cctx = NonNull::new(unsafe { zstd_sys::ZSTD_createCCtx() }).expect("ZSTD_createCCtx");
-        RawCCtx { cctx, cdict: None }
+        RawCCtx {
+            cctx,
+            cdict: None,
+            prefix: Vec::new(),
+        }
+    }
+
+    /// `ZSTD_CCtx_refPrefix` of a copy of `prefix`, once per context.
+    pub fn ref_prefix(&mut self, prefix: &[u8]) -> Result<(), usize> {
+        assert!(self.prefix.is_empty());
+        self.prefix = prefix.to_vec();
+        // SAFETY: a valid context, and a buffer that stays in place until
+        // after the context is freed.
+        c_result(unsafe {
+            zstd_sys::ZSTD_CCtx_refPrefix(
+                self.cctx.as_ptr(),
+                self.prefix.as_ptr().cast(),
+                self.prefix.len(),
+            )
+        })
+        .map(drop)
     }
 
     /// `ZSTD_CCtx_setParameter`, for the parameters the targets use.
@@ -682,6 +719,11 @@ pub fn c_context(p: &EncParams) -> RawCCtx {
                 c.ref_new_cdict(&d, p.level()).expect("ZSTD_CCtx_refCDict");
             }
         }
+        EncDict::Prefix(s) => {
+            if let Some(d) = s.bytes() {
+                c.ref_prefix(&d).expect("ZSTD_CCtx_refPrefix");
+            }
+        }
     }
     c
 }
@@ -739,6 +781,11 @@ pub fn native_encoder(p: &EncParams) -> Option<zstd_native::StreamEncoder> {
             if let Some(d) = s.bytes() {
                 let cd = zstd_native::EncoderDictionary::new(&d, p.level()).ok()?;
                 e.set_prepared_dictionary(&cd).unwrap();
+            }
+        }
+        EncDict::Prefix(s) => {
+            if let Some(d) = s.bytes() {
+                e.set_prefix(&zstd_native::Prefix::from(&d[..])).unwrap();
             }
         }
     }

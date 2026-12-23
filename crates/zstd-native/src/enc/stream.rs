@@ -359,6 +359,22 @@ impl StreamEncoder {
         Ok(())
     }
 
+    /// Compresses the next frame, and only that one, against `prefix`
+    /// (libzstd's `ZSTD_CCtx_refPrefix`), replacing any dictionary; an
+    /// empty one removes it. See [`Prefix`](crate::Prefix) for an example
+    /// and for the settings large files need.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_prefix(&mut self, prefix: &crate::Prefix) -> Result<()> {
+        if self.stage != Stage::Init {
+            return Err(Error::StageWrong);
+        }
+        self.dict = DictSlot::prefix(prefix);
+        Ok(())
+    }
+
     /// Sets the match finding strategy of the next frames (see
     /// [`Compressor::set_strategy`](crate::Compressor::set_strategy)). This
     /// and the other compression parameter setters work between frames

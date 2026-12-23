@@ -155,6 +155,20 @@ parameters:
 let dict = zstd_native::train_dictionary(&samples, 100 << 10)?; // samples: &[Vec<u8>]
 ```
 
+A file can also be compressed against its previous version, like
+`zstd --patch-from` (libzstd's `ZSTD_CCtx_refPrefix`). The frame then holds
+little more than the changes. For files larger than a few megabytes, see the
+settings in [examples/patch.rs](crates/zstd-native/examples/patch.rs):
+
+```rust
+let old = zstd_native::Prefix::from(old_file); // a Vec<u8>, not copied
+let mut c = zstd_native::Compressor::new(3);
+c.set_prefix(&old); // for the next frame
+let patch = c.compress(&new_file)?;
+
+let new_file = zstd_native::Decompressor::new().decompress_with_prefix(&patch, &old)?;
+```
+
 Multithreaded compression, with `std`. The output is the same as libzstd's
 with `ZSTD_c_nbWorkers` set to the same number:
 
@@ -223,16 +237,14 @@ flush pattern, and covers:
 
 - every level from the negative ones to 22 and every strategy, with
   libzstd's block splitters;
-- dictionaries, attached, copied or reloaded as libzstd would;
+- dictionaries, attached, copied or reloaded as libzstd would, and prefixes;
 - long distance matching, set with `set_long_distance_matching` or where
   libzstd turns it on by itself (levels 16 and up, with large inputs);
 - multithreaded compression, for the same worker count, job size and
   overlap.
 
 It's tested on every dataset and size edge, and fuzzed with arbitrary
-parameters (see [How it's tested](#how-its-tested)). Not ported yet:
-prefix dictionaries (`ZSTD_CCtx_refPrefix`,
-[#153](https://github.com/zcsizmadia/zstd-native/issues/153)).
+parameters (see [How it's tested](#how-its-tested)).
 Another libzstd release can change libzstd's output, which is why the version names the release
 it matches.
 
@@ -269,7 +281,7 @@ decompressor, `decompress_to_slice` stops at the end of its slice, and
 | Streaming: `std::io::Read` / `Write`, push API without `std` | yes | yes |
 | Skippable frames as data (`SkippableFrame`), frame sizes without decompressing (`frame_compressed_size`, `decompress_bound`, `decompressed_size`) | yes | yes |
 | `no_std` + `alloc` | yes | yes |
-| Prefix dictionaries (`refPrefix`) | yes, as a raw-content `Dictionary` | not yet |
+| Prefixes, for patches (`ZSTD_CCtx_refPrefix`, `ZSTD_DCtx_refPrefix`) | yes | yes |
 | Legacy formats (zstd 0.x) | no (libzstd 1.6.0 also rejects them by default) | no |
 
 ## How it's tested

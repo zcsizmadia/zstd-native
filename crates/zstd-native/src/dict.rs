@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::fse::SeqTables;
 use crate::fse::{self, LL_KIND, ML_KIND, OF_KIND};
 use crate::huf::HufDt;
+use crate::prefix::Prefix;
 
 const DICT_MAGIC: u32 = 0xEC30_A437;
 
@@ -26,7 +27,7 @@ pub struct Dictionary {
 
 struct Inner {
     id: u32,
-    content: Vec<u8>,
+    content: Arc<Vec<u8>>,
     /// Entropy tables of a zstd-format dictionary; `None` for raw content.
     entropy: Option<Box<DictEntropy>>,
 }
@@ -98,7 +99,7 @@ impl Dictionary {
         Ok(Dictionary {
             inner: Arc::new(Inner {
                 id,
-                content: data[p..].to_vec(),
+                content: Arc::new(data[p..].to_vec()),
                 entropy: Some(ent),
             }),
         })
@@ -106,13 +107,7 @@ impl Dictionary {
 
     /// A raw content dictionary (ID 0): `data` is only history for matches.
     pub fn raw(data: &[u8]) -> Dictionary {
-        Dictionary {
-            inner: Arc::new(Inner {
-                id: 0,
-                content: data.to_vec(),
-                entropy: None,
-            }),
-        }
+        Prefix::from(data).into()
     }
 
     /// The dictionary ID (0 for raw content).
@@ -132,5 +127,20 @@ impl Dictionary {
     /// The entropy tables and repeat offsets frames start with.
     pub(crate) fn entropy(&self) -> Option<&DictEntropy> {
         self.inner.entropy.as_deref()
+    }
+}
+
+/// A raw content dictionary that shares the prefix's buffer, to decompress
+/// a stream made with it ([`StreamDecoder`](crate::StreamDecoder),
+/// [`Decoder`](crate::Decoder)).
+impl From<Prefix> for Dictionary {
+    fn from(prefix: Prefix) -> Self {
+        Dictionary {
+            inner: Arc::new(Inner {
+                id: 0,
+                content: prefix.shared(),
+                entropy: None,
+            }),
+        }
     }
 }

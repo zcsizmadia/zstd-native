@@ -45,8 +45,13 @@
 //!
 //! Not ported: dedicated dictionary search (`ZSTD_c_enableDedicatedDictSearch`,
 //! off by default), the `ZSTD_c_forceAttachDict` and `ZSTD_c_dictIDFlag`
-//! parameters (their defaults are what this does), prefix dictionaries
-//! (`ZSTD_CCtx_refPrefix`).
+//! parameters (their defaults are what this does).
+//!
+//! # Prefixes (`ZSTD_CCtx_refPrefix`)
+//!
+//! A prefix is raw content for one frame ([`DictSlot::Prefix`]), always
+//! loaded into the context's tables with the frame's parameters. It is a
+//! [`CDict`] without tables of its own.
 //!
 //! With long distance matching, a raw-content dictionary loaded into the
 //! context's tables is also loaded into the LDM table (see the `ldm`
@@ -71,6 +76,7 @@ use super::seq_store::{REP_START_VALUE, hash_at, highbit32};
 use super::sequences::FseRepeat;
 use crate::error::{Error, Result};
 use crate::fse::{LL_FSE_LOG, MAX_LL, MAX_ML, MAX_OFF, ML_FSE_LOG};
+use crate::prefix::Prefix;
 
 /// `ZSTD_MAGIC_DICTIONARY`.
 const DICT_MAGIC: u32 = 0xEC30_A437;
@@ -101,7 +107,7 @@ const ATTACH_DICT_SIZE_CUTOFFS: [u64; 10] = [
 pub(crate) struct CDict {
     /// The dictionary as given (`dictContent`; `dictContentSize` is its
     /// length, entropy header included).
-    pub(crate) content: Vec<u8>,
+    pub(crate) content: Arc<Vec<u8>>,
     /// `dictID` (0 for raw content).
     pub(crate) dict_id: u32,
     /// `compressionLevel`: the level frames using it take; 0
@@ -119,6 +125,8 @@ pub(crate) struct CDict {
     /// Where the content loaded into the tables starts (after a zstd
     /// dictionary's header); `None` for a dictionary under 8 bytes.
     load_start: Option<usize>,
+    /// A prefix ([`prefix`](Self::prefix)), without tables.
+    pub(crate) prefix: bool,
 }
 
 impl core::fmt::Debug for CDict {
@@ -240,7 +248,7 @@ impl CDict {
             level
         };
         Ok(CDict {
-            content: data.to_vec(),
+            content: Arc::new(data.to_vec()),
             dict_id,
             level,
             cparams,
@@ -249,7 +257,28 @@ impl CDict {
             entropy,
             rep,
             load_start,
+            prefix: false,
         })
+    }
+
+    /// The prefix of `ZSTD_CCtx_refPrefix` (`cctx->prefixDict`): raw
+    /// content without tables of its own, only ever loaded into a
+    /// context's ([`load_into`](Self::load_into)).
+    pub(crate) fn prefix(prefix: &Prefix) -> CDict {
+        let content = prefix.shared();
+        let cparams = get_cparams_internal(0, CONTENTSIZE_UNKNOWN, 0, CParamMode::NoAttachDict);
+        CDict {
+            load_start: (content.len() >= 8).then_some(0),
+            content,
+            dict_id: 0,
+            level: 0,
+            cparams,
+            use_row: false,
+            ms: MatchState::empty(cparams),
+            entropy: EntropyTables::new(),
+            rep: REP_START_VALUE,
+            prefix: true,
+        }
     }
 
     /// `ZSTD_compress_insertDictionary` of this dictionary into a
@@ -284,6 +313,10 @@ impl CDict {
 /// `ZSTD_c_forceAttachDict`, no `forceWindow`).
 pub(crate) fn should_attach(cd: &CDict, pledged_src_size: u64) -> bool {
     let cutoff = ATTACH_DICT_SIZE_CUTOFFS[cd.cparams.strategy as usize];
+    // (a prefix is not a CDict)
+    if cd.prefix {
+        return false;
+    }
     pledged_src_size <= cutoff || pledged_src_size == CONTENTSIZE_UNKNOWN
 }
 
@@ -294,6 +327,7 @@ pub(crate) fn should_attach(cd: &CDict, pledged_src_size: u64) -> bool {
 pub(crate) fn use_cdict_tables(cd: &CDict, pledged_src_size: u64) -> bool {
     let len = cd.content.len() as u64;
     len > 0
+        && !cd.prefix
         && (pledged_src_size < USE_CDICT_PARAMS_SRCSIZE_CUTOFF
             || pledged_src_size < len * USE_CDICT_PARAMS_DICTSIZE_MULTIPLIER
             || pledged_src_size == CONTENTSIZE_UNKNOWN
@@ -723,9 +757,19 @@ pub(crate) enum DictSlot {
     },
     /// `ZSTD_CCtx_refCDict`: frames take its level.
     Prepared(Arc<CDict>),
+    /// `ZSTD_CCtx_refPrefix`: for the next frame only.
+    Prefix(Prefix),
 }
 
 impl DictSlot {
+    /// `ZSTD_CCtx_refPrefix(prefix)`: no dictionary if it is empty.
+    pub(crate) fn prefix(prefix: &Prefix) -> DictSlot {
+        if prefix.is_empty() {
+            return DictSlot::None;
+        }
+        DictSlot::Prefix(prefix.clone())
+    }
+
     /// `ZSTD_CCtx_loadDictionary(dict)`: no dictionary if `dict` is
     /// empty. A zstd-format dictionary's header is checked now (libzstd
     /// checks it when the first frame starts).
@@ -772,6 +816,11 @@ impl DictSlot {
             // Let the cdict's compression level take priority over the
             // requested params.
             DictSlot::Prepared(cd) => Ok((Some(cd.clone()), cd.level)),
+            DictSlot::Prefix(p) => {
+                let cd = Arc::new(CDict::prefix(p));
+                *self = DictSlot::None; // single usage
+                Ok((Some(cd), level))
+            }
         }
     }
 }

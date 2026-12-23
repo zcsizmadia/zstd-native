@@ -30,6 +30,12 @@ section.
   the same dictionaries, byte for byte, 1.07-1.16x as fast as C on the EPYC
   7543. `DictionaryTrainer::finalize` makes
   a dictionary from your own content (`ZDICT_finalizeDictionary`).
+- **Prefixes** (#153), to compress a file against its previous version as
+  `zstd --patch-from` does (`ZSTD_CCtx_refPrefix`): `set_prefix` on
+  `Compressor`, `StreamEncoder` and `Encoder`, for one frame, and
+  `Decompressor::decompress_with_prefix`, which doesn't copy the prefix.
+  `Prefix` holds a shared buffer, and converts to a `Dictionary` for the
+  streaming decoders. New example: `patch`.
 
 ### Performance
 - **Faster decompression of frames with a dictionary on AMD** (#111): the

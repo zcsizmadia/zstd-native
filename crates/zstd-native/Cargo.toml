@@ -25,5 +25,9 @@ std = []
 ## For testing the fallbacks: it changes speed, never results.
 portable = []
 
+[[example]]
+name = "patch"
+required-features = ["std"]
+
 [lints]
 workspace = true

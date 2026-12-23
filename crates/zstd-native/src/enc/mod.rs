@@ -683,7 +683,18 @@ impl Compressor {
         self.dict = cdict::DictSlot::Prepared(dict.inner.clone());
     }
 
-    /// Removes the dictionary.
+    /// Compresses the next frame, and only that one, against `prefix`
+    /// (libzstd's `ZSTD_CCtx_refPrefix`), replacing any dictionary; an
+    /// empty one removes it. See [`Prefix`](crate::Prefix) for an example
+    /// and for the settings large files need.
+    ///
+    /// The frame uses the prefix up even if it fails, for example with
+    /// [`Error::OutputTooSmall`](crate::Error::OutputTooSmall).
+    pub fn set_prefix(&mut self, prefix: &crate::Prefix) {
+        self.dict = cdict::DictSlot::prefix(prefix);
+    }
+
+    /// Removes the dictionary or prefix.
     pub fn clear_dictionary(&mut self) {
         self.dict = cdict::DictSlot::None;
     }

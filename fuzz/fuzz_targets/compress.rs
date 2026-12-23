@@ -3,7 +3,7 @@
 //! and search log, minimum match, target length, literal compression
 //! mode), long distance matching, workers, job size and overlap,
 //! checksum, content size and dictionary ID flags,
-//! loaded or prepared dictionaries from arbitrary bytes), one-shot with a
+//! loaded or prepared dictionaries and prefixes from arbitrary bytes), one-shot with a
 //! reused context or streaming with arbitrary input pieces, flushes,
 //! frame ends and output sizes: the output must be byte-identical with
 //! libzstd's for the same calls, and both libraries must decode it back.
@@ -15,8 +15,9 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use zstd_native::Dictionary;
 use zstd_native_fuzz::{
-    EncDict, EncParams, OUT_CAP, c_accepts_dict, c_context, c_decompress, c_stream_compress,
-    first_diff, first_frame_len, head, native_encoder, native_stream_compress, script_from,
+    EncDict, EncParams, OUT_CAP, c_accepts_dict, c_context, c_decompress, c_decompress_prefix,
+    c_stream_compress, first_diff, first_frame_len, head, native_encoder, native_stream_compress,
+    script_from,
 };
 
 #[derive(Arbitrary, Debug)]
@@ -94,21 +95,30 @@ fuzz_target!(|input: Input| {
     // Both libraries decode it back.
     let dict_bytes = p.dict.spec().and_then(|s| s.bytes());
     zstd_native::__private::set_asm(Some(input.asm));
+    let prefix = matches!(p.dict, EncDict::Prefix(_));
     let mut dec = match &dict_bytes {
-        Some(d) => zstd_native::Decompressor::with_dictionary(Dictionary::new(d).unwrap()),
-        None => zstd_native::Decompressor::new(),
+        Some(d) if !prefix => {
+            zstd_native::Decompressor::with_dictionary(Dictionary::new(d).unwrap())
+        }
+        _ => zstd_native::Decompressor::new(),
     };
-    let back = dec
-        .decompress(&got)
-        .unwrap_or_else(|e| panic!("zstd-native can't decode its own output: {e:?}"));
+    let back = match &dict_bytes {
+        Some(d) if prefix => dec.decompress_with_prefix(&got, d),
+        _ => dec.decompress(&got),
+    }
+    .unwrap_or_else(|e| panic!("zstd-native can't decode its own output: {e:?}"));
     zstd_native::__private::set_asm(None);
     assert!(
         back == content,
         "round trip differs: {}",
         first_diff(&back, &content)
     );
-    let c_back = c_decompress(&got, OUT_CAP.max(content.len()), dict_bytes.as_deref())
-        .unwrap_or_else(|e| panic!("libzstd can't decode the output: {e}"));
+    let cap = OUT_CAP.max(content.len());
+    let c_back = match &dict_bytes {
+        Some(d) if prefix => c_decompress_prefix(&got, cap, d),
+        d => c_decompress(&got, cap, d.as_deref()),
+    }
+    .unwrap_or_else(|e| panic!("libzstd can't decode the output: {e}"));
     assert!(
         c_back == content,
         "libzstd round trip differs: {}",
@@ -132,6 +142,11 @@ fn native_compressor(p: &EncParams) -> zstd_native::Compressor {
                 c.set_prepared_dictionary(
                     &zstd_native::EncoderDictionary::new(&d, p.level()).unwrap(),
                 );
+            }
+        }
+        EncDict::Prefix(s) => {
+            if let Some(d) = s.bytes() {
+                c.set_prefix(&zstd_native::Prefix::from(&d[..]));
             }
         }
     }

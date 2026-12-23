@@ -140,6 +140,7 @@ mod huf_asm;
 mod inspect;
 #[cfg(feature = "std")]
 mod io;
+mod prefix;
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
 mod seq_asm;
 mod stream;
@@ -159,6 +160,7 @@ pub use frame::FrameHeader;
 pub use inspect::{SkippableFrame, decompress_bound, decompressed_size, frame_compressed_size};
 #[cfg(feature = "std")]
 pub use io::{Decoder, Encoder};
+pub use prefix::Prefix;
 pub use stream::{Progress, StreamDecoder};
 pub use xxhash::xxh64;
 
