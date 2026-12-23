@@ -103,15 +103,15 @@ impl Decompressor {
     ///
     /// ```
     /// use zstd_native::{Decompressor, Error};
-    /// let bomb = zstd_native::compress(&vec![0u8; 10 << 20], 3)?;
-    /// assert!(bomb.len() < 1000);
+    /// let bomb = zstd_native::compress(&[0; 20_000], 3)?;
+    /// assert!(bomb.len() < 50);
     ///
     /// let mut d = Decompressor::new();
-    /// d.set_max_output_size(Some(1 << 20));
+    /// d.set_max_output_size(Some(10_000));
     /// assert_eq!(d.decompress(&bomb), Err(Error::OutputTooLarge));
     ///
-    /// d.set_max_output_size(Some(10 << 20));
-    /// assert_eq!(d.decompress(&bomb)?.len(), 10 << 20);
+    /// d.set_max_output_size(Some(20_000));
+    /// assert_eq!(d.decompress(&bomb)?.len(), 20_000);
     /// # Ok::<(), zstd_native::Error>(())
     /// ```
     pub fn set_max_output_size(&mut self, max: Option<usize>) {
