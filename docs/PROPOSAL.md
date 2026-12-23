@@ -230,8 +230,8 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    needs measurements on ARM hardware (#45).
 6. Follow libzstd after 1.6.0 (#42), first the frames its next release
    rejects (#150).
-7. Features: an output size limit (#152), prefix dictionaries (#153), dictionary
-   training (#154), frame inspection (#155).
+7. Features: prefix dictionaries (#153), dictionary training (#154),
+   frame inspection (#155).
 
 ## Benchmarks
 

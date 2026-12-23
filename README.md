@@ -237,6 +237,17 @@ the stricter one. Streaming decompression refuses frames that need a
 window over 2^27 bytes (128 MiB), libzstd's default; `set_window_log_max`
 changes the limit.
 
+A few bytes can decompress to gigabytes, and `decompress` has no limit by
+default. For input you don't trust, set one:
+
+```rust
+let data = zstd_native::decompress_with_limit(&compressed, 16 << 20)?;
+```
+
+`Decompressor::set_max_output_size` does the same for a reused
+decompressor, `decompress_to_slice` stops at the end of its slice, and
+`Decoder` can be read through `std::io::Read::take`.
+
 ## Supported
 
 | Feature | Decode | Encode |

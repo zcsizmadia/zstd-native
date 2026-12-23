@@ -64,6 +64,23 @@ fuzz_target!(|data: &[u8]| {
             );
         }
 
+        // An output limit changes nothing up to the limit, and holds.
+        if a != Err(zstd_native::Error::OutputTooSmall) {
+            let limit = data.first().map_or(0, |&b| usize::from(b) * 300);
+            dec.set_max_output_size(Some(limit));
+            let mut v = Vec::new();
+            let r = dec.decompress_append(data, &mut v);
+            assert!(v.len() <= limit && v.capacity() <= limit + (128 << 10) + 32);
+            match &a_out {
+                Some(a_out) if a_out.len() <= limit => assert!(r.is_ok() && v == *a_out),
+                Some(a_out) => {
+                    assert!(r == Err(zstd_native::Error::OutputTooLarge) && a_out.starts_with(&v))
+                }
+                None => assert!(r.is_err()),
+            }
+            dec.set_max_output_size(None);
+        }
+
         // libzstd must accept what zstd-native accepts, with the same output.
         let c = c_decompress(data, OUT_CAP, None);
         match (&a, &c) {
