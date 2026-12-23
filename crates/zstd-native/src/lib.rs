@@ -143,7 +143,9 @@ mod seq_asm;
 mod stream;
 mod xxhash;
 
-pub use decoder::{Decompressor, content_size, decompress, decompress_to_slice};
+pub use decoder::{
+    Decompressor, content_size, decompress, decompress_to_slice, decompress_with_limit,
+};
 pub use dict::Dictionary;
 pub use enc::{
     CompressProgress, Compressor, EncoderDictionary, EndOp, LiteralCompression,

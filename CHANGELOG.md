@@ -17,6 +17,10 @@ section.
 - **Job settings of multithreaded compression** (#151): `set_job_size` and
   `set_overlap_log` on the same three types (`ZSTD_c_jobSize`,
   `ZSTD_c_overlapLog`).
+- **Output size limit for untrusted input** (#152):
+  `decompress_with_limit` and `Decompressor::set_max_output_size` fail with
+  `OutputTooLarge` instead of producing more, and allocate at most the
+  limit and one block. The default stays unlimited.
 
 ### Performance
 - **Faster decompression of frames with a dictionary on AMD** (#111): the

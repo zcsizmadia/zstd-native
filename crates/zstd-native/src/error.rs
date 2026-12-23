@@ -25,7 +25,10 @@ pub enum Error {
     InvalidDictionary,
     /// The output buffer is too small for the decompressed data.
     OutputTooSmall,
-    /// The decompressed size is larger than this platform can hold in memory.
+    /// The decompressed size is larger than the limit set
+    /// ([`Decompressor::set_max_output_size`](crate::Decompressor::set_max_output_size),
+    /// [`decompress_with_limit`](crate::decompress_with_limit)), or than this
+    /// platform can hold in memory.
     OutputTooLarge,
     /// The compressor got a different amount of input than the pledged
     /// source size.

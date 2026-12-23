@@ -29,12 +29,16 @@ pub struct Decompressor {
     /// it cold (libzstd's `ddictIsCold`: `dctx->dictEnd != dictEnd`), see
     /// `BlockDecoder::dict_cold`.
     dict_end: usize,
+    /// The most output one `decompress` or `decompress_append` call may
+    /// produce ([`Decompressor::set_max_output_size`]).
+    max_output: usize,
 }
 
 impl core::fmt::Debug for Decompressor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Decompressor")
             .field("dict", &self.dict)
+            .field("max_output", &self.max_output)
             .finish_non_exhaustive()
     }
 }
@@ -47,7 +51,8 @@ impl Default for Decompressor {
 
 /// Where a frame's output goes: a growable `Vec` or a fixed slice.
 enum Sink<'a> {
-    Vec(&'a mut Vec<u8>),
+    /// The vector, and the most bytes it may hold.
+    Vec(&'a mut Vec<u8>, usize),
     Slice,
 }
 
@@ -58,6 +63,7 @@ impl Decompressor {
             block: Box::new(BlockDecoder::new()),
             dict: None,
             dict_end: 0,
+            max_output: usize::MAX,
         }
     }
 
@@ -67,6 +73,7 @@ impl Decompressor {
             block: Box::new(BlockDecoder::new()),
             dict: Some(dict),
             dict_end: 0,
+            max_output: usize::MAX,
         }
     }
 
@@ -80,16 +87,48 @@ impl Decompressor {
         self.dict = dict;
     }
 
+    /// Limits what one [`decompress`](Self::decompress) or
+    /// [`decompress_append`](Self::decompress_append) call may produce, all
+    /// frames of the input together; `None`, the default, is no limit. Set
+    /// one for input you don't trust: a few bytes can decompress to
+    /// gigabytes.
+    ///
+    /// A call that would go over the limit fails with
+    /// [`Error::OutputTooLarge`]: at once if a frame header declares a
+    /// larger size, else at the block that goes over it. It allocates at most
+    /// the limit and one block (128 KiB) more.
+    ///
+    /// [`decompress_to_slice`](Self::decompress_to_slice) is limited by its
+    /// slice instead.
+    ///
+    /// ```
+    /// use zstd_native::{Decompressor, Error};
+    /// let bomb = zstd_native::compress(&[0; 20_000], 3)?;
+    /// assert!(bomb.len() < 50);
+    ///
+    /// let mut d = Decompressor::new();
+    /// d.set_max_output_size(Some(10_000));
+    /// assert_eq!(d.decompress(&bomb), Err(Error::OutputTooLarge));
+    ///
+    /// d.set_max_output_size(Some(20_000));
+    /// assert_eq!(d.decompress(&bomb)?.len(), 20_000);
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
+    pub fn set_max_output_size(&mut self, max: Option<usize>) {
+        self.max_output = max.unwrap_or(usize::MAX);
+    }
+
     /// Decompresses every frame in `src` (concatenated frames and skippable
     /// frames are allowed) into a new vector.
+    ///
+    /// The output can be far larger than the input: for input you don't
+    /// trust, see [`set_max_output_size`](Self::set_max_output_size).
     ///
     /// # Errors
     ///
     /// Any [`Error`] for corrupt, truncated or unsupported input.
     pub fn decompress(&mut self, src: &[u8]) -> Result<Vec<u8>> {
-        let mut v = Vec::new();
-        self.decompress_append(src, &mut v)?;
-        Ok(v)
+        self.decompress_max(src, self.max_output)
     }
 
     /// Like [`decompress`](Self::decompress) but appends to `dst`, reusing
@@ -100,12 +139,26 @@ impl Decompressor {
     /// Any [`Error`] for corrupt, truncated or unsupported input; `dst`
     /// then holds the data decoded before the error.
     pub fn decompress_append(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<()> {
+        self.append_max(src, dst, self.max_output)
+    }
+
+    /// [`decompress`](Self::decompress) with at most `max` bytes of output.
+    fn decompress_max(&mut self, src: &[u8], max: usize) -> Result<Vec<u8>> {
+        let mut v = Vec::new();
+        self.append_max(src, &mut v, max)?;
+        Ok(v)
+    }
+
+    /// [`decompress_append`](Self::decompress_append) with at most `max`
+    /// bytes of output.
+    fn append_max(&mut self, src: &[u8], dst: &mut Vec<u8>, max: usize) -> Result<()> {
+        let limit = dst.len().saturating_add(max);
         let mut out = Output {
             ptr: dst.as_mut_ptr(),
             cap: dst.capacity(),
             pos: dst.len(),
         };
-        let res = self.decode_frames(src, &mut out, &mut Sink::Vec(&mut *dst));
+        let res = self.decode_frames(src, &mut out, &mut Sink::Vec(&mut *dst, limit));
         // SAFETY: `out.pos` only advances over bytes the decoder wrote.
         #[allow(unsafe_code)]
         unsafe {
@@ -193,14 +246,21 @@ impl Decompressor {
         let block_max = fh.block_size_max();
         let prefix = out.pos;
 
-        if let Sink::Vec(v) = sink {
+        let limit = match sink {
+            Sink::Vec(_, limit) => *limit,
+            Sink::Slice => usize::MAX,
+        };
+        if let Sink::Vec(v, _) = sink {
             // Room for the whole frame when its size is known (bounded by
             // what the input could possibly expand to), else per block.
             if let Some(cs) = fh.content_size {
+                if cs > (limit - prefix) as u64 {
+                    return Err(Error::OutputTooLarge);
+                }
                 let bound = ((src.len() as u64 / 3) + 1).saturating_mul(BLOCK_SIZE_MAX as u64);
                 let want = cs.min(bound).saturating_add(WILDCOPY_OVERLENGTH as u64);
                 let want = usize::try_from(want).map_err(|_| Error::OutputTooLarge)?;
-                reserve(v, out, want)?;
+                reserve_to(v, out, want, limit)?;
             }
         }
 
@@ -227,8 +287,8 @@ impl Decompressor {
                     if bsize > src.len() - ip {
                         return Err(Error::Truncated);
                     }
-                    if let Sink::Vec(v) = sink {
-                        reserve(v, out, bsize + WILDCOPY_OVERLENGTH)?;
+                    if let Sink::Vec(v, _) = sink {
+                        reserve_to(v, out, bsize + WILDCOPY_OVERLENGTH, limit)?;
                     }
                     if bsize > out.cap - out.pos {
                         return Err(Error::OutputTooSmall);
@@ -256,8 +316,8 @@ impl Decompressor {
                     if ip >= src.len() {
                         return Err(Error::Truncated);
                     }
-                    if let Sink::Vec(v) = sink {
-                        reserve(v, out, bsize + WILDCOPY_OVERLENGTH)?;
+                    if let Sink::Vec(v, _) = sink {
+                        reserve_to(v, out, bsize + WILDCOPY_OVERLENGTH, limit)?;
                     }
                     if bsize > out.cap - out.pos {
                         return Err(Error::OutputTooSmall);
@@ -274,8 +334,8 @@ impl Decompressor {
                     if bsize > src.len() - ip {
                         return Err(Error::Truncated);
                     }
-                    if let Sink::Vec(v) = sink {
-                        reserve(v, out, block_max + WILDCOPY_OVERLENGTH)?;
+                    if let Sink::Vec(v, _) = sink {
+                        reserve_to(v, out, block_max + WILDCOPY_OVERLENGTH, limit)?;
                     }
                     // Once the frame's output fills the window, a block
                     // reaches the last window of it and no dictionary
@@ -299,6 +359,13 @@ impl Decompressor {
                     ip += bsize;
                 }
                 _ => return Err(Error::Corrupted),
+            }
+            // One test per block, after it: the room reserved for a block is
+            // bounded (`reserve_to`), and small frames measured 2% slower
+            // with a test before each kind of block.
+            if out.pos > limit {
+                out.pos = start; // the output stays within the limit
+                return Err(Error::OutputTooLarge);
             }
             if let Some(x) = &mut xxh {
                 // SAFETY: `start..out.pos` was just written.
@@ -329,6 +396,29 @@ impl Decompressor {
     }
 }
 
+/// [`reserve`] for an output of at most `limit` bytes in all: `v` doesn't
+/// grow past the limit and one block, as doubling its capacity could.
+fn reserve_to(v: &mut Vec<u8>, out: &mut Output, extra: usize, limit: usize) -> Result<()> {
+    if out.cap - out.pos >= extra {
+        return Ok(());
+    }
+    if limit == usize::MAX {
+        return reserve(v, out, extra);
+    }
+    let most = (limit - out.pos).saturating_add(BLOCK_SIZE_MAX + WILDCOPY_OVERLENGTH);
+    let extra = extra.max(out.cap.min(most));
+    // SAFETY: as in `reserve`.
+    #[allow(unsafe_code)]
+    unsafe {
+        v.set_len(out.pos)
+    };
+    v.try_reserve_exact(extra)
+        .map_err(|_| Error::OutputTooLarge)?;
+    out.ptr = v.as_mut_ptr();
+    out.cap = v.capacity();
+    Ok(())
+}
+
 /// Makes room for `extra` more bytes after `out.pos` in `v`.
 pub(crate) fn reserve(v: &mut Vec<u8>, out: &mut Output, extra: usize) -> Result<()> {
     if out.cap - out.pos >= extra {
@@ -354,11 +444,34 @@ pub(crate) fn reserve(v: &mut Vec<u8>, out: &mut Output, extra: usize) -> Result
 /// # Ok::<(), zstd_native::Error>(())
 /// ```
 ///
+/// The output can be far larger than the input: a few bytes can decompress
+/// to gigabytes. For input you don't trust, use [`decompress_with_limit`].
+///
 /// # Errors
 ///
 /// Any [`Error`] for corrupt, truncated or unsupported input.
 pub fn decompress(src: &[u8]) -> Result<Vec<u8>> {
     with_cached(|d| d.decompress(src))
+}
+
+/// Decompresses every frame in `src` into a new vector of at most
+/// `max_size` bytes, for input you don't trust (see
+/// [`Decompressor::set_max_output_size`]).
+///
+/// ```
+/// use zstd_native::{Error, decompress_with_limit};
+/// let compressed = zstd_native::compress(&[b'a'; 5000], 3)?;
+/// assert_eq!(decompress_with_limit(&compressed, 5000)?, [b'a'; 5000]);
+/// assert_eq!(decompress_with_limit(&compressed, 4999), Err(Error::OutputTooLarge));
+/// # Ok::<(), zstd_native::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// [`Error::OutputTooLarge`] if the output is larger than `max_size`, or
+/// any other [`Error`] for corrupt, truncated or unsupported input.
+pub fn decompress_with_limit(src: &[u8], max_size: usize) -> Result<Vec<u8>> {
+    with_cached(|d| d.decompress_max(src, max_size))
 }
 
 /// Decompresses every frame in `src` into `dst`, returning the size.
