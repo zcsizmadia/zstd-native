@@ -246,8 +246,11 @@ impl Decompressor {
                     ip += bsize;
                 }
                 1 => {
-                    // RLE: `bsize` copies of one byte.
-                    if bsize > block_max {
+                    // RLE: `bsize` copies of one byte. Its compressed size, 1,
+                    // counts too: with a window of 0 even an RLE block of 0
+                    // bytes is too large (libzstd's streaming decoder, and
+                    // its one-shot one after 1.6.0, meta/zstd#5102).
+                    if bsize.max(1) > block_max {
                         return Err(Error::Corrupted);
                     }
                     if ip >= src.len() {
