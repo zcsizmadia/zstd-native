@@ -116,14 +116,10 @@ impl MtParams {
         };
     }
 
-    /// Sets the overlap log.
-    ///
-    /// # Panics
-    ///
-    /// If `log` is over 9.
+    /// Sets the overlap log as `ZSTD_c_overlapLog` does (lowered to
+    /// `ZSTD_OVERLAPLOG_MAX`).
     pub(crate) fn set_overlap_log(&mut self, log: u32) {
-        assert!(log <= 9, "overlap log out of range");
-        self.overlap_log = log;
+        self.overlap_log = log.min(9);
     }
 
     /// `ZSTD_CCtx_init_compressStream2`'s choice: multithreaded with

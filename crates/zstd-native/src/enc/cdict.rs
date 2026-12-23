@@ -271,15 +271,12 @@ pub(crate) fn use_cdict_tables(cd: &CDict, pledged_src_size: u64) -> bool {
 /// The parameters of a frame of `pledged` bytes (`None`: unknown) at
 /// `level` with the dictionary `cd` (`ZSTD_CCtx_init_compressStream2`:
 /// `ZSTD_getCParamMode`, then `ZSTD_getCParamsFromCCtxParams` with the
-/// dictionary's size and the parameters `ov` set on the compressor). With
-/// `force_ldm` (`ZSTD_c_enableLongDistanceMatching` set), the window log
-/// defaults to `ZSTD_LDM_DEFAULT_WINDOW_LOG` instead of the level's.
+/// dictionary's size and the parameters `ov` set on the compressor).
 pub(crate) fn frame_cparams(
     level: i32,
     cd: Option<&CDict>,
     pledged: Option<u64>,
     ov: &CParamOverrides,
-    force_ldm: bool,
 ) -> Result<CParams> {
     let size = pledged.unwrap_or(CONTENTSIZE_UNKNOWN);
     let dict_size = cd.map_or(0, |c| c.content.len() as u64);
@@ -288,10 +285,7 @@ pub(crate) fn frame_cparams(
         _ => CParamMode::NoAttachDict,
     };
     let mut cp = get_cparams_internal(level, size, dict_size, mode);
-    if force_ldm {
-        cp.window_log = super::ldm::LDM_DEFAULT_WINDOW_LOG;
-    }
-    ov.apply(&mut cp); // ZSTD_overrideCParams
+    ov.apply(&mut cp);
     let cp = adjust_cparams_internal(cp, size, dict_size, mode, ParamSwitch::Auto);
     // Only the table size overrides reach tables too large (every level's
     // fit, see the `tables_fit` test), so frames without them skip the
@@ -843,14 +837,8 @@ mod tests {
             for &n in &sizes {
                 let data = &src[..n];
                 let pledged = Some(n as u64);
-                let cp = frame_cparams(
-                    cd.level,
-                    Some(&cd),
-                    pledged,
-                    &CParamOverrides::default(),
-                    false,
-                )
-                .unwrap();
+                let cp = frame_cparams(cd.level, Some(&cd), pledged, &CParamOverrides::default())
+                    .unwrap();
                 let mut slot = None;
                 let fc = FrameCompressor::start_frame(&mut slot, cp, Some(&cd), pledged, false);
                 let attached = fc.ms.dms;

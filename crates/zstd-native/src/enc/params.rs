@@ -75,9 +75,26 @@ pub enum LiteralCompression {
     Disabled,
 }
 
+/// Whether long distance matching is used (libzstd's
+/// `ZSTD_c_enableLongDistanceMatching`, see
+/// [`Compressor::set_long_distance_matching`](crate::Compressor::set_long_distance_matching)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LongDistanceMatching {
+    /// `ZSTD_ps_auto`, the default: used with [`Strategy::BtOpt`] and above
+    /// when the window is at least 128 MiB (level 22 on inputs over 64 MiB
+    /// or of unknown size).
+    #[default]
+    Auto,
+    /// `ZSTD_ps_enable`: always used, with a window of 128 MiB unless a
+    /// window log is set.
+    Enabled,
+    /// `ZSTD_ps_disable`: never used.
+    Disabled,
+}
+
 /// The advanced compression parameters set on a compressor (libzstd's
-/// `ZSTD_CCtx_params`: `cParams`, where 0 keeps the level's value, and
-/// `literalCompressionMode`).
+/// `ZSTD_CCtx_params`: `cParams`, where 0 keeps the level's value,
+/// `literalCompressionMode` and `ldmParams.enableLdm`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CParamOverrides {
     /// `ZSTD_c_windowLog`
@@ -96,6 +113,8 @@ pub(crate) struct CParamOverrides {
     pub(crate) strategy: Option<Strategy>,
     /// `ZSTD_c_literalCompressionMode`
     pub(crate) literals: LiteralCompression,
+    /// `ZSTD_c_enableLongDistanceMatching`
+    pub(crate) ldm: LongDistanceMatching,
     /// zstd-native's own choices, not libzstd's (see
     /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical)).
     pub(crate) native: bool,
@@ -153,8 +172,14 @@ impl CParamOverrides {
         Ok(())
     }
 
-    /// `ZSTD_overrideCParams`: the set parameters replace the level's.
+    /// `ZSTD_getCParamsFromCCtxParams`' changes to the level's parameters:
+    /// with long distance matching enabled, the window log is
+    /// `ZSTD_LDM_DEFAULT_WINDOW_LOG`; then the set parameters replace the
+    /// level's (`ZSTD_overrideCParams`).
     pub(crate) fn apply(&self, cp: &mut CParams) {
+        if self.ldm == LongDistanceMatching::Enabled {
+            cp.window_log = super::ldm::LDM_DEFAULT_WINDOW_LOG;
+        }
         if self.window_log != 0 {
             cp.window_log = self.window_log;
         }
@@ -175,6 +200,18 @@ impl CParamOverrides {
         }
         if let Some(s) = self.strategy {
             cp.strategy = s;
+        }
+    }
+}
+
+impl CParamOverrides {
+    /// `ZSTD_resolveEnableLdm()`: whether a frame with the resolved
+    /// parameters `cp` uses long distance matching.
+    pub(crate) fn ldm_enabled(&self, cp: &CParams) -> bool {
+        match self.ldm {
+            LongDistanceMatching::Auto => ldm_enabled(cp),
+            LongDistanceMatching::Enabled => true,
+            LongDistanceMatching::Disabled => false,
         }
     }
 }

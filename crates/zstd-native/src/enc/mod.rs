@@ -80,7 +80,7 @@ pub use cdict::EncoderDictionary;
 use compress::FrameParams;
 pub use compress::compress_bound;
 use params::{CParam, CParamOverrides};
-pub use params::{LiteralCompression, Strategy};
+pub use params::{LiteralCompression, LongDistanceMatching, Strategy};
 pub use stream::{CompressProgress, EndOp, StreamEncoder};
 
 /// Compresses `src` into one zstd frame at `level` (1 to 22, negative for
@@ -410,6 +410,39 @@ impl Compressor {
         self.params.literals = mode;
     }
 
+    /// Sets whether long distance matching is used (libzstd's
+    /// `ZSTD_c_enableLongDistanceMatching`; the CLI's `--long`): a second
+    /// match finder looks for repeats of 64 bytes or more anywhere in the
+    /// window, further back than the level's own tables remember. It helps
+    /// large inputs with repeats far apart (backups, disk images, source
+    /// trees of several versions) and costs time and memory on the others.
+    ///
+    /// [`LongDistanceMatching::Enabled`] sets the window to 128 MiB
+    /// (smaller for smaller inputs) unless
+    /// [`set_window_log`](Self::set_window_log) sets another: a streaming
+    /// decoder then needs that much memory. That is the most decoders accept
+    /// by default; for a larger window, their limit must be raised
+    /// ([`StreamDecoder::set_window_log_max`](crate::StreamDecoder::set_window_log_max),
+    /// [`Decoder::set_window_log_max`](crate::Decoder::set_window_log_max);
+    /// `zstd -d --long=31` with the CLI).
+    ///
+    /// The default, [`LongDistanceMatching::Auto`], uses it at level 22 for
+    /// inputs over 64 MiB or of unknown size, as libzstd does. The output
+    /// is byte-identical to libzstd 1.6.0's with the same setting.
+    ///
+    /// ```
+    /// use zstd_native::{Compressor, LongDistanceMatching};
+    /// let data = b"a backup of the same files as yesterday, ".repeat(100);
+    /// let mut c = Compressor::new(3);
+    /// c.set_long_distance_matching(LongDistanceMatching::Enabled);
+    /// let long = c.compress(&data)?;
+    /// assert_eq!(zstd_native::decompress(&long)?, data);
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
+    pub fn set_long_distance_matching(&mut self, mode: LongDistanceMatching) {
+        self.params.ldm = mode;
+    }
+
     /// Whether the output is byte-identical to libzstd 1.6.0's (`true`, the
     /// default). With `false`, zstd-native makes its own choices where they
     /// compress faster: the output is valid zstd, which every decoder
@@ -515,24 +548,39 @@ impl Compressor {
         self.mt_params.workers
     }
 
-    /// Sets the job size of multithreaded compression (libzstd's
-    /// `ZSTD_c_jobSize`: 0 is automatic, other sizes are raised to 512 KiB
-    /// and lowered to 1 GiB, 256 MiB on 32-bit targets). For tests.
+    /// Sets the job size of multithreaded compression in bytes (libzstd's
+    /// `ZSTD_c_jobSize`): how much input each worker compresses at a time.
+    /// 0, the default, is automatic (see [`set_workers`](Self::set_workers));
+    /// other sizes are raised to 512 KiB or lowered to 1 GiB (256 MiB on
+    /// 32-bit targets), as in libzstd. Smaller jobs spread a frame over more
+    /// workers and take less memory, and compress a little less well. The
+    /// size changes the output, which stays byte-identical to libzstd's with
+    /// the same settings. Without workers it does nothing.
+    ///
+    /// ```
+    /// let data = b"frames over 512 KiB are cut into jobs, ".repeat(100);
+    /// let mut c = zstd_native::Compressor::new(3);
+    /// c.set_workers(4);
+    /// c.set_job_size(1 << 20); // level 3's default is 8 MiB
+    /// c.set_overlap_log(9); // each job starts with a whole window
+    /// let frame = c.compress(&data)?;
+    /// assert_eq!(zstd_native::decompress(&frame)?, data);
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
     #[cfg(feature = "std")]
-    #[doc(hidden)]
     pub fn set_job_size(&mut self, size: usize) {
         self.mt_params.set_job_size(size);
     }
 
-    /// Sets the overlap between jobs of multithreaded compression
-    /// (libzstd's `ZSTD_c_overlapLog`: 0 is automatic, else 1 (none) to 9
-    /// (the whole window)). For tests.
-    ///
-    /// # Panics
-    ///
-    /// If `log` is over 9.
+    /// Sets how much of the previous job's input a job of multithreaded
+    /// compression can refer to (libzstd's `ZSTD_c_overlapLog`): 9 is a whole
+    /// window, each step below halves it, and 1 is none. More overlap
+    /// compresses better and takes longer. 0, the default, is automatic: 6 to
+    /// 9 depending on the strategy. With long distance matching, it is a
+    /// fraction of the job size instead of the window if that is smaller.
+    /// Larger values are lowered to 9, as in libzstd. Without workers it does
+    /// nothing.
     #[cfg(feature = "std")]
-    #[doc(hidden)]
     pub fn set_overlap_log(&mut self, log: u32) {
         self.mt_params.set_overlap_log(log);
     }
@@ -552,8 +600,8 @@ impl Compressor {
         }
         Some((|| {
             let (cd, level) = self.dict.for_frame(self.level, &self.params)?;
-            let cp = cdict::frame_cparams(level, cd.as_deref(), pledged, &self.params, false)?;
-            let ldm = params::ldm_enabled(&cp);
+            let cp = cdict::frame_cparams(level, cd.as_deref(), pledged, &self.params)?;
+            let ldm = self.params.ldm_enabled(&cp);
             let fp = self.frame_params();
             let m = self
                 .mt

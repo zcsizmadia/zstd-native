@@ -12,7 +12,8 @@ use zstd::zstd_safe::zstd_sys::ZSTD_EndDirective;
 use zstd::zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, ParamSwitch};
 use zstd_bench::{Rng, log_corpus, numeric_corpus, random_corpus, source_corpus};
 use zstd_native::{
-    Compressor, Dictionary, EncoderDictionary, EndOp, LiteralCompression, Strategy, StreamEncoder,
+    Compressor, Dictionary, EncoderDictionary, EndOp, LiteralCompression, LongDistanceMatching,
+    Strategy, StreamEncoder,
 };
 
 /// One random parameter set (0: the level's).
@@ -495,6 +496,12 @@ fn stream_stage() {
     assert_eq!(e.set_window_log(20), wrong);
     assert_eq!(e.set_hash_log(20), wrong);
     assert_eq!(e.set_strategy(Some(Strategy::Lazy)), wrong);
+    assert_eq!(e.set_job_size(1 << 20), wrong);
+    assert_eq!(e.set_overlap_log(3), wrong);
+    assert_eq!(
+        e.set_long_distance_matching(LongDistanceMatching::Enabled),
+        wrong
+    );
     assert_eq!(
         e.set_literal_compression(LiteralCompression::Enabled),
         wrong
