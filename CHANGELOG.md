@@ -16,6 +16,9 @@ section.
   - A sequence table description with a single symbol (meta/zstd#5097).
   - One-shot: an RLE block in a frame with a window of 0
     (meta/zstd#5102); the streaming decoder already rejected it.
+  - A match that reaches further back than the window before its block, or
+    into the dictionary from a block that starts after the first window of
+    output (meta/zstd#5226).
   - `FrameHeader::parse` and `content_size`: the reserved content sizes
     2^64-2 and 2^64-1 (meta/zstd#5114); decoding already failed.
 

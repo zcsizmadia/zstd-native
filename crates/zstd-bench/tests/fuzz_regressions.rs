@@ -470,6 +470,10 @@ fn permissive_decoder_examples_are_rejected() {
              ffff ffff ffff ffff ffff 01ff ffff ffff ffff ffff ff01 ffff ffff ffff ffff ffff 0100",
         ),
         (
+            "offset 1025 with a window of 1024 (meta/zstd#5226)",
+            "28b52ffd400004030220006108000062450000000154000a000404",
+        ),
+        (
             "truncated Huffman state",
             "28b5 2ffd 0000 5500 0072 8001 0420 7e1f 02aa 00",
         ),

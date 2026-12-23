@@ -9,16 +9,15 @@
 //! next blocks write, wildcopy overrun included. Each frame starts at the
 //! beginning of the buffer, after all earlier output was taken.
 //!
-//! Matches must stay within the window, as in libzstd 1.6.0's streaming
-//! stages (`ZSTD_checkContinuity`). The dictionary is the exception, as
-//! in libzstd: all of it is reachable, at any offset, while the frame's
-//! output is shorter than the window, and none of it after that (libzstd
-//! 1.5.7 allowed both a little more history after a wrap and the whole
-//! dictionary until the first wrap; valid encoders never produce either).
-//! libzstd's single-pass shortcut (the whole frame, with a content size,
-//! in one call's input, and room for it in the output) and the one-shot
-//! [`Decompressor`](crate::Decompressor) keep the whole dictionary for
-//! the whole frame: in that case this decoder is stricter.
+//! A block's matches reach the last window of output before the block and
+//! what the block itself wrote, as in libzstd after 1.6.0
+//! (`ZSTD_clipHistory`, meta/zstd#5226), and as in the one-shot
+//! [`Decompressor`](crate::Decompressor). The dictionary is the exception,
+//! as in libzstd: all of it is reachable, at any offset, in the blocks that
+//! start before the frame's output fills the window, and none of it after
+//! that. libzstd 1.6.0 allows more (all the output since the last wrap; in
+//! one-shot decoding, and in the single-pass shortcut of its streaming, all
+//! the output and the dictionary); valid encoders never use it.
 //!
 //! # Direct output
 //!
@@ -605,6 +604,9 @@ impl StreamDecoder {
         let old = self
             .old_end
             .map(|old_end| (old_end, self.window.saturating_sub(start).min(old_end)));
+        // The part of the segment that is within the window: its history is
+        // clipped too (libzstd's `ZSTD_clipHistory`).
+        let seg = start.min(self.window);
         // The dictionary is out of reach once a window of output precedes
         // the block (libzstd 1.6.0's `ZSTD_checkContinuity` clips it to
         // `windowSize - prefixSize`, which is 0 before a wrap). Until then
@@ -613,11 +615,12 @@ impl StreamDecoder {
         let dict_live = self.produced < self.window as u64;
         let written = if self.direct {
             // The segment is the output's last `start` bytes, the old
-            // segment's history right before it.
+            // segment's history right before it (`hist` is 0 if the segment
+            // is clipped).
             debug_assert!(start as u64 <= self.produced && out.pos as u64 >= self.produced);
             let (prefix, dict): (usize, &[u8]) = match old {
-                None => (out.pos - start, dict_content(&self.dict, dict_live)),
-                Some((_, hist)) => (out.pos - start - hist, &[]),
+                None => (out.pos - seg, dict_content(&self.dict, dict_live)),
+                Some((_, hist)) => (out.pos - seg - hist, &[]),
             };
             let pos = out.pos;
             write_block(
@@ -677,8 +680,9 @@ impl StreamDecoder {
                 size,
                 src,
                 &mut wout,
-                // The segment starts at 0: its history is all in `dict`.
-                0,
+                // The segment starts at 0: the history before it is all in
+                // `dict`.
+                start - seg,
                 dict,
                 self.dict.as_ref().and_then(Dictionary::entropy),
                 self.block_max,
