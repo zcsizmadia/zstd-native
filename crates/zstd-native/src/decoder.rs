@@ -277,10 +277,21 @@ impl Decompressor {
                     if let Sink::Vec(v) = sink {
                         reserve(v, out, block_max + WILDCOPY_OVERLENGTH)?;
                     }
+                    // Once the frame's output fills the window, a block
+                    // reaches the last window of it and no dictionary
+                    // (libzstd's streaming decoder, and its one-shot one
+                    // after 1.6.0: `ZSTD_clipHistory`, meta/zstd#5226).
+                    // Until then, the whole dictionary.
+                    let done = out.pos - prefix;
+                    let (hist, dict) = if done == 0 || (done as u64) < fh.window_size {
+                        (prefix, dict)
+                    } else {
+                        (out.pos - fh.window_size as usize, &[][..])
+                    };
                     self.block.decode_block(
                         &src[ip..ip + bsize],
                         out,
-                        prefix,
+                        hist,
                         dict,
                         dict_ent,
                         block_max,

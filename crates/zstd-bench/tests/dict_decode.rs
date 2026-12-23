@@ -401,9 +401,10 @@ fn native_stream_dict(
 /// Once a frame's output fills its window, a match can't reach the
 /// dictionary any more in streaming (libzstd 1.6.0's `ZSTD_checkContinuity`,
 /// meta/zstd#5023). Until then all of the dictionary is reachable, at any
-/// offset. One-shot decoding (libzstd's `ZSTD_decompressDCtx`, and its
+/// offset. libzstd 1.6.0's one-shot decoding (`ZSTD_decompressDCtx`, and its
 /// streaming shortcut: the whole frame, with a content size, in one input
-/// and room for it in the output) keeps the whole dictionary.
+/// and room for it in the output) keeps the whole dictionary; zstd-native's
+/// doesn't, like libzstd's after 1.6.0 (meta/zstd#5226).
 #[test]
 fn dictionary_out_of_reach_after_a_full_window() {
     let raw: Vec<u8> = (0..2000u32).map(|i| (i * 7 + i / 13) as u8).collect();
@@ -417,7 +418,7 @@ fn dictionary_out_of_reach_after_a_full_window() {
             let what = format!("fill {fill}, content size {with_size}");
             let live = fill < 1024;
 
-            // One-shot: always the whole dictionary.
+            // One-shot: always the whole dictionary in libzstd 1.6.0.
             let mut c = DCtx::create();
             let mut got = vec![0u8; fill + 16];
             let n = c
@@ -425,7 +426,12 @@ fn dictionary_out_of_reach_after_a_full_window() {
                 .unwrap_or_else(|e| panic!("{what}: libzstd one-shot {e}"));
             assert_eq!(&got[..n], &want[..], "{what}: libzstd one-shot");
             let mut dec = Decompressor::with_dictionary(dict.clone());
-            assert_eq!(dec.decompress(&src).unwrap(), want, "{what}: one-shot");
+            let n = dec.decompress(&src);
+            if live {
+                assert_eq!(n.as_deref(), Ok(&want[..]), "{what}: one-shot");
+            } else {
+                assert_eq!(n, Err(Error::Corrupted), "{what}: one-shot");
+            }
 
             // libzstd's streaming stages (byte by byte), and its shortcut.
             let c_bytes = c_stream_dict(&src, &raw, 1);
@@ -459,6 +465,126 @@ fn dictionary_out_of_reach_after_a_full_window() {
             let mut got = Vec::new();
             let res = std::io::Read::read_to_end(&mut r, &mut got);
             assert_eq!(res.is_ok(), live, "{what}: io::Read {res:?}");
+        }
+    }
+}
+
+/// A frame with a 1 KiB window: raw blocks of the sizes `blocks` of
+/// `content`, then a block of `lits` more bytes of it (raw literals) and a
+/// 16-byte match at `offset`.
+fn match_at(content: &[u8], blocks: &[usize], lits: usize, offset: usize) -> Vec<u8> {
+    let mut f = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+    let mut at = 0;
+    for &n in blocks {
+        f.extend_from_slice(&((n as u32) << 3).to_le_bytes()[..3]);
+        f.extend_from_slice(&content[at..at + n]);
+        at += n;
+    }
+    // As in `dict_match_after`; literal length codes under 16 take no
+    // extra bits.
+    let ov = offset + 3;
+    assert!((256..1 << 15).contains(&ov) && lits < 16);
+    let mut block = vec![(lits as u8) << 3];
+    block.extend_from_slice(&content[at..at + lits]);
+    block.extend_from_slice(&[0x01, 0x54, lits as u8, ov.ilog2() as u8, 13]);
+    block.extend_from_slice(&(ov as u16).to_le_bytes());
+    f.extend_from_slice(&(((block.len() as u32) << 3) | 0b101).to_le_bytes()[..3]);
+    f.extend_from_slice(&block);
+    f
+}
+
+/// A block reaches the last window of output before it, plus its own; the
+/// whole dictionary while it starts before a window of output, none of it
+/// after (upstream's `test_decompressClipHistory`, meta/zstd#5226). Every
+/// API draws the line at the same byte, whatever the buffers.
+#[test]
+fn history_is_clipped_to_the_window() {
+    let mut x = 0xC119u32;
+    let mut random = |n: usize| -> Vec<u8> {
+        std::iter::repeat_with(|| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .take(n)
+        .collect()
+    };
+    let content = random(16 << 10);
+    let dict = random(64);
+    let no_dict: &[u8] = &[];
+    // Blocks before the match's, its literals, the furthest valid offset.
+    // The window buffer wraps after three full blocks.
+    let mut cases = vec![];
+    for blocks in [
+        &[1024][..],
+        &[1024, 1],
+        &[1024, 1024],
+        &[1024, 1024, 500],
+        &[1024, 1024, 1024],
+        &[1024, 1024, 1024, 256],
+        &[1024, 1024, 1024, 1024, 1023],
+        &[1024, 1024, 1024, 1024, 1024, 1024, 1024, 3],
+    ] {
+        for lits in [0, 1, 4, 15] {
+            cases.push((blocks, lits, no_dict, 1024 + lits));
+            cases.push((blocks, lits, &dict[..], 1024 + lits));
+        }
+    }
+    for lits in [0, 1, 4, 15] {
+        cases.push((&[1023], lits, &dict[..], 1023 + lits + 64));
+        cases.push((&[1000], lits, &dict[..], 1000 + lits + 64));
+        cases.push((&[1000, 23], lits, &dict[..], 1023 + lits + 64));
+        cases.push((&[1023], lits, no_dict, 1023 + lits));
+        cases.push((&[500, 100], lits, no_dict, 600 + lits));
+    }
+    for (blocks, lits, dict, max) in cases {
+        let d = Dictionary::raw(dict);
+        for offset in [max - 1, max, max + 1, max + 40, max + 2000] {
+            let what = format!(
+                "blocks {blocks:?}, literals {lits}, dictionary {}, offset {offset}",
+                dict.len()
+            );
+            let src = match_at(&content, blocks, lits, offset);
+            let end = blocks.iter().sum::<usize>() + lits;
+            let want = (offset <= max).then(|| {
+                let mut v = [dict, &content[..end]].concat();
+                for _ in 0..16 {
+                    v.push(v[v.len() - offset]);
+                }
+                v.split_off(dict.len())
+            });
+            let check = |got: Result<Vec<u8>, Error>, api: &str| {
+                assert_eq!(got, want.clone().ok_or(Error::Corrupted), "{what}: {api}");
+            };
+            check(
+                Decompressor::with_dictionary(d.clone()).decompress(&src),
+                "one-shot",
+            );
+            // Output appended after other bytes: they aren't history.
+            let mut v = vec![7u8; 5000];
+            let r = Decompressor::with_dictionary(d.clone()).decompress_append(&src, &mut v);
+            check(r.map(|_| v.split_off(5000)), "append");
+            for piece in [1, 7, 1500, src.len()] {
+                for out_len in [100, 1500, 16 << 10] {
+                    check(
+                        native_stream_dict(&src, &d, piece, out_len),
+                        &format!("piece {piece}, output {out_len}"),
+                    );
+                }
+            }
+            if let Some(want) = &want {
+                // libzstd accepts them, with the same output.
+                let mut got = vec![0u8; want.len()];
+                let n = DCtx::create()
+                    .decompress_using_dict(&mut got[..], &src, dict)
+                    .unwrap_or_else(|e| panic!("{what}: libzstd one-shot {e}"));
+                assert_eq!(&got[..n], &want[..], "{what}: libzstd one-shot");
+                for piece in [1, src.len()] {
+                    let c = c_stream_dict(&src, dict, piece);
+                    assert_eq!(c.as_ref(), Ok(want), "{what}: libzstd stream {piece}");
+                }
+            }
         }
     }
 }
