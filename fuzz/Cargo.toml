@@ -42,6 +42,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "train"
+path = "fuzz_targets/train.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "stream_decode"
 path = "fuzz_targets/stream_decode.rs"
 test = false

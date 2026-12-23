@@ -230,7 +230,12 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    needs measurements on ARM hardware (#45).
 6. Follow libzstd after 1.6.0 (#42), first the frames its next release
    rejects (#150).
-7. Features: prefix dictionaries (#153), dictionary training (#154).
+7. Features: prefix dictionaries (#153). ~~Dictionary training~~ (done,
+   #154, `enc/train.rs`): FastCOVER, libzstd's default trainer, and
+   `ZDICT_finalizeDictionary`, with libzstd 1.6.0's dictionaries byte for
+   byte. Part of the crate without a feature: it is small, and not linked
+   into programs that don't call it. Not ported: plain COVER, the legacy
+   trainer, `shrinkDict` and training with threads.
 
 ## Benchmarks
 
@@ -252,6 +257,7 @@ input picks its parameters with `arbitrary`:
 | `stream_decode` | arbitrary bytes, input pieces, output sizes, a dictionary from arbitrary bytes (raw, trained, or trained and mutated), a window limit | as `decode` for `StreamDecoder` against `ZSTD_decompressStream`, plus the one-shot and `std::io::Read` decoders |
 | `decode_valid` | arbitrary data and parameters (level -7 to 22, checksum, content size, window log, long distance matching, dictionary, flush points) compressed by libzstd | every zstd-native decoding API returns the data exactly, with input and output pieces of arbitrary sizes |
 | `compress` | arbitrary data and parameters (level, window log, long distance matching, workers, job size, overlap, checksum, content size and dictionary ID flags, loaded or prepared dictionaries from arbitrary bytes), one-shot with a reused context or a streaming script of input pieces, flushes, frame ends and output sizes | byte-identical with libzstd for the same calls; both libraries decode it back |
+| `train` | arbitrary samples and training parameters (dictionary, segment and dmer size, steps, counters, acceleration, split, level, ID), or content to finalize | the dictionary is libzstd's, or both fail; both libraries accept it |
 
 The Huffman `asm!` loops are forced on and off per input
 (`__private::set_asm`); the generic code paths need a build with

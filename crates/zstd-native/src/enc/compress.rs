@@ -1095,6 +1095,37 @@ impl FrameCompressor {
         Ok(op)
     }
 
+    /// libzstd's `ZSTD_compressBlock`: compresses `buf[start..end]` as the
+    /// first block of the frame just started, without frame or block
+    /// headers. Returns 0 if it doesn't compress. The sequences stay in
+    /// `self.ss` (for the dictionary trainer's statistics).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SrcSizeWrong`] if it's larger than a block.
+    pub(super) fn compress_one_block(
+        &mut self,
+        dst: &mut [u8],
+        buf: &[u8],
+        start: usize,
+        end: usize,
+    ) -> Result<usize> {
+        debug_assert!(self.first_block);
+        if end - start > self.block_size_max {
+            return Err(Error::SrcSizeWrong);
+        }
+        if start == end {
+            return Ok(0);
+        }
+        self.ms.update_window(start, end - start);
+        if self.ldm_on {
+            let l = self.ldm.as_deref_mut().expect("LDM state");
+            l.update_window(start, end - start);
+        }
+        self.ms.prepare_block(start, end - start);
+        self.compress_block(dst, buf, start, end)
+    }
+
     /// Compresses `src` as one frame into `dst`; returns the frame size.
     pub(crate) fn compress(&mut self, dst: &mut [u8], src: &[u8]) -> Result<usize> {
         debug_assert_eq!(self.pledged, Some(src.len() as u64));

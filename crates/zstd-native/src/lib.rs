@@ -38,7 +38,8 @@
 //! (libzstd's `ZSTD_compressStream2`, byte-identical for the same calls).
 //! All of them take dictionaries too ([`compress_with_dictionary`],
 //! [`Compressor::with_dictionary`], or an [`EncoderDictionary`] prepared
-//! once), with libzstd's output. With `std`, [`Compressor`],
+//! once), with libzstd's output; [`train_dictionary`] makes one from
+//! samples. With `std`, [`Compressor`],
 //! [`StreamEncoder`] and [`Encoder`] also compress with worker threads
 //! (`set_workers`, libzstd's `ZSTD_c_nbWorkers`), with libzstd's
 //! multithreaded output. Their `set_checksum` ends frames with a content
@@ -149,9 +150,9 @@ pub use decoder::{
 };
 pub use dict::Dictionary;
 pub use enc::{
-    CompressProgress, Compressor, EncoderDictionary, EndOp, LiteralCompression,
+    CompressProgress, Compressor, DictionaryTrainer, EncoderDictionary, EndOp, LiteralCompression,
     LongDistanceMatching, Strategy, StreamEncoder, compress, compress_bound, compress_to_slice,
-    compress_with_dictionary,
+    compress_with_dictionary, train_dictionary,
 };
 pub use error::Error;
 pub use frame::FrameHeader;

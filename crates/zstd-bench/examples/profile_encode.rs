@@ -1,6 +1,6 @@
 //! Compress one dataset in a loop (MiB/s of input), zstd-native vs libzstd.
 //!
-//! `cargo run --profile bench -p zstd-bench --example profile_encode -- <dataset> <level> <native|c|structured|zrip|native-stream|c-stream|native-ldm|c-ldm|native-flush|c-flush|native-dict|c-dict> <seconds> [chunk]`
+//! `cargo run --profile bench -p zstd-bench --example profile_encode -- <dataset> <level> <native|c|structured|zrip|native-stream|c-stream|native-ldm|c-ldm|native-flush|c-flush|native-dict|c-dict|native-train|c-train> <seconds> [chunk]`
 //!
 //! - `native-flush` / `c-flush`: one streaming frame (`StreamEncoder` /
 //!   `ZSTD_compressStream2`) with a flush (`ZSTD_e_flush`) after every
@@ -16,6 +16,9 @@
 //!   `ZSTD_BENCH_DICT` picks it: `raw:n` (default `raw:16384`, the
 //!   dataset's first n bytes), `trained:n` (ZDICT-trained on 4 KiB pieces
 //!   of the dataset's first 8 MiB, at most n bytes) or a file.
+//! - `native-train` / `c-train`: trains a 110 KiB dictionary
+//!   (`train_dictionary` / `ZDICT_trainFromBuffer`) on samples of `chunk`
+//!   bytes, up to 8 MiB of the dataset (the level isn't used).
 //! - `native-ldm` / `c-ldm`: one frame with long distance matching forced
 //!   on (`StreamEncoder::set_long_distance_matching` with one `End` call /
 //!   `ZSTD_c_enableLongDistanceMatching` + `ZSTD_compress2`; window log 27
@@ -160,7 +163,10 @@ fn main() {
     data = data.repeat(repeat);
     let workers: u32 = std::env::var("ZSTD_BENCH_WORKERS").map_or(0, |s| s.parse().unwrap());
     // Optional chunk size: compress many independent frames of that size.
-    if lib.ends_with("-flush") || lib.ends_with("-dict") {
+    if ["-flush", "-dict", "-train"]
+        .iter()
+        .any(|m| lib.ends_with(m))
+    {
         return special(ds, level, lib, secs, args.get(5), &data);
     }
     let chunk: usize = args.get(5).map_or(0, |s| s.parse().unwrap());
@@ -355,6 +361,23 @@ fn special(ds: &str, level: i32, lib: &str, secs: f64, chunk: Option<&String>, d
                 (data.len(), written)
             });
         }
+        return;
+    }
+    if lib.ends_with("-train") {
+        // up to 8 MiB of the dataset; `chunk` is the samples' size
+        let sample = &data[..data.len().min(8 << 20)];
+        let sizes: Vec<usize> = sample.chunks(chunk).map(<[u8]>::len).collect();
+        let max = 110 << 10;
+        run(&format!("{lib} {ds} chunk {chunk}"), secs, || {
+            let d = if lib == "native-train" {
+                zstd_native::DictionaryTrainer::new(max)
+                    .train_concatenated(sample, &sizes)
+                    .unwrap()
+            } else {
+                zstd::dict::from_continuous(sample, &sizes, max).unwrap()
+            };
+            (sample.len(), d.len())
+        });
         return;
     }
     // The dictionary modes.

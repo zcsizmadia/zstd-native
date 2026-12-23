@@ -21,11 +21,15 @@ section.
   `decompress_with_limit` and `Decompressor::set_max_output_size` fail with
   `OutputTooLarge` instead of producing more, and allocate at most the
   limit and one block. The default stays unlimited.
-
 - **Frame inspection** (#155), without decompressing:
   `frame_compressed_size` (where the first frame ends), `decompress_bound`
   and `decompressed_size` (all frames of an input), and `SkippableFrame` to
   read and write skippable frames.
+- **Dictionary training** (#154): `train_dictionary` and
+  `DictionaryTrainer`, a port of libzstd's default trainer (FastCOVER) with
+  the same dictionaries, byte for byte, 1.07-1.16x as fast as C on the EPYC
+  7543. `DictionaryTrainer::finalize` makes
+  a dictionary from your own content (`ZDICT_finalizeDictionary`).
 
 ### Performance
 - **Faster decompression of frames with a dictionary on AMD** (#111): the
