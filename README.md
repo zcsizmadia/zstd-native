@@ -258,6 +258,7 @@ decompressor, `decompress_to_slice` stops at the end of its slice, and
 | Long distance matching | yes | yes, set or where libzstd turns it on by itself |
 | Multithreaded compression (`ZSTD_c_nbWorkers`) | - | yes |
 | Streaming: `std::io::Read` / `Write`, push API without `std` | yes | yes |
+| Skippable frames as data (`SkippableFrame`), frame sizes without decompressing (`frame_compressed_size`, `decompress_bound`, `decompressed_size`) | yes | yes |
 | `no_std` + `alloc` | yes | yes |
 | Prefix dictionaries (`refPrefix`) | yes, as a raw-content `Dictionary` | not yet |
 | Legacy formats (zstd 0.x) | no (libzstd 1.6.0 also rejects them by default) | no |

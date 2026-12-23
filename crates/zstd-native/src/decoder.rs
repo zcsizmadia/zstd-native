@@ -508,7 +508,8 @@ fn with_cached<T>(f: impl FnOnce(&mut Decompressor) -> T) -> T {
 }
 
 /// The decompressed size stored in the header of the first frame, or
-/// `None` when the header doesn't store it.
+/// `None` when the header doesn't store it. For all the frames of an input,
+/// see [`decompressed_size`](crate::decompressed_size).
 ///
 /// # Errors
 ///

@@ -22,6 +22,11 @@ section.
   `OutputTooLarge` instead of producing more, and allocate at most the
   limit and one block. The default stays unlimited.
 
+- **Frame inspection** (#155), without decompressing:
+  `frame_compressed_size` (where the first frame ends), `decompress_bound`
+  and `decompressed_size` (all frames of an input), and `SkippableFrame` to
+  read and write skippable frames.
+
 ### Performance
 - **Faster decompression of frames with a dictionary on AMD** (#111): the
   asm sequence loop copies 32 bytes of a match up front, and it and the
