@@ -589,13 +589,26 @@ fn load_content(
 /// the positions from `nextToUpdate` up to `target` (excluded) into the
 /// hash chains (`mls = minMatch`).
 fn insert_hash_chain_for_dict(ms: &mut MatchState, buf: &[u8], target: usize) {
-    let cp = ms.cparams;
-    let chain_mask = (1u32 << cp.chain_log) - 1;
+    match ms.cparams.min_match {
+        5 => insert_hash_chain::<5>(ms, buf, target),
+        6 => insert_hash_chain::<6>(ms, buf, target),
+        7 => insert_hash_chain::<7>(ms, buf, target),
+        _ => insert_hash_chain::<4>(ms, buf, target),
+    }
+}
+
+fn insert_hash_chain<const MLS: u32>(ms: &mut MatchState, buf: &[u8], target: usize) {
+    let hash_log = ms.cparams.hash_log;
+    let chain_mask = (1u32 << ms.cparams.chain_log) - 1;
     let target = ms.window.index(target);
+    let window = ms.window;
+    // (local slices: through `ms`, every store would reload them)
+    let hash_table = &mut ms.hash_table[..];
+    let chain_table = &mut ms.chain_table[..];
     for idx in ms.next_to_update..target {
-        let h = hash_at(buf, ms.window.pos(idx), cp.hash_log, cp.min_match);
-        ms.chain_table[(idx & chain_mask) as usize] = ms.hash_table[h];
-        ms.hash_table[h] = idx;
+        let h = hash_at(buf, window.pos(idx), hash_log, MLS);
+        chain_table[(idx & chain_mask) as usize] = hash_table[h];
+        hash_table[h] = idx;
     }
     ms.next_to_update = target;
 }
@@ -604,32 +617,42 @@ fn insert_hash_chain_for_dict(ms: &mut MatchState, buf: &[u8], target: usize) {
 /// skipping): inserts the positions from `nextToUpdate` up to `target`
 /// (excluded) into the rows (`mls = min(minMatch, 6)`).
 fn row_update_for_dict(ms: &mut MatchState, buf: &[u8], target: usize) {
-    let cp = ms.cparams;
-    let row_log = cp.search_log.clamp(4, 6);
+    match ms.cparams.min_match {
+        5 => row_update::<5>(ms, buf, target),
+        6.. => row_update::<6>(ms, buf, target),
+        _ => row_update::<4>(ms, buf, target),
+    }
+}
+
+fn row_update<const MLS: u32>(ms: &mut MatchState, buf: &[u8], target: usize) {
+    let row_log = ms.cparams.search_log.clamp(4, 6);
     let row_mask = (1u32 << row_log) - 1;
-    let mls = cp.min_match.min(6);
     let h_bits = ms.row_hash_log + super::row::ROW_HASH_TAG_BITS;
     let salt = ms.hash_salt;
     let target = ms.window.index(target);
+    let window = ms.window;
+    // (local slices: through `ms`, every store would reload them)
+    let tag_table = &mut ms.tag_table[..];
+    let hash_table = &mut ms.hash_table[..];
     for idx in ms.next_to_update..target {
-        let p = ms.window.pos(idx);
-        let hash = hash_salted_at(buf, p, h_bits, mls, salt);
+        let hash = hash_salted_at(buf, window.pos(idx), h_bits, MLS, salt);
         let rel_row = ((hash >> super::row::ROW_HASH_TAG_BITS) << row_log) as usize;
         // ZSTD_row_nextIndex: the row's head moves backwards, skipping 0
-        let head = &mut ms.tag_table[rel_row];
+        let head = &mut tag_table[rel_row];
         let mut next = u32::from(head.wrapping_sub(1)) & row_mask;
         if next == 0 {
             next = row_mask;
         }
         *head = next as u8;
-        ms.tag_table[rel_row + next as usize] = hash as u8;
-        ms.hash_table[rel_row + next as usize] = idx;
+        tag_table[rel_row + next as usize] = hash as u8;
+        hash_table[rel_row + next as usize] = idx;
     }
     ms.next_to_update = target;
 }
 
 /// `ZSTD_hashPtrSalted()` on a buffer position (reads 8 bytes; `mls` 5
 /// and 6, else 4).
+#[inline(always)]
 fn hash_salted_at(buf: &[u8], pos: usize, h_bits: u32, mls: u32, salt: u64) -> u32 {
     use super::seq_store::{PRIME4BYTES, PRIME5BYTES, PRIME6BYTES};
     let v = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());

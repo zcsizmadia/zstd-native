@@ -32,6 +32,12 @@ section.
   a dictionary from your own content (`ZDICT_finalizeDictionary`).
 
 ### Performance
+- **Faster long distance matching**: the rolling hash that looks for long
+  matches takes four bytes at a time. EPYC 7543, 128 MiB window: 1.08x as
+  fast at level 1, 1.06x at level 3, 1.04x at level 6; no change at level
+  19.
+- Loading large dictionaries at levels 5 to 12 no longer depends on where
+  the linker puts the loop, which could make it 3x slower.
 - **Faster decompression of frames with a dictionary on AMD** (#111): the
   asm sequence loop copies 32 bytes of a match up front, and it and the
   loop for a block's last sequences pick the match's source, dictionary or
