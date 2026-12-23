@@ -244,7 +244,7 @@ changes the limit.
 | Zstandard frames (RFC 8878): every block type, checksums, concatenated and skippable frames | yes | yes (byte-identical to libzstd) |
 | Levels -131072 to 22, every strategy (`fast` to `btultra2`), block splitters | - | yes |
 | Dictionaries: zstd format and raw content, prepared (`ZSTD_DDict` / `ZSTD_CDict`) | yes | yes |
-| Long distance matching | yes | yes, where libzstd turns it on by itself (no public setting yet, [#151](https://github.com/zcsizmadia/zstd-native/issues/151)) |
+| Long distance matching | yes | yes, set or where libzstd turns it on by itself |
 | Multithreaded compression (`ZSTD_c_nbWorkers`) | - | yes |
 | Streaming: `std::io::Read` / `Write`, push API without `std` | yes | yes |
 | `no_std` + `alloc` | yes | yes |
