@@ -447,6 +447,17 @@ impl<W: Write> Encoder<W> {
         Self::param(self.enc.set_overlap_log(log))
     }
 
+    /// Sets whether multithreaded compression ends its jobs where the content
+    /// says so (see
+    /// [`Compressor::set_rsyncable`](crate::Compressor::set_rsyncable)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write.
+    pub fn set_rsyncable(&mut self, on: bool) -> io::Result<()> {
+        Self::param(self.enc.set_rsyncable(on))
+    }
+
     /// Sets the match finding strategy (see
     /// [`Compressor::set_strategy`](crate::Compressor::set_strategy)). Must
     /// be called before the first write, as the other compression parameter
@@ -572,6 +583,54 @@ impl<W: Write> Encoder<W> {
     /// [`io::ErrorKind::InvalidInput`] after the first write.
     pub fn set_long_distance_matching(&mut self, mode: LongDistanceMatching) -> io::Result<()> {
         Self::param(self.enc.set_long_distance_matching(mode))
+    }
+
+    /// Sets the size of the long distance matching table
+    /// (see
+    /// [`Compressor::set_ldm_hash_log`](crate::Compressor::set_ldm_hash_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write, or unless
+    /// `log` is 0 or 6 to 30.
+    pub fn set_ldm_hash_log(&mut self, log: u32) -> io::Result<()> {
+        Self::param(self.enc.set_ldm_hash_log(log))
+    }
+
+    /// Sets the shortest match of long distance matching
+    /// (see
+    /// [`Compressor::set_ldm_min_match`](crate::Compressor::set_ldm_min_match)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write, or unless
+    /// `length` is 0 or 4 to 4096.
+    pub fn set_ldm_min_match(&mut self, length: u32) -> io::Result<()> {
+        Self::param(self.enc.set_ldm_min_match(length))
+    }
+
+    /// Sets how many positions with the same hash long distance matching keeps
+    /// (see
+    /// [`Compressor::set_ldm_bucket_size_log`](crate::Compressor::set_ldm_bucket_size_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write, or unless
+    /// `log` is 0 or 1 to 8.
+    pub fn set_ldm_bucket_size_log(&mut self, log: u32) -> io::Result<()> {
+        Self::param(self.enc.set_ldm_bucket_size_log(log))
+    }
+
+    /// Sets how often long distance matching looks for a match
+    /// (see
+    /// [`Compressor::set_ldm_hash_rate_log`](crate::Compressor::set_ldm_hash_rate_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write, or unless
+    /// `log` is at most 25 (24 on 32-bit targets).
+    pub fn set_ldm_hash_rate_log(&mut self, log: u32) -> io::Result<()> {
+        Self::param(self.enc.set_ldm_hash_rate_log(log))
     }
 
     /// Sets whether the output is byte-identical to libzstd 1.6.0's (see

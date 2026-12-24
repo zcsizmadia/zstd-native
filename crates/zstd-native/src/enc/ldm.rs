@@ -47,7 +47,7 @@ use super::fast::{
     CURRENT_MAX, HASH_READ_SIZE, MIN_SEQ_STORE_BLOCK, MatchState, TableLoadMethod,
     WINDOW_START_INDEX, Window,
 };
-use super::params::{CParams, HASHLOG_MIN, Strategy, WINDOWLOG_MAX};
+use super::params::{CParams, HASHLOG_MIN, LdmTuning, Strategy, WINDOWLOG_MAX};
 use super::seq_store::{SeqStore, offset_to_offbase};
 use crate::error::{Error, Result};
 use crate::xxhash::xxh64;
@@ -59,7 +59,7 @@ const LDM_MIN_MATCH_LENGTH: u32 = 64;
 /// `LDM_BATCH_SIZE`: split points processed at a time.
 const LDM_BATCH_SIZE: usize = 64;
 /// `ZSTD_LDM_BUCKETSIZELOG_MAX`
-const LDM_BUCKETSIZELOG_MAX: u32 = 8;
+pub(crate) const LDM_BUCKETSIZELOG_MAX: u32 = 8;
 /// `ZSTD_HASHLOG_MAX`
 const HASHLOG_MAX: u32 = if WINDOWLOG_MAX < 30 {
     WINDOWLOG_MAX
@@ -332,7 +332,7 @@ static GEAR_TAB: [u64; 256] = [
 ];
 
 /// `ldmParams_t` (without `enableLdm`), as `ZSTD_ldm_adjustParameters`
-/// derives it from the compression parameters (none set explicitly).
+/// derives it from the compression parameters and those set explicitly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LdmParams {
     /// `hashLog`: the table has `1 << hash_log` entries.
@@ -349,23 +349,43 @@ pub(crate) struct LdmParams {
 }
 
 impl LdmParams {
-    /// `ZSTD_ldm_adjustParameters()` from default (zero) LDM parameters.
-    pub(crate) fn new(cp: &CParams) -> Self {
+    /// `ZSTD_ldm_adjustParameters()`: `set`, with what it leaves automatic
+    /// (0) derived from `cp`.
+    pub(crate) fn new(cp: &CParams, set: LdmTuning) -> Self {
         let strategy = cp.strategy as u32;
         let window_log = cp.window_log;
-        // mapping from [fast, rate7] to [btultra2, rate4]
-        let hash_rate_log = 7 - strategy / 3;
-        let hash_log = (window_log - hash_rate_log).clamp(HASHLOG_MIN, HASHLOG_MAX);
-        let mut min_match_length = LDM_MIN_MATCH_LENGTH;
-        if cp.strategy >= Strategy::BtUltra {
-            min_match_length /= 2;
-        }
-        let bucket_size_log = strategy
-            .clamp(LDM_BUCKET_SIZE_LOG, LDM_BUCKETSIZELOG_MAX)
-            .min(hash_log);
+        let hash_rate_log = if set.hash_rate_log != 0 {
+            set.hash_rate_log
+        } else if set.hash_log != 0 {
+            // derived from the hash log (0, every position, if the table is
+            // as large as the window)
+            window_log.saturating_sub(set.hash_log)
+        } else {
+            // mapping from [fast, rate7] to [btultra2, rate4]
+            7 - strategy / 3
+        };
+        let hash_log = if set.hash_log != 0 {
+            set.hash_log
+        } else {
+            window_log
+                .saturating_sub(hash_rate_log)
+                .clamp(HASHLOG_MIN, HASHLOG_MAX)
+        };
+        let min_match_length = if set.min_match != 0 {
+            set.min_match
+        } else if cp.strategy >= Strategy::BtUltra {
+            LDM_MIN_MATCH_LENGTH / 2
+        } else {
+            LDM_MIN_MATCH_LENGTH
+        };
+        let bucket_size_log = if set.bucket_size_log != 0 {
+            set.bucket_size_log
+        } else {
+            strategy.clamp(LDM_BUCKET_SIZE_LOG, LDM_BUCKETSIZELOG_MAX)
+        };
         LdmParams {
             hash_log,
-            bucket_size_log,
+            bucket_size_log: bucket_size_log.min(hash_log),
             min_match_length,
             hash_rate_log,
             window_log,
@@ -686,9 +706,9 @@ impl core::fmt::Debug for LdmState {
 impl LdmState {
     /// A state for the (resolved) parameters `cp` and blocks of at most
     /// `block_size` bytes.
-    pub(crate) fn new(cp: &CParams, block_size: usize) -> Self {
+    pub(crate) fn new(cp: &CParams, set: LdmTuning, block_size: usize) -> Self {
         let mut s = LdmState {
-            params: LdmParams::new(cp),
+            params: LdmParams::new(cp, set),
             window: Window::new(),
             loaded_dict_end: 0,
             hash_table: super::table::Table::new(),
@@ -698,14 +718,14 @@ impl LdmState {
             splits: [0; LDM_BATCH_SIZE],
             candidates: [(0, 0, 0); LDM_BATCH_SIZE],
         };
-        s.reset(cp, block_size);
+        s.reset(cp, set, block_size);
         s
     }
 
     /// The LDM part of `ZSTD_resetCCtx_internal`: parameters for `cp`
     /// (`ZSTD_ldm_adjustParameters`), zeroed tables, a fresh window.
-    pub(crate) fn reset(&mut self, cp: &CParams, block_size: usize) {
-        let p = LdmParams::new(cp);
+    pub(crate) fn reset(&mut self, cp: &CParams, set: LdmTuning, block_size: usize) {
+        let p = LdmParams::new(cp, set);
         self.params = p;
         let h_size = 1usize << p.hash_log;
         self.hash_table.reset_zeroed(h_size);
@@ -1281,7 +1301,7 @@ mod tests {
     #[test]
     fn params() {
         // level 22, 128 MiB window: btultra2
-        let p = LdmParams::new(&one_shot_cparams(22, 100 << 20));
+        let p = LdmParams::new(&one_shot_cparams(22, 100 << 20), LdmTuning::default());
         assert_eq!(
             p,
             LdmParams {
@@ -1295,7 +1315,7 @@ mod tests {
         // fast with a small window: the minimum hash log, bucket size 16
         let mut cp = one_shot_cparams(1, 1 << 20);
         cp.window_log = 10;
-        let p = LdmParams::new(&cp);
+        let p = LdmParams::new(&cp, LdmTuning::default());
         assert_eq!(
             (p.hash_log, p.bucket_size_log, p.min_match_length),
             (6, 4, 64)
@@ -1304,14 +1324,14 @@ mod tests {
         // btultra2 with a small window: buckets cut to the table
         let mut cp = one_shot_cparams(19, 1 << 20);
         cp.window_log = 10;
-        let p = LdmParams::new(&cp);
+        let p = LdmParams::new(&cp, LdmTuning::default());
         assert_eq!((p.hash_log, p.bucket_size_log), (6, 6));
         assert_eq!(p.max_nb_seq(1 << 17), 4096);
     }
 
     #[test]
     fn gear_mask() {
-        let p = LdmParams::new(&one_shot_cparams(22, 100 << 20));
+        let p = LdmParams::new(&one_shot_cparams(22, 100 << 20), LdmTuning::default());
         let g = Gear::new(&p);
         // 4 bits at the top of a 32-bit window
         assert_eq!(g.stop_mask, 0xF << 28);
@@ -1340,7 +1360,7 @@ mod tests {
             let p = LdmParams {
                 hash_rate_log,
                 min_match_length,
-                ..LdmParams::new(&one_shot_cparams(3, 1 << 20))
+                ..LdmParams::new(&one_shot_cparams(3, 1 << 20), LdmTuning::default())
             };
             for len in (0..if MIRI { 20 } else { 300 }).chain([if MIRI { 200 } else { data.len() }])
             {

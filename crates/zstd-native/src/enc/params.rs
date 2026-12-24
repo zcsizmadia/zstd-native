@@ -115,11 +115,27 @@ pub(crate) struct CParamOverrides {
     pub(crate) literals: LiteralCompression,
     /// `ZSTD_c_enableLongDistanceMatching`
     pub(crate) ldm: LongDistanceMatching,
+    /// `ldmParams`' other fields
+    pub(crate) ldm_tuning: LdmTuning,
     /// zstd-native's own choices, not libzstd's (see
     /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical)).
     pub(crate) native: bool,
     /// `ZSTD_c_srcSizeHint` (0: none)
     pub(crate) src_size_hint: u32,
+}
+
+/// The long distance matching parameters set on a compressor (libzstd's
+/// `ldmParams_t`; 0: automatic, see `LdmParams::new`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LdmTuning {
+    /// `ZSTD_c_ldmHashLog`
+    pub(crate) hash_log: u32,
+    /// `ZSTD_c_ldmMinMatch`
+    pub(crate) min_match: u32,
+    /// `ZSTD_c_ldmBucketSizeLog`
+    pub(crate) bucket_size_log: u32,
+    /// `ZSTD_c_ldmHashRateLog`
+    pub(crate) hash_rate_log: u32,
 }
 
 /// The parameters the compression parameter setters check (libzstd's
@@ -132,6 +148,10 @@ pub(crate) enum CParam {
     SearchLog,
     MinMatch,
     TargetLength,
+    LdmHashLog,
+    LdmMinMatch,
+    LdmBucketSizeLog,
+    LdmHashRateLog,
 }
 
 /// `ZSTD_HASHLOG_MAX`
@@ -166,6 +186,18 @@ impl CParamOverrides {
             CParam::SearchLog => (&mut self.search_log, 1, SEARCHLOG_MAX),
             CParam::MinMatch => (&mut self.min_match, MINMATCH_MIN, MINMATCH_MAX),
             CParam::TargetLength => (&mut self.target_length, 0, TARGETLENGTH_MAX),
+            CParam::LdmHashLog => (&mut self.ldm_tuning.hash_log, HASHLOG_MIN, HASHLOG_MAX),
+            CParam::LdmMinMatch => (&mut self.ldm_tuning.min_match, 4, 4096),
+            CParam::LdmBucketSizeLog => (
+                &mut self.ldm_tuning.bucket_size_log,
+                1,
+                super::ldm::LDM_BUCKETSIZELOG_MAX,
+            ),
+            CParam::LdmHashRateLog => (
+                &mut self.ldm_tuning.hash_rate_log,
+                0,
+                WINDOWLOG_MAX - HASHLOG_MIN,
+            ),
         };
         if value != 0 && !(min..=max).contains(&value) {
             return Err(crate::Error::ParameterOutOfBound);
@@ -218,13 +250,15 @@ impl CParamOverrides {
 
 impl CParamOverrides {
     /// `ZSTD_resolveEnableLdm()`: whether a frame with the resolved
-    /// parameters `cp` uses long distance matching.
-    pub(crate) fn ldm_enabled(&self, cp: &CParams) -> bool {
-        match self.ldm {
-            LongDistanceMatching::Auto => ldm_enabled(cp),
+    /// parameters `cp` uses long distance matching, and with which
+    /// parameters.
+    pub(crate) fn ldm_enabled(&self, cp: &CParams) -> Option<LdmTuning> {
+        let on = match self.ldm {
+            LongDistanceMatching::Auto => ldm_auto(cp).is_some(),
             LongDistanceMatching::Enabled => true,
             LongDistanceMatching::Disabled => false,
-        }
+        };
+        on.then_some(self.ldm_tuning)
     }
 }
 
@@ -489,8 +523,8 @@ pub(crate) fn block_splitter_enabled(cparams: &CParams) -> bool {
 /// `ZSTD_resolveEnableLdm()` with the default (`ZSTD_ps_auto`): long
 /// distance matching is enabled for `btopt` and above with
 /// `windowLog >= 27`.
-pub(crate) fn ldm_enabled(cparams: &CParams) -> bool {
-    cparams.strategy >= Strategy::BtOpt && cparams.window_log >= 27
+pub(crate) fn ldm_auto(cparams: &CParams) -> Option<LdmTuning> {
+    (cparams.strategy >= Strategy::BtOpt && cparams.window_log >= 27).then(LdmTuning::default)
 }
 
 /// `ZSTD_resolveRowMatchFinderMode()`.

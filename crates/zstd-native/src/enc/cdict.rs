@@ -970,7 +970,7 @@ mod tests {
                 let cp = frame_cparams(cd.level, Some(&cd), pledged, &CParamOverrides::default())
                     .unwrap();
                 let mut slot = None;
-                let fc = FrameCompressor::start_frame(&mut slot, cp, Some(&cd), pledged, false);
+                let fc = FrameCompressor::start_frame(&mut slot, cp, Some(&cd), pledged, None);
                 let attached = fc.ms.dms;
                 let copied_or_loaded = fc.ms.window.base_in_dict;
                 assert_eq!(attached, should_attach(&cd, n as u64), "L{level} n={n}");

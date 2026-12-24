@@ -29,8 +29,11 @@ section.
   without the magic number. The encoders write those with their own
   `set_magicless`. `Decoder::with_decoder` takes a configured
   `StreamDecoder`.
-- `set_src_size_hint` on `StreamEncoder` and `Encoder` (#178, libzstd's
-  `ZSTD_c_srcSizeHint`).
+- **More encoder parameters** (#178), byte-identical with libzstd's:
+  `set_rsyncable` (`ZSTD_c_rsyncable`, with workers), `set_ldm_hash_log`,
+  `set_ldm_min_match`, `set_ldm_bucket_size_log` and `set_ldm_hash_rate_log`
+  for long distance matching, and, on `StreamEncoder` and `Encoder`,
+  `set_src_size_hint` (`ZSTD_c_srcSizeHint`).
 
 ### Performance
 - **Faster single-symbol Huffman literals on AMD** (#42): counting the bits

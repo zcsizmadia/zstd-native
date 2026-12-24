@@ -14,9 +14,9 @@ use super::ldm::{LdmState, RawSeq, RawSeqStore, build_seq_store_ext, build_seq_s
 use super::literals::{HufCTables, compress_literals, min_gain};
 use super::opt::DictCosts;
 use super::params::{
-    CONTENTSIZE_UNKNOWN, CParamMode, CParamOverrides, CParams, LiteralCompression, ParamSwitch,
-    Strategy, adjust_cparams_internal, block_size_max, block_splitter_enabled, ldm_enabled,
-    one_shot_cparams, resolve_row_match_finder_mode, row_match_finder_used,
+    CONTENTSIZE_UNKNOWN, CParamMode, CParamOverrides, CParams, LdmTuning, LiteralCompression,
+    ParamSwitch, Strategy, adjust_cparams_internal, block_size_max, block_splitter_enabled,
+    ldm_auto, one_shot_cparams, resolve_row_match_finder_mode, row_match_finder_used,
 };
 use super::presplit::{FpStats, optimal_block_size};
 use super::seq_store::{
@@ -605,16 +605,16 @@ pub(crate) struct FrameCompressor {
 impl FrameCompressor {
     pub(crate) fn new(level: i32, src_size: usize) -> Self {
         let cp = one_shot_cparams(level, src_size as u64);
-        Self::with_params(cp, Some(src_size as u64), ldm_enabled(&cp))
+        Self::with_params(cp, Some(src_size as u64), ldm_auto(&cp))
     }
 
     /// A compressor for a frame of `pledged` bytes (`None`: unknown) with
     /// the resolved parameters `cp`, with long distance matching if `ldm`.
-    pub(crate) fn with_params(cp: CParams, pledged: Option<u64>, ldm: bool) -> Self {
+    pub(crate) fn with_params(cp: CParams, pledged: Option<u64>, ldm: Option<LdmTuning>) -> Self {
         let bsm = block_size_max(&cp, pledged.unwrap_or(CONTENTSIZE_UNKNOWN));
         FrameCompressor {
-            ldm: ldm.then(|| Box::new(LdmState::new(&cp, bsm))),
-            ldm_on: ldm,
+            ldm: ldm.map(|t| Box::new(LdmState::new(&cp, t, bsm))),
+            ldm_on: ldm.is_some(),
             cp,
             ms: MatchState::new(cp),
             ss: SeqStore::new(bsm, cp.min_match),
@@ -642,7 +642,7 @@ impl FrameCompressor {
     /// and `ZSTD_reset_compressedBlockState`).
     pub(crate) fn reset(&mut self, level: i32, src_size: usize) {
         let cp = one_shot_cparams(level, src_size as u64);
-        self.reset_with_params(cp, Some(src_size as u64), ldm_enabled(&cp), true);
+        self.reset_with_params(cp, Some(src_size as u64), ldm_auto(&cp), true);
     }
 
     /// As [`reset`](Self::reset), with resolved parameters, a frame of
@@ -654,7 +654,7 @@ impl FrameCompressor {
         &mut self,
         cp: CParams,
         pledged: Option<u64>,
-        ldm: bool,
+        ldm: Option<LdmTuning>,
         keep_indices: bool,
     ) {
         let use_row = row_match_finder_used(
@@ -675,15 +675,15 @@ impl FrameCompressor {
         pledged: Option<u64>,
         use_row: bool,
         frame_cp: &CParams,
-        ldm: bool,
+        ldm: Option<LdmTuning>,
         keep_indices: bool,
     ) {
         let bsm = block_size_max(&cp, pledged.unwrap_or(CONTENTSIZE_UNKNOWN));
-        self.ldm_on = ldm;
-        if ldm {
+        self.ldm_on = ldm.is_some();
+        if let Some(t) = ldm {
             match self.ldm.as_deref_mut() {
-                Some(l) => l.reset(&cp, bsm),
-                None => self.ldm = Some(Box::new(LdmState::new(&cp, bsm))),
+                Some(l) => l.reset(&cp, t, bsm),
+                None => self.ldm = Some(Box::new(LdmState::new(&cp, t, bsm))),
             }
         }
         self.cp = cp;
@@ -767,7 +767,7 @@ impl FrameCompressor {
         frame_cp: CParams,
         cdict: Option<&Arc<CDict>>,
         pledged: Option<u64>,
-        ldm: bool,
+        ldm: Option<LdmTuning>,
     ) -> &'a mut FrameCompressor {
         Self::start_frame_impl(slot, frame_cp, cdict, pledged, ldm, true)
     }
@@ -780,7 +780,7 @@ impl FrameCompressor {
         slot: &mut Option<Box<FrameCompressor>>,
         frame_cp: CParams,
         pledged: Option<u64>,
-        ldm: bool,
+        ldm: Option<LdmTuning>,
     ) -> &mut FrameCompressor {
         Self::start_frame_impl(slot, frame_cp, None, pledged, ldm, false)
     }
@@ -790,7 +790,7 @@ impl FrameCompressor {
         frame_cp: CParams,
         cdict: Option<&Arc<CDict>>,
         pledged: Option<u64>,
-        ldm: bool,
+        ldm: Option<LdmTuning>,
         keep_indices: bool,
     ) -> &'a mut FrameCompressor {
         let fc = match slot {
@@ -798,7 +798,7 @@ impl FrameCompressor {
             None => {
                 // (no LDM tables yet: the reset below makes them)
                 let f = slot.insert(Box::new(FrameCompressor::with_params(
-                    frame_cp, pledged, false,
+                    frame_cp, pledged, None,
                 )));
                 // a new context: its one reset below must advance the hash
                 // salt from 0
@@ -822,7 +822,7 @@ impl FrameCompressor {
                     cd.load_into(&mut fc.ms);
                     // ZSTD_loadDictionaryContent's LDM part (a zstd-format
                     // dictionary's content is loaded without the LDM state)
-                    if ldm && cd.is_raw_content() {
+                    if ldm.is_some() && cd.is_raw_content() {
                         let l = fc.ldm.as_deref_mut().expect("LDM state");
                         l.load_dictionary(cd);
                     }
@@ -842,7 +842,7 @@ impl FrameCompressor {
         frame_cp: CParams,
         cd: &Arc<CDict>,
         pledged: Option<u64>,
-        ldm: bool,
+        ldm: Option<LdmTuning>,
     ) {
         let size = pledged.unwrap_or(CONTENTSIZE_UNKNOWN);
         // Resize working context table params for input only, since the
@@ -896,7 +896,13 @@ impl FrameCompressor {
     /// `ZSTD_resetCCtx_byCopyingCDict()`: the context gets the CDict's
     /// table parameters (with the frame's window), tables and window; the
     /// dictionary is then its extDict.
-    fn copy_cdict(&mut self, frame_cp: CParams, cd: &Arc<CDict>, pledged: Option<u64>, ldm: bool) {
+    fn copy_cdict(
+        &mut self,
+        frame_cp: CParams,
+        cd: &Arc<CDict>,
+        pledged: Option<u64>,
+        ldm: Option<LdmTuning>,
+    ) {
         let mut cp = cd.cparams;
         cp.window_log = frame_cp.window_log;
         self.reset_full(cp, pledged, cd.use_row, &frame_cp, ldm, false);
