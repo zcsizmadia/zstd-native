@@ -193,7 +193,8 @@ fn ldm_parameters() {
         &[6, 10, 17, 22][..],
         &[4, 5, 31, 63, 64, 65, 500, 4096],
         &[1, 3, 8],
-        &[1, 4, 9, 25],
+        // (the largest is 24 on 32-bit targets)
+        &[1, 4, 9, if usize::BITS == 32 { 24 } else { 25 }],
     ]
     .iter()
     .enumerate()
