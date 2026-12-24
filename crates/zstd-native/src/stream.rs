@@ -242,6 +242,9 @@ impl StreamDecoder {
     /// Consumes input and writes output until the input is used up or the
     /// output is full.
     ///
+    /// All of `output` may be used as workspace: the bytes past
+    /// [`Progress::written`] can be overwritten.
+    ///
     /// # Errors
     ///
     /// Any [`Error`] for corrupt or unsupported input; the decoder must

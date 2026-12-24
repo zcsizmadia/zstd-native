@@ -291,6 +291,29 @@ decompressor, `decompress_to_slice` stops at the end of its slice, and
 | Prefixes, for patches (`ZSTD_CCtx_refPrefix`, `ZSTD_DCtx_refPrefix`) | yes | yes |
 | Legacy formats (zstd 0.x) | no (libzstd 1.6.0 also rejects them by default) | no |
 
+### What the compressed output depends on
+
+The same version of zstd-native with the same parameters gives the same
+compressed bytes, and they are the bytes of a 64-bit libzstd 1.6.0 called
+the same way. The output doesn't depend on the CPU, the operating system,
+the number of workers (from 1 up) or their timing, or on what a reused
+compressor did before.
+
+It does depend on:
+- **The version.** A new release can follow a new libzstd, whose output can
+  differ (the `+zstd.x.y.z` part of the version says which). Don't rely on
+  the exact bytes staying the same across versions.
+- **Parameters**, including whether the content size is known up front
+  (one-shot, or a pledged size): small inputs get other parameters.
+- **Workers or none.** Multithreaded compression splits the input into jobs,
+  so 0 workers and 1 worker differ. The job size and overlap matter too.
+- **Flushes** and frame ends when streaming.
+- **How a dictionary is given:** its content, and whether it is loaded,
+  prepared or a prefix.
+
+Decompression always gives the same output for the same frame, whatever the
+version or the API.
+
 ## How it's tested
 
 The ports follow libzstd 1.6.0's sources, kept read-only in `third_party/zstd`.

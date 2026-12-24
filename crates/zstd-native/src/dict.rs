@@ -20,6 +20,14 @@ const DICT_MAGIC: u32 = 0xEC30_A437;
 /// Cloning is cheap: clones share the parsed content and tables (like
 /// `ZSTD_DCtx_refDDict`), and a decompressor uses the tables in place
 /// rather than copying them for each frame.
+///
+/// A frame must be decompressed with the dictionary it was compressed with.
+/// The only check is the dictionary ID, when the frame has one. With another
+/// dictionary that has the same ID, or for a frame without one (raw content
+/// has no ID), decompression can succeed and return wrong data, as with
+/// libzstd; a frame with a content checksum fails with
+/// [`Error::ChecksumMismatch`] instead. So give each dictionary its own ID,
+/// or turn on checksums.
 #[derive(Clone)]
 pub struct Dictionary {
     inner: Arc<Inner>,
