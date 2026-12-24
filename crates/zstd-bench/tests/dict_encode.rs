@@ -227,6 +227,55 @@ fn prepared_attached_many_frames() {
     }
 }
 
+/// Frames whose first blocks aren't compressed (raw, or RLE after the
+/// first): the dictionary's entropy tables are then still the previous
+/// block's for a later block, but its offset table must be checked
+/// (`FSE_repeat_valid` became `FSE_repeat_check`). Short frames after each,
+/// on the same context, start from the dictionary's own tables again.
+#[test]
+fn first_blocks_not_compressed() {
+    const BLOCK: usize = 128 << 10;
+    let text = input(BLOCK, 14);
+    let noise = random_corpus(2 * BLOCK);
+    let mut frames = Vec::new();
+    for blocks in [1, 2] {
+        for tail in [300, 3000, 20_000] {
+            let mut raw = noise[..blocks * BLOCK].to_vec();
+            raw.extend_from_slice(&text[..tail]);
+            let mut rle = noise[..BLOCK].to_vec();
+            rle.resize(BLOCK + blocks * BLOCK, 7);
+            rle.extend_from_slice(&text[..tail]);
+            frames.extend([raw, rle, text[tail..2 * tail].to_vec()]);
+        }
+    }
+    // small incompressible frames, one block each
+    frames.extend([noise[..500].to_vec(), text[..500].to_vec()]);
+    let dicts = dictionaries();
+    for (name, dict) in [&dicts[0], &dicts[1], &dicts[5]] {
+        for level in [-5, 1, 2, 3, 4, 5, 7, 9, 12, 13, 16, 18, 19, 22] {
+            let cdict = zstd::dict::EncoderDictionary::copy(dict, level);
+            let edict = EncoderDictionary::new(dict, level).unwrap();
+            let mut prepared = (
+                zstd::bulk::Compressor::with_prepared_dictionary(&cdict).unwrap(),
+                Compressor::with_prepared_dictionary(&edict),
+            );
+            let mut loaded = (
+                zstd::bulk::Compressor::with_dictionary(level, dict).unwrap(),
+                Compressor::with_dictionary(level, dict).unwrap(),
+            );
+            for (i, src) in frames.iter().enumerate() {
+                for (kind, (c, n)) in [("prepared", &mut prepared), ("loaded", &mut loaded)] {
+                    let what = format!("{name} {kind} L{level} frame {i}");
+                    let want = c.compress(src).unwrap();
+                    let got = n.compress(src).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    compare(&what, &got, &want);
+                    round_trip(&what, &got, dict, src);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn reused_context_switching() {
     let dicts = dictionaries();

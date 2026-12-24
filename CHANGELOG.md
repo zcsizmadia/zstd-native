@@ -18,6 +18,11 @@ section.
 - The block pre-splitter's fingerprints are compiled for each sampling rate
   and compared with 32-bit multiplies (as meta/zstd#5006): 1.005-1.01x as
   fast at level 3.
+- **Faster compression of small frames with a trained dictionary**: the
+  first block reads the dictionary's entropy tables in place instead of
+  from a copy made for every frame, whose speed depended on where the heap
+  put the buffers. EPYC 7543, 4 KiB frames of xml: 1.11x as fast at levels
+  3 and 4, now 1.03-1.04x C libzstd 1.6.0 (0.93-0.94x before).
 
 ## [0.3.0+zstd.1.6.0]
 
