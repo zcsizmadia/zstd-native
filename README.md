@@ -133,6 +133,19 @@ enc.finish()?;
 `ReadEncoder` and `WriteDecoder` are the other two directions: compressed
 data read from a reader, and compressed data written into a decoder.
 
+Random access, with libzstd's seekable format (a normal zstd file with a
+table of its frames at the end):
+
+```rust
+let mut enc = zstd_native::SeekableEncoder::new(file, 3, 1 << 20)?; // 1 MiB frames
+std::io::copy(&mut input, &mut enc)?;
+enc.finish()?;
+
+let mut dec = zstd_native::SeekableDecoder::new(std::fs::File::open("out.zst")?)?;
+dec.seek(std::io::SeekFrom::Start(5_000_000_000))?;
+dec.read_exact(&mut record)?;
+```
+
 Dictionaries, zstd-format (`zstd --train`) or raw content. They can be
 loaded into a compressor, or prepared once and shared (libzstd's
 `ZSTD_CDict`):

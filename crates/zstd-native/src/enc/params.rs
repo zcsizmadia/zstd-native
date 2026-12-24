@@ -118,6 +118,8 @@ pub(crate) struct CParamOverrides {
     /// zstd-native's own choices, not libzstd's (see
     /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical)).
     pub(crate) native: bool,
+    /// `ZSTD_c_srcSizeHint` (0: none)
+    pub(crate) src_size_hint: u32,
 }
 
 /// The parameters the compression parameter setters check (libzstd's
@@ -170,6 +172,16 @@ impl CParamOverrides {
         }
         *field = value;
         Ok(())
+    }
+
+    /// The source size to choose parameters for: `size`, or the hint if it
+    /// is unknown (`ZSTD_getCParamsFromCCtxParams`).
+    pub(crate) fn size_or_hint(&self, size: u64) -> u64 {
+        if size == CONTENTSIZE_UNKNOWN && self.src_size_hint > 0 {
+            u64::from(self.src_size_hint)
+        } else {
+            size
+        }
     }
 
     /// `ZSTD_getCParamsFromCCtxParams`' changes to the level's parameters:

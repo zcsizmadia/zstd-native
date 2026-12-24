@@ -118,6 +118,11 @@ pub struct StreamDecoder {
     block: Box<BlockDecoder>,
     dict: Option<Dictionary>,
     window_max: u64,
+    /// Stop after each frame, instead of going on with the next one.
+    single_frame: bool,
+    /// With `single_frame`: a frame ended, and the call that wrote the last
+    /// of its output hasn't returned yet.
+    frame_ended: bool,
     /// The dictionary was installed and no frame has used it yet.
     dict_fresh: bool,
     stage: Stage,
@@ -177,6 +182,8 @@ impl StreamDecoder {
             block: Box::new(BlockDecoder::new()),
             dict: None,
             window_max: 1 << DEFAULT_WINDOW_LOG_MAX,
+            single_frame: false,
+            frame_ended: false,
             dict_fresh: false,
             stage: Stage::Magic,
             hdr: [0; 18],
@@ -218,6 +225,13 @@ impl StreamDecoder {
         self.window_max = 1u64 << log.clamp(10, frame::WINDOWLOG_MAX);
     }
 
+    /// Makes [`decode`](Self::decode) return at the end of every frame, as
+    /// libzstd's, instead of going on with the input's next one.
+    #[cfg(feature = "std")]
+    pub(crate) fn set_single_frame(&mut self, on: bool) {
+        self.single_frame = on;
+    }
+
     /// Forgets any partial frame; the next input must start a frame.
     pub fn reset(&mut self) {
         self.stage = Stage::Magic;
@@ -256,6 +270,9 @@ impl StreamDecoder {
     pub fn decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress> {
         if let Some(e) = self.pending {
             return Err(e);
+        }
+        if self.at_frame_boundary() {
+            self.frame_ended = false;
         }
         let mut out = Output {
             ptr: output.as_mut_ptr(),
@@ -349,6 +366,9 @@ impl StreamDecoder {
             let rest = &input[ip..];
             match self.stage {
                 Stage::Magic | Stage::Header | Stage::SkippableSize | Stage::Checksum => {
+                    if self.single_frame && self.frame_ended {
+                        break;
+                    }
                     let take = (self.hdr_need - self.hdr_len).min(rest.len());
                     self.hdr[self.hdr_len..self.hdr_len + take].copy_from_slice(&rest[..take]);
                     self.hdr_len += take;
@@ -429,6 +449,7 @@ impl StreamDecoder {
         self.stage = Stage::Magic;
         self.hdr_len = 0;
         self.hdr_need = frame::STARTING_INPUT_LENGTH;
+        self.frame_ended = true;
     }
 
     /// A staged header field is complete.
@@ -777,7 +798,7 @@ impl StreamDecoder {
             self.hdr_need = 4;
             Ok(Stage::Checksum)
         } else {
-            self.hdr_need = frame::STARTING_INPUT_LENGTH;
+            self.start_magic();
             Ok(Stage::Magic)
         }
     }

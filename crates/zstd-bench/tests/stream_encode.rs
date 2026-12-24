@@ -759,3 +759,103 @@ fn frame_flags() {
         assert!(enc.set_checksum(true).is_err());
     }
 }
+
+/// `ZSTD_c_srcSizeHint`: frames of unknown size, alone, with a loaded
+/// dictionary (whose tables depend on the hint too), with parameters of
+/// its own and with workers. A known size makes it irrelevant.
+#[test]
+fn src_size_hint() {
+    let data = input(400_000);
+    let dict = &data[300_000..330_000];
+    let mut same_as_none = 0;
+    for level in [-5, 1, 3, 4, 6, 9, 13, 17, 19] {
+        for hint in [
+            1u32,
+            5000,
+            16 << 10,
+            100_000,
+            200_000,
+            1 << 20,
+            i32::MAX as u32,
+        ] {
+            for (with_dict, window_log, workers) in
+                [(false, 0, 0), (true, 0, 0), (false, 18, 0), (true, 0, 2)]
+            {
+                if level > 13 && workers > 0 {
+                    continue;
+                }
+                let what = format!("L{level} hint {hint} dict {with_dict} w{window_log} {workers}");
+                let mut c = CCtx::create();
+                let mut e = if with_dict {
+                    StreamEncoder::with_dictionary(level, dict).unwrap()
+                } else {
+                    StreamEncoder::new(level)
+                };
+                c.set_parameter(CParameter::CompressionLevel(level))
+                    .unwrap();
+                c.set_parameter(CParameter::SrcSizeHint(hint)).unwrap();
+                c.set_parameter(CParameter::NbWorkers(workers)).unwrap();
+                e.set_src_size_hint(hint).unwrap();
+                e.set_workers(workers).unwrap();
+                if window_log != 0 {
+                    c.set_parameter(CParameter::WindowLog(window_log)).unwrap();
+                    e.set_window_log(window_log).unwrap();
+                }
+                if with_dict {
+                    c.load_dictionary(dict).unwrap();
+                }
+                // not at the start of a buffer: see `dict_encode.rs`
+                for (size, pledged) in [(90_000, false), (90_000, true), (700, false)] {
+                    let src = &data[1..=size];
+                    let pledge = pledged.then_some(size as u64);
+                    c.set_pledged_src_size(pledge).unwrap();
+                    e.set_pledged_src_size(pledge).unwrap();
+                    let (mut want, mut got) = (vec![0; 200_000], vec![0; 200_000]);
+                    let mut o = OutBuffer::around(&mut want[..]);
+                    let mut i = InBuffer::around(src);
+                    c.compress_stream2(&mut o, &mut i, ZSTD_EndDirective::ZSTD_e_continue)
+                        .unwrap();
+                    while c
+                        .compress_stream2(
+                            &mut o,
+                            &mut InBuffer::around(&[]),
+                            ZSTD_EndDirective::ZSTD_e_end,
+                        )
+                        .unwrap()
+                        != 0
+                    {}
+                    let n = o.pos();
+                    let mut ip = 0;
+                    let mut m = 0;
+                    while ip < size {
+                        let p = e
+                            .compress(&src[ip..], &mut got[m..], EndOp::Continue)
+                            .unwrap();
+                        ip += p.read;
+                        m += p.written;
+                    }
+                    loop {
+                        let p = e.compress(&[], &mut got[m..], EndOp::End).unwrap();
+                        m += p.written;
+                        if p.remaining == 0 {
+                            break;
+                        }
+                    }
+                    assert!(
+                        got[..m] == want[..n],
+                        "{what} size {size} {pledged}: {m} {n}"
+                    );
+                    if !with_dict && window_log == 0 && workers == 0 && !pledged {
+                        let mut plain = zstd_native::Encoder::new(Vec::new(), level);
+                        plain.write_all(src).unwrap();
+                        same_as_none += u32::from(plain.finish().unwrap() == got[..m]);
+                    }
+                }
+            }
+        }
+    }
+    // The hint does something: at most the large ones change nothing.
+    assert!(same_as_none < 80, "{same_as_none}");
+    let mut e = StreamEncoder::new(3);
+    assert!(e.set_src_size_hint(1 << 31).is_err());
+}

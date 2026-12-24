@@ -199,7 +199,7 @@ impl<R: BufRead> Decoder<R> {
 
 /// The output buffer size of [`Encoder`]: libzstd's `ZSTD_CStreamOutSize()`
 /// (a full block's compressed bound, a block header and a checksum).
-const ENCODER_BUF_SIZE: usize = crate::compress_bound(128 << 10) + 3 + 4;
+pub(crate) const ENCODER_BUF_SIZE: usize = crate::compress_bound(128 << 10) + 3 + 4;
 
 /// Compresses into a writer (`std::io::Write`), like the `zstd` crate's
 /// `Encoder`: one zstd frame, ended by [`finish`](Encoder::finish). The
@@ -316,6 +316,17 @@ impl<W: Write> Encoder<W> {
         self.enc
             .set_pledged_src_size(size)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    }
+
+    /// Tells the encoder about how much data will be written (see
+    /// [`StreamEncoder::set_src_size_hint`]).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write, or over
+    /// `i32::MAX`.
+    pub fn set_src_size_hint(&mut self, size: u32) -> io::Result<()> {
+        Self::param(self.enc.set_src_size_hint(size))
     }
 
     /// Ends the frame with a content checksum (see
@@ -627,7 +638,7 @@ impl<W: Write> Encoder<W> {
 }
 
 /// Maps a compression error to an I/O error.
-fn enc_err(e: Error) -> io::Error {
+pub(crate) fn enc_err(e: Error) -> io::Error {
     let kind = match e {
         Error::SrcSizeWrong | Error::StageWrong => io::ErrorKind::InvalidInput,
         Error::MemoryAllocation => io::ErrorKind::OutOfMemory,
