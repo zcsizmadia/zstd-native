@@ -9,6 +9,15 @@ section.
 
 ## [Unreleased]
 
+### Added
+- **The other two `std::io` directions** (#175): `ReadEncoder` compresses
+  what it reads from a reader, `WriteDecoder` decompresses what is written
+  to it into a writer (the `zstd` crate's `read::Encoder` and
+  `write::Decoder`). Both also take a configured `StreamEncoder` /
+  `StreamDecoder`.
+- `Encoder::auto_finish` ends the frame on drop, except after an error or
+  a panic.
+
 ### Performance
 - **Faster single-symbol Huffman literals on AMD** (#42): counting the bits
   used before a reload overlaps the last table lookup (as meta/zstd#5057

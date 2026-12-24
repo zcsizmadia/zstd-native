@@ -130,6 +130,9 @@ std::io::copy(&mut input, &mut enc)?;
 enc.finish()?;
 ```
 
+`ReadEncoder` and `WriteDecoder` are the other two directions: compressed
+data read from a reader, and compressed data written into a decoder.
+
 Dictionaries, zstd-format (`zstd --train`) or raw content. They can be
 loaded into a compressor, or prepared once and shared (libzstd's
 `ZSTD_CDict`):

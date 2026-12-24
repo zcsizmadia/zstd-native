@@ -1,4 +1,5 @@
-//! `std::io` adapters: [`Decoder`] (`Read`) and [`Encoder`] (`Write`).
+//! `std::io` adapters: [`Decoder`] and [`ReadEncoder`] (`Read`), [`Encoder`]
+//! and [`WriteDecoder`] (`Write`).
 
 use std::boxed::Box;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -583,9 +584,34 @@ impl<W: Write> Encoder<W> {
     ///
     /// As the writer's, or as [`StreamEncoder::compress`].
     pub fn finish(mut self) -> io::Result<W> {
-        self.run(EndOp::End)?;
-        self.writer.flush()?;
+        self.end()?;
         Ok(self.writer)
+    }
+
+    /// Ends the frame when dropped, for code that only sees a
+    /// [`Write`] (the `zstd` crate's `Encoder::auto_finish`). Errors are lost
+    /// then: use [`finish`](Encoder::finish) where possible.
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// let mut compressed = Vec::new();
+    /// {
+    ///     let mut enc = zstd_native::Encoder::new(&mut compressed, 3).auto_finish();
+    ///     enc.write_all(b"ended by the drop")?;
+    /// }
+    /// assert_eq!(zstd_native::decompress(&compressed).unwrap(), b"ended by the drop");
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn auto_finish(self) -> AutoFinishEncoder<W> {
+        AutoFinishEncoder {
+            enc: self,
+            failed: false,
+        }
+    }
+
+    fn end(&mut self) -> io::Result<()> {
+        self.run(EndOp::End)?;
+        self.writer.flush()
     }
 
     /// Runs `op` (flush or end) with no more input until it completes.
@@ -629,6 +655,304 @@ impl<W: Write> Write for Encoder<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.run(EndOp::Flush)?;
+        self.writer.flush()
+    }
+}
+
+/// An [`Encoder`] that ends its frame when dropped, made by
+/// [`Encoder::auto_finish`].
+///
+/// The frame is left incomplete, so that decoders report it as truncated,
+/// after an error of a write or flush, and when dropped by a panic.
+#[derive(Debug)]
+pub struct AutoFinishEncoder<W: Write> {
+    enc: Encoder<W>,
+    failed: bool,
+}
+
+impl<W: Write> AutoFinishEncoder<W> {
+    /// The underlying writer.
+    pub fn get_ref(&self) -> &W {
+        self.enc.get_ref()
+    }
+
+    /// The underlying writer, mutably (writing to it directly corrupts the
+    /// compressed stream).
+    pub fn get_mut(&mut self) -> &mut W {
+        self.enc.get_mut()
+    }
+}
+
+impl<W: Write> Write for AutoFinishEncoder<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let r = self.enc.write(data);
+        self.failed |= r.is_err();
+        r
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let r = self.enc.flush();
+        self.failed |= r.is_err();
+        r
+    }
+}
+
+impl<W: Write> Drop for AutoFinishEncoder<W> {
+    fn drop(&mut self) {
+        // While unwinding, a writer that panics again would abort.
+        if !self.failed && !std::thread::panicking() {
+            let _ = self.enc.end();
+        }
+    }
+}
+
+/// Compresses what it reads from a reader: a `std::io::Read` of the
+/// compressed data, like the `zstd` crate's `read::Encoder`. One zstd
+/// frame, with [`Encoder`]'s bytes for the same data and settings.
+///
+/// ```
+/// use std::io::Read;
+/// let mut compressed = Vec::new();
+/// zstd_native::ReadEncoder::new(&b"hello hello hello"[..], 3).read_to_end(&mut compressed)?;
+/// assert_eq!(zstd_native::decompress(&compressed).unwrap(), b"hello hello hello");
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// For other settings than the level, configure a [`StreamEncoder`]:
+///
+/// ```
+/// use std::io::Read;
+/// use zstd_native::{ReadEncoder, StreamEncoder};
+/// let mut enc = StreamEncoder::new(3);
+/// enc.set_checksum(true).unwrap();
+/// let mut compressed = Vec::new();
+/// ReadEncoder::with_encoder(&b"checked"[..], enc).read_to_end(&mut compressed)?;
+/// assert_eq!(zstd_native::decompress(&compressed).unwrap(), b"checked");
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// An error of the reader is returned as it is, and reading can go on after
+/// it. Compression errors are as [`Encoder`]'s, and final.
+#[derive(Debug)]
+pub struct ReadEncoder<R> {
+    reader: R,
+    enc: StreamEncoder,
+    state: ReadState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadState {
+    Reading,
+    /// The reader is at its end: the frame is being ended.
+    Ending,
+    Done,
+    Failed,
+}
+
+impl<R: Read> ReadEncoder<BufReader<R>> {
+    /// Compresses `reader`'s data at `level` (see
+    /// [`compress`](crate::compress)), reading through a buffer (use
+    /// [`with_encoder`](ReadEncoder::with_encoder) for a reader that already
+    /// buffers).
+    pub fn new(reader: R, level: i32) -> Self {
+        ReadEncoder::with_encoder(
+            BufReader::with_capacity(128 << 10, reader),
+            StreamEncoder::new(level),
+        )
+    }
+}
+
+impl<R: BufRead> ReadEncoder<R> {
+    /// Compresses a buffered reader's data with `encoder`'s settings
+    /// (level, dictionary, workers and so on). A frame `encoder` is in the
+    /// middle of is abandoned.
+    pub fn with_encoder(reader: R, mut encoder: StreamEncoder) -> Self {
+        if !encoder.at_frame_boundary() {
+            encoder.reset();
+        }
+        ReadEncoder {
+            reader,
+            enc: encoder,
+            state: ReadState::Reading,
+        }
+    }
+
+    /// The underlying reader.
+    pub fn get_ref(&self) -> &R {
+        &self.reader
+    }
+
+    /// The underlying reader, mutably (data read from it directly is
+    /// missing from the compressed data).
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.reader
+    }
+
+    /// Returns the underlying reader. Compressed data not read yet is lost.
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+}
+
+impl<R: BufRead> Read for ReadEncoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let (input, op): (&[u8], _) = match self.state {
+                ReadState::Reading => (self.reader.fill_buf()?, EndOp::Continue),
+                ReadState::Ending => (&[], EndOp::End),
+                ReadState::Done => return Ok(0),
+                ReadState::Failed => {
+                    return Err(io::Error::other("zstd encoder failed earlier"));
+                }
+            };
+            if op == EndOp::Continue && input.is_empty() {
+                self.state = ReadState::Ending;
+                continue;
+            }
+            let p = match self.enc.compress(input, buf, op) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.state = ReadState::Failed;
+                    return Err(enc_err(e));
+                }
+            };
+            if op == EndOp::Continue {
+                self.reader.consume(p.read);
+            } else if p.remaining == 0 {
+                self.state = ReadState::Done;
+            }
+            if p.written > 0 {
+                return Ok(p.written);
+            }
+        }
+    }
+}
+
+/// Decompresses what is written to it into a writer: a `std::io::Write` of
+/// compressed data, like the `zstd` crate's `write::Decoder`. Takes frame
+/// after frame, as [`Decoder`].
+///
+/// ```
+/// use std::io::Write;
+/// let compressed = zstd_native::compress(b"hello hello hello", 3).unwrap();
+/// let mut dec = zstd_native::WriteDecoder::new(Vec::new());
+/// for piece in compressed.chunks(5) {
+///     dec.write_all(piece)?;
+/// }
+/// assert_eq!(dec.finish()?, b"hello hello hello");
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// Everything that can be decompressed from the data written so far is
+/// passed to the writer before [`write`](Write::write) returns. Call
+/// [`finish`](WriteDecoder::finish) at the end: only it can tell that the
+/// data is incomplete.
+///
+/// Corrupt data is an [`io::ErrorKind::InvalidData`] error (the source is an
+/// [`Error`]). Every error is final, the writer's too.
+#[derive(Debug)]
+pub struct WriteDecoder<W: Write> {
+    writer: W,
+    dec: StreamDecoder,
+    buf: Box<[u8]>,
+    failed: bool,
+}
+
+/// The output buffer size of [`WriteDecoder`]: libzstd's
+/// `ZSTD_DStreamOutSize()`, a full block.
+const DECODER_BUF_SIZE: usize = 128 << 10;
+
+impl<W: Write> WriteDecoder<W> {
+    /// Decompresses into `writer`.
+    pub fn new(writer: W) -> Self {
+        WriteDecoder::with_decoder(writer, StreamDecoder::new())
+    }
+
+    /// Decompresses into `writer`, using `dict` for every frame.
+    pub fn with_dictionary(writer: W, dict: Dictionary) -> Self {
+        WriteDecoder::with_decoder(writer, StreamDecoder::with_dictionary(dict))
+    }
+
+    /// Decompresses into `writer` with `decoder`'s settings. A frame
+    /// `decoder` is in the middle of is abandoned.
+    pub fn with_decoder(writer: W, mut decoder: StreamDecoder) -> Self {
+        decoder.reset();
+        WriteDecoder {
+            writer,
+            dec: decoder,
+            buf: vec![0u8; DECODER_BUF_SIZE].into_boxed_slice(),
+            failed: false,
+        }
+    }
+
+    /// Sets the largest window accepted (see [`StreamDecoder::set_window_log_max`]).
+    pub fn set_window_log_max(&mut self, log: u32) {
+        self.dec.set_window_log_max(log);
+    }
+
+    /// The underlying writer.
+    pub fn get_ref(&self) -> &W {
+        &self.writer
+    }
+
+    /// The underlying writer, mutably.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.writer
+    }
+
+    /// Returns the underlying writer, without checking that the data is
+    /// complete.
+    pub fn into_inner(self) -> W {
+        self.writer
+    }
+
+    /// Checks that the data ended with a frame, flushes the writer and
+    /// returns it.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::UnexpectedEof`] if the data ends inside a frame, or
+    /// the writer's errors.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.decode(&[])?;
+        if !self.dec.at_frame_boundary() {
+            return Err(Error::Truncated.into());
+        }
+        self.writer.flush()?;
+        Ok(self.writer)
+    }
+
+    /// Decompresses all of `data` and writes everything it gives.
+    fn decode(&mut self, mut data: &[u8]) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("zstd decoder failed earlier"));
+        }
+        // Until it's done: an error (or a panic of the writer) loses output.
+        self.failed = true;
+        loop {
+            let p = self.dec.decode(data, &mut self.buf)?;
+            self.writer.write_all(&self.buf[..p.written])?;
+            data = &data[p.read..];
+            // A full buffer: there may be more output.
+            if data.is_empty() && p.written < self.buf.len() {
+                self.failed = false;
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl<W: Write> Write for WriteDecoder<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.decode(data)?;
+        Ok(data.len())
+    }
+
+    /// Flushes the writer; it already has all the output.
+    fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
     }
 }
