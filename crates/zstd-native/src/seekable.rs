@@ -221,20 +221,21 @@ mod io_types {
     /// use std::io::{Read, Seek, SeekFrom, Write};
     /// use zstd_native::{SeekableDecoder, SeekableEncoder};
     ///
-    /// let mut enc = SeekableEncoder::new(Vec::new(), 3, 256 << 10)?;
-    /// for i in 0..100_000 {
+    /// // (frames of 16 KiB, for little data)
+    /// let mut enc = SeekableEncoder::new(Vec::new(), 3, 16 << 10)?;
+    /// for i in 0..5000 {
     ///     writeln!(enc, "line {i:06}")?;
     /// }
     /// let file = enc.finish()?;
     ///
     /// let mut dec = SeekableDecoder::new(std::io::Cursor::new(&file))?;
-    /// dec.seek(SeekFrom::Start(77_777 * 12))?;
+    /// dec.seek(SeekFrom::Start(3333 * 12))?;
     /// let mut line = [0; 11];
     /// dec.read_exact(&mut line)?;
-    /// assert_eq!(&line, b"line 077777");
+    /// assert_eq!(&line, b"line 003333");
     ///
     /// // It is still a normal zstd file.
-    /// assert_eq!(zstd_native::decompress(&file).unwrap().len(), 1_200_000);
+    /// assert_eq!(zstd_native::decompress(&file).unwrap().len(), 60_000);
     /// # Ok::<(), std::io::Error>(())
     /// ```
     ///
@@ -269,8 +270,8 @@ mod io_types {
 
         /// As [`new`](Self::new) with `encoder`'s settings, for example
         /// workers or a dictionary (which the decoder then needs too). Its
-        /// source size hint is replaced, and a frame it is in the middle of
-        /// is abandoned.
+        /// source size hint is replaced, its frames get magic numbers, and a
+        /// frame it is in the middle of is abandoned.
         ///
         /// # Errors
         ///
@@ -290,6 +291,7 @@ mod io_types {
             encoder.reset();
             encoder
                 .set_src_size_hint(max_frame_size)
+                .and_then(|()| encoder.set_magicless(false))
                 .map_err(invalid_input)?;
             Ok(SeekableEncoder {
                 writer,
@@ -532,6 +534,7 @@ mod io_types {
         pub fn with_decoder(mut reader: R, mut decoder: StreamDecoder) -> io::Result<Self> {
             let table = read_table(&mut reader)?;
             decoder.reset();
+            decoder.set_magicless(false)?;
             decoder.set_single_frame(true);
             Ok(SeekableDecoder {
                 reader,

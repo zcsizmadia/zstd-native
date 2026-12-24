@@ -123,6 +123,12 @@ pub struct StreamDecoder {
     /// With `single_frame`: a frame ended, and the call that wrote the last
     /// of its output hasn't returned yet.
     frame_ended: bool,
+    /// The dictionaries to choose from by ID, sorted (empty: always `dict`).
+    dicts: Vec<Dictionary>,
+    /// What `hdr_len` is when a frame starts: 4 for frames without the
+    /// magic number, which is then put in `hdr`.
+    hdr_start: usize,
+    ignore_checksum: bool,
     /// The dictionary was installed and no frame has used it yet.
     dict_fresh: bool,
     stage: Stage,
@@ -184,6 +190,9 @@ impl StreamDecoder {
             window_max: 1 << DEFAULT_WINDOW_LOG_MAX,
             single_frame: false,
             frame_ended: false,
+            dicts: Vec::new(),
+            hdr_start: 0,
+            ignore_checksum: false,
             dict_fresh: false,
             stage: Stage::Magic,
             hdr: [0; 18],
@@ -225,6 +234,67 @@ impl StreamDecoder {
         self.window_max = 1u64 << log.clamp(10, frame::WINDOWLOG_MAX);
     }
 
+    /// Uses for each frame the dictionary its header asks for by ID (see
+    /// [`Decompressor::set_dictionaries`](crate::Decompressor::set_dictionaries)),
+    /// instead of any dictionary set before.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_dictionaries(&mut self, dicts: impl IntoIterator<Item = Dictionary>) -> Result<()> {
+        self.check_boundary()?;
+        self.install(None);
+        self.dicts = Dictionary::by_id(dicts);
+        Ok(())
+    }
+
+    /// Reads frames without the magic number (see
+    /// [`Compressor::set_magicless`](crate::Compressor::set_magicless); off by
+    /// default). Skippable frames aren't recognized then.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_magicless(&mut self, on: bool) -> Result<()> {
+        self.check_boundary()?;
+        self.hdr_start = if on { 4 } else { 0 };
+        self.start_magic();
+        Ok(())
+    }
+
+    /// Doesn't check the frames' content checksums (see
+    /// [`Decompressor::set_ignore_checksum`](crate::Decompressor::set_ignore_checksum)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_ignore_checksum(&mut self, on: bool) -> Result<()> {
+        self.check_boundary()?;
+        self.ignore_checksum = on;
+        Ok(())
+    }
+
+    fn check_boundary(&self) -> Result<()> {
+        if self.at_frame_boundary() {
+            Ok(())
+        } else {
+            Err(Error::StageWrong)
+        }
+    }
+
+    /// Replaces the dictionary, between frames.
+    fn install(&mut self, dict: Option<Dictionary>) {
+        let same = match (&self.dict, &dict) {
+            (Some(a), Some(b)) => a.same(b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if !same {
+            self.block.dict_changed();
+            self.dict_fresh = true;
+            self.dict = dict;
+        }
+    }
+
     /// Makes [`decode`](Self::decode) return at the end of every frame, as
     /// libzstd's, instead of going on with the input's next one.
     #[cfg(feature = "std")]
@@ -234,9 +304,7 @@ impl StreamDecoder {
 
     /// Forgets any partial frame; the next input must start a frame.
     pub fn reset(&mut self) {
-        self.stage = Stage::Magic;
-        self.hdr_len = 0;
-        self.hdr_need = frame::STARTING_INPUT_LENGTH;
+        self.start_magic();
         self.in_buf.clear();
         self.cur = 0;
         self.flush = 0;
@@ -248,7 +316,7 @@ impl StreamDecoder {
     /// True between frames with no output pending.
     pub fn at_frame_boundary(&self) -> bool {
         self.stage == Stage::Magic
-            && self.hdr_len == 0
+            && self.hdr_len == self.hdr_start
             && self.flush == self.cur
             && self.pending.is_none()
     }
@@ -447,7 +515,10 @@ impl StreamDecoder {
 
     fn start_magic(&mut self) {
         self.stage = Stage::Magic;
-        self.hdr_len = 0;
+        self.hdr_len = self.hdr_start;
+        if self.hdr_start != 0 {
+            self.hdr[..4].copy_from_slice(&frame::MAGIC.to_le_bytes());
+        }
         self.hdr_need = frame::STARTING_INPUT_LENGTH;
         self.frame_ended = true;
     }
@@ -483,8 +554,7 @@ impl StreamDecoder {
             Stage::Header => self.begin_frame(),
             Stage::Checksum => {
                 let want = frame::read_le32(&self.hdr, 0);
-                let got = self.xxh.take().map_or(0, |x| x.digest() as u32);
-                if want != got {
+                if self.xxh.take().is_some_and(|x| want != x.digest() as u32) {
                     return Err(Error::ChecksumMismatch);
                 }
                 self.start_magic();
@@ -499,6 +569,10 @@ impl StreamDecoder {
         if fh.window_size > self.window_max {
             return Err(Error::WindowTooLarge);
         }
+        if !self.dicts.is_empty() {
+            let d = Dictionary::find(&self.dicts, fh.dict_id).cloned();
+            self.install(d);
+        }
         let dict_id = self.dict.as_ref().map_or(0, Dictionary::id);
         if fh.dict_id != 0 && fh.dict_id != dict_id {
             return Err(Error::DictionaryMismatch);
@@ -509,9 +583,8 @@ impl StreamDecoder {
         // libzstd's `ddictIsCold`: the first frame after the dictionary was
         // installed, or after a frame that wrapped the window buffer (libzstd
         // then compares the history end it moved with the dictionary's end).
-        // The same rule as `Decompressor`'s address comparison: this
-        // decoder's dictionary is fixed at construction, so its content's
-        // end changes only before the first frame.
+        // The same rule as `Decompressor`'s address comparison: the end of
+        // the dictionary's content changes only when `install` replaces it.
         let fresh = core::mem::take(&mut self.dict_fresh);
         self.block.dict_cold = self.dict.is_some() && (fresh || self.old_end.is_some());
         // The window never needs to exceed the frame's size.
@@ -528,7 +601,7 @@ impl StreamDecoder {
         self.old_end = None;
         self.direct = false;
         self.produced = 0;
-        self.xxh = fh.has_checksum.then(Xxh64::new);
+        self.xxh = (fh.has_checksum && !self.ignore_checksum).then(Xxh64::new);
         self.fh = Some(fh);
         self.hdr_len = 0;
         self.stage = Stage::BlockHeader;

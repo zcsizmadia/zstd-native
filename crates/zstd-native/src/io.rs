@@ -60,6 +60,17 @@ impl<R: BufRead> Decoder<R> {
         }
     }
 
+    /// Reads from a buffered reader with `decoder`'s settings. A frame
+    /// `decoder` is in the middle of is abandoned.
+    pub fn with_decoder(reader: R, mut decoder: StreamDecoder) -> Self {
+        decoder.reset();
+        Decoder {
+            reader,
+            dec: decoder,
+            failed: false,
+        }
+    }
+
     /// Reads from a buffered reader, using `dict` for every frame.
     pub fn with_dictionary(reader: R, dict: Dictionary) -> Self {
         Decoder {
@@ -377,6 +388,17 @@ impl<W: Write> Encoder<W> {
         self.enc
             .set_dict_id_flag(on)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    }
+
+    /// Leaves out the frame's magic number (see
+    /// [`Compressor::set_magicless`](crate::Compressor::set_magicless)). Must
+    /// be called before the first write.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] after the first write.
+    pub fn set_magicless(&mut self, on: bool) -> io::Result<()> {
+        Self::param(self.enc.set_magicless(on))
     }
 
     /// Compresses with `n` worker threads (see

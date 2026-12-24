@@ -513,6 +513,28 @@ impl Compressor {
         self.fparams.dict_id = on;
     }
 
+    /// Leaves out the 4-byte magic number at the start of the frame
+    /// (libzstd's `ZSTD_f_zstd1_magicless` format; off by default), for
+    /// many small frames where something else tells that they are zstd.
+    /// Decoders must be told: see
+    /// [`Decompressor::set_magicless`](crate::Decompressor::set_magicless).
+    ///
+    /// ```
+    /// let mut c = zstd_native::Compressor::new(3);
+    /// let normal = c.compress(b"a small message")?;
+    /// c.set_magicless(true);
+    /// let short = c.compress(b"a small message")?;
+    /// assert_eq!(short, normal[4..]);
+    ///
+    /// let mut d = zstd_native::Decompressor::new();
+    /// d.set_magicless(true);
+    /// assert_eq!(d.decompress(&short)?, b"a small message");
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
+    pub fn set_magicless(&mut self, on: bool) {
+        self.fparams.magicless = on;
+    }
+
     /// Compresses with `n` worker threads (libzstd's `ZSTD_c_nbWorkers`; at
     /// most 256, 64 on 32-bit targets); 0, the default, compresses in the
     /// calling thread. The output is byte-identical to libzstd's

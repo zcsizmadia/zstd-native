@@ -26,7 +26,7 @@ pub struct FrameHeader {
     pub dict_id: u32,
     /// Whether the frame ends with a content checksum.
     pub has_checksum: bool,
-    /// Size of the header in bytes, magic number included.
+    /// Size of the header in bytes, with the magic number if it has one.
     pub header_size: usize,
 }
 
@@ -107,6 +107,24 @@ impl FrameHeader {
             has_checksum: checksum,
             header_size: size,
         })
+    }
+
+    /// As [`parse`](Self::parse) for a frame without the magic number (see
+    /// [`Compressor::set_magicless`](crate::Compressor::set_magicless)).
+    ///
+    /// # Errors
+    ///
+    /// As [`parse`](Self::parse), without [`Error::UnknownFrame`]: nothing
+    /// tells other data apart.
+    pub fn parse_magicless(src: &[u8]) -> Result<FrameHeader> {
+        // the largest header: 18 bytes with the magic number
+        let mut b = [0; 18];
+        b[..4].copy_from_slice(&MAGIC.to_le_bytes());
+        let n = src.len().min(b.len() - 4);
+        b[4..4 + n].copy_from_slice(&src[..n]);
+        let mut fh = Self::parse(&b[..4 + n])?;
+        fh.header_size -= 4;
+        Ok(fh)
     }
 
     /// Largest block (libzstd's `blockSizeMax`).

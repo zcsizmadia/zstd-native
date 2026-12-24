@@ -638,6 +638,16 @@ impl StreamEncoder {
         self.set_fparams(|fp| fp.dict_id = on)
     }
 
+    /// Leaves out the magic number of the next frames (see
+    /// [`Compressor::set_magicless`](crate::Compressor::set_magicless)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_magicless(&mut self, on: bool) -> Result<()> {
+        self.set_fparams(|fp| fp.magicless = on)
+    }
+
     fn set_fparams(&mut self, f: impl FnOnce(&mut FrameParams)) -> Result<()> {
         if self.stage != Stage::Init {
             return Err(Error::StageWrong);

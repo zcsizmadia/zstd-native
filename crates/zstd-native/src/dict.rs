@@ -123,6 +123,22 @@ impl Dictionary {
         self.inner.id
     }
 
+    /// The dictionary with the ID `id` in `set` (see [`by_id`]).
+    pub(crate) fn find(set: &[Dictionary], id: u32) -> Option<&Dictionary> {
+        let i = set.binary_search_by_key(&id, Dictionary::id).ok()?;
+        Some(&set[i])
+    }
+
+    /// Sorts `dicts` for [`find`](Self::find); of several with the same ID,
+    /// the last one stays.
+    pub(crate) fn by_id(dicts: impl IntoIterator<Item = Dictionary>) -> Vec<Dictionary> {
+        let mut v: Vec<Dictionary> = dicts.into_iter().collect();
+        v.reverse();
+        v.sort_by_key(Dictionary::id); // stable
+        v.dedup_by_key(|d| d.id());
+        v
+    }
+
     /// Whether `other` is a clone of this dictionary.
     pub(crate) fn same(&self, other: &Dictionary) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
