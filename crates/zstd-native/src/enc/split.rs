@@ -352,13 +352,14 @@ impl FrameCompressor {
     /// compressed size, header included. `None` for libzstd's errors.
     fn estimate_sub_block_size(&mut self, ch: &SeqChunk) -> Option<usize> {
         let strategy = self.cp.strategy as u32;
+        let (prev, next) = self.entropy.tables();
         // ZSTD_buildBlockEntropyStats (literals compression is only
         // disabled here by `LiteralCompression::Disabled`: `Auto` disables
         // it for `fast` alone, which doesn't use the splitter)
         let (h_type, huf_des_size) = build_entropy_stats_literals(
             &self.ss.lit_buf[ch.lit_start..ch.lit_end],
-            &self.prev.huf,
-            &mut self.next.huf,
+            &prev.huf,
+            &mut next.huf,
             literals_compression_disabled(&self.cp, self.fparams.literals),
             strategy >= STRAT_BTULTRA,
         )
@@ -370,17 +371,17 @@ impl FrameCompressor {
                 &mut fse_buf,
                 &mut self.ss,
                 ch,
-                &self.prev.fse,
-                &mut self.next.fse,
+                &prev.fse,
+                &mut next.fse,
                 strategy,
                 false, // the splitter is for the optimal parsers
             )
             .ok()?
         } else {
             // ZSTD_buildDummySequencesStatistics
-            self.next.fse.ll_repeat = FseRepeat::None;
-            self.next.fse.of_repeat = FseRepeat::None;
-            self.next.fse.ml_repeat = FseRepeat::None;
+            next.fse.ll_repeat = FseRepeat::None;
+            next.fse.of_repeat = FseRepeat::None;
+            next.fse.ml_repeat = FseRepeat::None;
             SeqStats {
                 ll_type: SET_BASIC,
                 of_type: SET_BASIC,
@@ -393,13 +394,13 @@ impl FrameCompressor {
         // ZSTD_estimateBlockSize
         let literals_size = estimate_literals_size(
             &self.ss.lit_buf[ch.lit_start..ch.lit_end],
-            &self.next.huf.table,
+            &next.huf.table,
             h_type,
             huf_des_size,
             h_type == SET_COMPRESSED,
         );
         let (s, e) = (ch.seq_start, ch.seq_end);
-        let fse = &self.next.fse;
+        let fse = &next.fse;
         let mut seq_size = 1 + 1 + usize::from(nb_seq >= 128) + usize::from(nb_seq >= LONGNBSEQ);
         seq_size += estimate_symbol_type_size(
             stats.of_type,
@@ -513,12 +514,13 @@ impl FrameCompressor {
         if dst.len() < BLOCK_HEADER_SIZE {
             return Err(Error::OutputTooSmall);
         }
+        let (prev, next) = self.entropy.tables();
         let mut c_seqs_size = entropy_compress_seq_store(
             &mut dst[BLOCK_HEADER_SIZE..],
             &mut self.ss,
             ch,
-            &self.prev,
-            &mut self.next,
+            prev,
+            next,
             &self.cp,
             self.fparams.literals,
             false,
@@ -537,15 +539,13 @@ impl FrameCompressor {
             rle_compress_block(dst, src[0], src.len(), last)?
         } else {
             // ZSTD_blockState_confirmRepcodesAndEntropyTables
-            core::mem::swap(&mut self.prev, &mut self.next);
+            self.entropy.confirm();
             self.rep = *next_rep;
             let h = last + (2 << 1) + ((c_seqs_size as u32) << 3);
             dst[..3].copy_from_slice(&h.to_le_bytes()[..3]);
             BLOCK_HEADER_SIZE + c_seqs_size
         };
-        if self.prev.fse.of_repeat == FseRepeat::Valid {
-            self.prev.fse.of_repeat = FseRepeat::Check;
-        }
+        self.entropy.end_block();
         Ok(c_size)
     }
 
@@ -562,9 +562,7 @@ impl FrameCompressor {
     ) -> Result<usize> {
         let mut next_rep = self.rep;
         if !self.build_block_seq_store(&mut next_rep, src, start, end)? {
-            if self.prev.fse.of_repeat == FseRepeat::Valid {
-                self.prev.fse.of_repeat = FseRepeat::Check;
-            }
+            self.entropy.end_block();
             return no_compress_block(dst, &src[start..end], last);
         }
         let nb_seq = self.ss.nb_seq;
