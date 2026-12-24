@@ -676,7 +676,7 @@ impl Compressor {
     /// without [workers](Self::set_workers) it does nothing.
     ///
     /// ```
-    /// let data = b"nightly backup of a slowly changing file, ".repeat(50_000);
+    /// let data = b"files over 512 KiB are compressed in jobs, ".repeat(100);
     /// let mut c = zstd_native::Compressor::new(3);
     /// c.set_workers(2);
     /// c.set_rsyncable(true);
