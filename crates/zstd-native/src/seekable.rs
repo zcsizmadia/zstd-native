@@ -269,8 +269,8 @@ mod io_types {
 
         /// As [`new`](Self::new) with `encoder`'s settings, for example
         /// workers or a dictionary (which the decoder then needs too). Its
-        /// source size hint is replaced, and a frame it is in the middle of
-        /// is abandoned.
+        /// source size hint is replaced, its frames get magic numbers, and a
+        /// frame it is in the middle of is abandoned.
         ///
         /// # Errors
         ///
@@ -290,6 +290,7 @@ mod io_types {
             encoder.reset();
             encoder
                 .set_src_size_hint(max_frame_size)
+                .and_then(|()| encoder.set_magicless(false))
                 .map_err(invalid_input)?;
             Ok(SeekableEncoder {
                 writer,
@@ -532,6 +533,7 @@ mod io_types {
         pub fn with_decoder(mut reader: R, mut decoder: StreamDecoder) -> io::Result<Self> {
             let table = read_table(&mut reader)?;
             decoder.reset();
+            decoder.set_magicless(false)?;
             decoder.set_single_frame(true);
             Ok(SeekableDecoder {
                 reader,

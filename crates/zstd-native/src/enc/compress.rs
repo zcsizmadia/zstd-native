@@ -531,6 +531,8 @@ pub(crate) struct FrameParams {
     /// `ZSTD_c_dictIDFlag`: the header holds the dictionary's ID, if any
     /// (default on).
     pub(crate) dict_id: bool,
+    /// `ZSTD_c_format`: `ZSTD_f_zstd1_magicless`, no magic number.
+    pub(crate) magicless: bool,
     /// `ZSTD_c_literalCompressionMode` (not a frame parameter in libzstd,
     /// but carried with them to every block, multithreaded jobs included).
     pub(crate) literals: LiteralCompression,
@@ -546,6 +548,7 @@ impl Default for FrameParams {
             content_size: true,
             checksum: false,
             dict_id: true,
+            magicless: false,
             literals: LiteralCompression::Auto,
             native: false,
         }
@@ -1282,6 +1285,10 @@ fn write_frame_header(
             dst[pos..pos + 8].copy_from_slice(&src_size.to_le_bytes());
             pos += 8;
         }
+    }
+    if fp.magicless {
+        dst.copy_within(4..pos, 0);
+        pos -= 4;
     }
     Ok(pos)
 }

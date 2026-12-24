@@ -32,6 +32,10 @@ pub struct Decompressor {
     /// The most output one `decompress` or `decompress_append` call may
     /// produce ([`Decompressor::set_max_output_size`]).
     max_output: usize,
+    /// The dictionaries to choose from by ID, sorted (empty: always `dict`).
+    dicts: Vec<Dictionary>,
+    magicless: bool,
+    ignore_checksum: bool,
 }
 
 impl core::fmt::Debug for Decompressor {
@@ -64,21 +68,73 @@ impl Decompressor {
             dict: None,
             dict_end: 0,
             max_output: usize::MAX,
+            dicts: Vec::new(),
+            magicless: false,
+            ignore_checksum: false,
         }
     }
 
     /// A decompressor that uses `dict` for every frame.
     pub fn with_dictionary(dict: Dictionary) -> Self {
         Decompressor {
-            block: Box::new(BlockDecoder::new()),
             dict: Some(dict),
-            dict_end: 0,
-            max_output: usize::MAX,
+            ..Self::new()
         }
     }
 
-    /// Replaces (or removes) the dictionary.
+    /// Replaces (or removes) the dictionary, and any set by
+    /// [`set_dictionaries`](Self::set_dictionaries).
     pub fn set_dictionary(&mut self, dict: Option<Dictionary>) {
+        self.dicts.clear();
+        self.install(dict);
+    }
+
+    /// Uses for each frame the dictionary its header asks for by ID
+    /// (libzstd's `ZSTD_d_refMultipleDDicts`), instead of one dictionary
+    /// for all. Of several with the same ID, the last one counts.
+    ///
+    /// A frame whose ID isn't among them fails with
+    /// [`Error::DictionaryMismatch`]. A frame without an ID uses the
+    /// dictionary without one (raw content) if there is one, else none.
+    ///
+    /// ```
+    /// use zstd_native::{Compressor, Decompressor, Dictionary, train_dictionary};
+    /// # let samples = |s: &str| -> Vec<Vec<u8>> {
+    /// #     (0..2000).map(|i| format!("{s} {i}: {}", i * 7919 % 1000).into_bytes()).collect()
+    /// # };
+    /// # let (users, orders) = (samples("user name"), samples("order number"));
+    /// let old = train_dictionary(&users, 2000)?;
+    /// let new = train_dictionary(&orders, 2000)?;
+    /// let a = Compressor::with_dictionary(3, &old)?.compress(b"user name 5: 123")?;
+    /// let b = Compressor::with_dictionary(3, &new)?.compress(b"order number 6: 7")?;
+    ///
+    /// let mut d = Decompressor::new();
+    /// d.set_dictionaries([Dictionary::new(&old)?, Dictionary::new(&new)?]);
+    /// assert_eq!(d.decompress(&a)?, b"user name 5: 123");
+    /// assert_eq!(d.decompress(&b)?, b"order number 6: 7");
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
+    pub fn set_dictionaries(&mut self, dicts: impl IntoIterator<Item = Dictionary>) {
+        self.install(None);
+        self.dicts = Dictionary::by_id(dicts);
+    }
+
+    /// Reads frames without the magic number (see
+    /// [`Compressor::set_magicless`](crate::Compressor::set_magicless); off by
+    /// default). Skippable frames aren't recognized then.
+    pub fn set_magicless(&mut self, on: bool) {
+        self.magicless = on;
+    }
+
+    /// Doesn't check the frames' content checksums (libzstd's
+    /// `ZSTD_d_forceIgnoreChecksum`; off by default). This is a little
+    /// faster, but corrupt data that still decodes goes unnoticed: use it
+    /// only if something else checks the data.
+    pub fn set_ignore_checksum(&mut self, on: bool) {
+        self.ignore_checksum = on;
+    }
+
+    fn install(&mut self, dict: Option<Dictionary>) {
         // The same dictionary installed again keeps what was built for it.
         let same = matches!((&self.dict, &dict), (Some(a), Some(b)) if a.same(b));
         if !same {
@@ -224,6 +280,12 @@ impl Decompressor {
         sink: &mut Sink<'_>,
     ) -> Result<()> {
         let mut ip = 0;
+        if self.magicless {
+            while ip < src.len() {
+                ip += self.decode_frame(&src[ip..], raw, out, sink)?;
+            }
+            return Ok(());
+        }
         while src.len() - ip >= frame::STARTING_INPUT_LENGTH {
             let magic = frame::read_le32(src, ip);
             if frame::is_skippable(magic) {
@@ -254,13 +316,21 @@ impl Decompressor {
         out: &mut Output,
         sink: &mut Sink<'_>,
     ) -> Result<usize> {
-        if src.len() < frame::FRAME_HEADER_SIZE_MIN + frame::BLOCK_HEADER_SIZE {
-            return Err(Error::Truncated);
-        }
-        let fh = FrameHeader::parse(src)?;
+        let fh = if self.magicless {
+            FrameHeader::parse_magicless(src)?
+        } else {
+            if src.len() < frame::FRAME_HEADER_SIZE_MIN + frame::BLOCK_HEADER_SIZE {
+                return Err(Error::Truncated);
+            }
+            FrameHeader::parse(src)?
+        };
         let mut ip = fh.header_size;
         if src.len() < ip + frame::BLOCK_HEADER_SIZE {
             return Err(Error::Truncated);
+        }
+        if !self.dicts.is_empty() && raw.is_none() {
+            let d = Dictionary::find(&self.dicts, fh.dict_id).cloned();
+            self.install(d);
         }
         let own = if raw.is_none() {
             self.dict.as_ref()
@@ -315,7 +385,7 @@ impl Decompressor {
             }
         }
 
-        let mut xxh = fh.has_checksum.then(Xxh64::new);
+        let mut xxh = (fh.has_checksum && !self.ignore_checksum).then(Xxh64::new);
         loop {
             if src.len() - ip < frame::BLOCK_HEADER_SIZE {
                 return Err(Error::Truncated);
@@ -434,11 +504,11 @@ impl Decompressor {
         {
             return Err(Error::Corrupted);
         }
-        if let Some(x) = xxh {
+        if fh.has_checksum {
             if src.len() - ip < 4 {
                 return Err(Error::Truncated);
             }
-            if frame::read_le32(src, ip) != x.digest() as u32 {
+            if xxh.is_some_and(|x| frame::read_le32(src, ip) != x.digest() as u32) {
                 return Err(Error::ChecksumMismatch);
             }
             ip += 4;

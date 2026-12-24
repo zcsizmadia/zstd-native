@@ -160,6 +160,9 @@ let enc = zstd_native::Encoder::with_prepared_dictionary(Vec::new(), &prepared);
 let mut d = zstd_native::Decompressor::with_dictionary(zstd_native::Dictionary::new(&dict_bytes)?);
 ```
 
+With several dictionaries, `set_dictionaries` picks each frame's by the ID in
+its header.
+
 Dictionaries can be trained too, with libzstd's default trainer and its
 exact output (`ZDICT_trainFromBuffer`). `DictionaryTrainer` has the
 parameters:

@@ -22,6 +22,13 @@ section.
   decoder reads, with libzstd's bytes, and `SeekableDecoder` reads them from
   any position (`Read` and `Seek`). `SeekTable` gives the frames, also
   without `std`.
+- **Decoder options** (#177), all off by default, on `Decompressor` and
+  `StreamDecoder`: `set_dictionaries` picks each frame's dictionary by its
+  ID (`ZSTD_d_refMultipleDDicts`), `set_ignore_checksum` skips content
+  checksums (`ZSTD_d_forceIgnoreChecksum`), and `set_magicless` reads frames
+  without the magic number. The encoders write those with their own
+  `set_magicless`. `Decoder::with_decoder` takes a configured
+  `StreamDecoder`.
 - `set_src_size_hint` on `StreamEncoder` and `Encoder` (#178, libzstd's
   `ZSTD_c_srcSizeHint`).
 
