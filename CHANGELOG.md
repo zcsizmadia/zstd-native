@@ -9,6 +9,14 @@ section.
 
 ## [Unreleased]
 
+## [0.4.0+zstd.1.6.0]
+
+More of libzstd's advanced API: the
+seekable format, compressing readers and decompressing writers, decoder
+options, rsync-friendly output and long distance matching settings. A minor
+release because some public types became `#[non_exhaustive]`; most code
+compiles unchanged.
+
 ### Added
 - **The other two `std::io` directions** (#175): `ReadEncoder` compresses
   what it reads from a reader, `WriteDecoder` decompresses what is written
@@ -452,7 +460,8 @@ compressed input.
   - MSRV 1.89
   - fuzzing, Miri, cargo-deny and OpenSSF Scorecard
 
-[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.4.0...HEAD
+[0.4.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.4.0
 [0.3.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.3.0
 [0.2.2+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.2.2
 [0.2.1+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.2.1
