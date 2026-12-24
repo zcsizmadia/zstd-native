@@ -9,6 +9,12 @@ section.
 
 ## [Unreleased]
 
+### Performance
+- **Faster single-symbol Huffman literals on AMD** (#42): counting the bits
+  used before a reload overlaps the last table lookup (as meta/zstd#5057
+  does in the double-symbol loop). EPYC 7543: up to 1.06x as fast (x-ray and
+  sao at level 1), 1.01x on Silesia, 1.02x on 4 and 16 KiB frames.
+
 ## [0.3.0+zstd.1.6.0]
 
 New API for what libzstd offers beyond plain compression: long distance

@@ -16,6 +16,11 @@
 //! but `bsf` has a false dependency on its destination and is slower on
 //! AMD Zen 3.
 //!
+//! In `x1_short`, the last code before a reload isn't shifted out: its
+//! length is added to the count, so that the `tzcnt` overlaps its table
+//! lookup (as meta/zstd#5057). The count stays below 64 (at most 7 or 8
+//! bits, then 5 codes of at most 11), so the byte addition can't carry.
+//!
 //! `rbx` and `rbp` can't be `asm!` operands, so the templates save and
 //! restore them (and use the stack for spills, so no `nostack`).
 //! The templates are generated (4-stream unrolling) and kept verbatim.
@@ -588,21 +593,24 @@ macro_rules! x1_short_loop {
             "movb %ah, 3(%rdi)\n",
             "shrxq %rdx, %r8, %rax\n",
             "movzwl -53(%rdx,%rax,2), %eax\n",
-            "shlxq %rax, %r8, %r8\n",
+            "tzcntq %r8, %r8\n",
+            "addb %al, %r8b\n",
             "movb %ah, 4(%rbx)\n",
             "shrxq %rdx, %r9, %rax\n",
             "movzwl -53(%rdx,%rax,2), %eax\n",
-            "shlxq %rax, %r9, %r9\n",
+            "tzcntq %r9, %r9\n",
+            "addb %al, %r9b\n",
             "movb %ah, 4(%rcx)\n",
             "shrxq %rdx, %r10, %rax\n",
             "movzwl -53(%rdx,%rax,2), %eax\n",
-            "shlxq %rax, %r10, %r10\n",
+            "tzcntq %r10, %r10\n",
+            "addb %al, %r10b\n",
             "movb %ah, 4(%rsi)\n",
             "shrxq %rdx, %r11, %rax\n",
             "movzwl -53(%rdx,%rax,2), %eax\n",
-            "shlxq %rax, %r11, %r11\n",
+            "tzcntq %r11, %r11\n",
+            "addb %al, %r11b\n",
             "movb %ah, 4(%rdi)\n",
-            "tzcntq %r8, %r8\n",
             "movq %r8, %rax\n",
             "andl $7, %eax\n",
             "shrq $3, %r8\n",
@@ -611,7 +619,6 @@ macro_rules! x1_short_loop {
             "orq $1, %r8\n",
             "shlxq %rax, %r8, %r8\n",
             "addq $5, %rbx\n",
-            "tzcntq %r9, %r9\n",
             "movq %r9, %rax\n",
             "andl $7, %eax\n",
             "shrq $3, %r9\n",
@@ -620,7 +627,6 @@ macro_rules! x1_short_loop {
             "orq $1, %r9\n",
             "shlxq %rax, %r9, %r9\n",
             "addq $5, %rcx\n",
-            "tzcntq %r10, %r10\n",
             "movq %r10, %rax\n",
             "andl $7, %eax\n",
             "shrq $3, %r10\n",
@@ -629,7 +635,6 @@ macro_rules! x1_short_loop {
             "orq $1, %r10\n",
             "shlxq %rax, %r10, %r10\n",
             "addq $5, %rsi\n",
-            "tzcntq %r11, %r11\n",
             "movq %r11, %rax\n",
             "andl $7, %eax\n",
             "shrq $3, %r11\n",
