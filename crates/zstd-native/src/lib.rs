@@ -41,7 +41,8 @@
 //! once), with libzstd's output; [`train_dictionary`] makes one from
 //! samples. With `std`, [`Compressor`],
 //! [`StreamEncoder`] and [`Encoder`] also compress with worker threads
-//! (`set_workers`, libzstd's `ZSTD_c_nbWorkers`), with libzstd's
+//! (`set_workers`, libzstd's `ZSTD_c_nbWorkers`; `set_job_size` and
+//! `set_overlap_log` cut the input into jobs), with libzstd's
 //! multithreaded output. Their `set_checksum` ends frames with a content
 //! checksum (`ZSTD_c_checksumFlag`, off by default).
 //!
@@ -86,6 +87,31 @@
 //! # let _ = LiteralCompression::Auto;
 //! # Ok::<(), zstd_native::Error>(())
 //! ```
+//!
+//! # Patches
+//!
+//! A [`Prefix`] is data to compress one frame against, such as the
+//! previous version of a file (the CLI's `--patch-from`): `set_prefix` on
+//! the three encoders, and [`Decompressor::decompress_with_prefix`].
+//!
+//! # Untrusted input
+//!
+//! Corrupt input returns an [`Error`] and never panics, but a few bytes can
+//! decompress to gigabytes, and there is no limit by default. Set one with
+//! [`decompress_with_limit`] or [`Decompressor::set_max_output_size`]:
+//!
+//! ```
+//! use zstd_native::{Error, decompress_with_limit};
+//! let compressed = zstd_native::compress(&[0; 5000], 3)?;
+//! assert_eq!(decompress_with_limit(&compressed, 1000), Err(Error::OutputTooLarge));
+//! # Ok::<(), zstd_native::Error>(())
+//! ```
+//!
+//! # Frames
+//!
+//! [`frame_compressed_size`], [`decompress_bound`], [`decompressed_size`]
+//! and [`FrameHeader`] tell about frames without decompressing them, and
+//! [`SkippableFrame`] reads and writes the frames that hold other data.
 //!
 //! # Speed
 //!

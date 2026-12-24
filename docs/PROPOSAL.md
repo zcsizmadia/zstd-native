@@ -140,8 +140,8 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
 ## Roadmap
 
 1. Decoder speed at or above libzstd's. Against 1.6.0, whose decoder is
-   7-11% faster than 1.5.7's: Silesia geometric means 1.03-1.04x at levels
-   1-19 (0.2.1, BENCHMARK.md). Next (#111): libzstd's development branch
+   7-11% faster than 1.5.7's: Silesia geometric means 1.06-1.08x at levels
+   1-19 (0.3.0, BENCHMARK.md). Next (#111): libzstd's development branch
    has a rewritten, faster sequence decoder (meta/zstd#5155); measure
    against it, and catch up where it's ahead.
 2. ~~Streaming decoder~~ (done: `stream.rs`, `io.rs`; window buffer of
@@ -198,7 +198,7 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    libzstd's bytes. At levels 1-19 no change tried beat the existing
    levels at equal ratio (#118).
    Speed (#17, #50, see BENCHMARK.md): faster than libzstd 1.6.0 at every
-   level measured on one core of the EPYC host (Silesia geomean 1.06-1.07x
+   level measured on one core of the EPYC host (Silesia geomean 1.07x
    at levels 1-4, 1.09-1.26x at 5-15 against every C build, 1.41x at 19).
 4. ~~Multithreaded compression~~ (done, #23, `enc/mt.rs`, with `std`): a
    port of `zstdmt_compress.c` and of how `ZSTD_compressStream2` drives it

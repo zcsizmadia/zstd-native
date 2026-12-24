@@ -9,6 +9,20 @@ section.
 
 ## [Unreleased]
 
+## [0.3.0+zstd.1.6.0]
+
+New API for what libzstd offers beyond plain compression: long distance
+matching, output size limits for untrusted input, frame inspection,
+dictionary training and prefixes (patches). Frames with a dictionary
+decompress faster on AMD, and long distance matching is faster everywhere.
+On the EPYC benchmark host (Zen 3), decompression is now 1.06-1.08x as fast
+as C libzstd 1.6.0 on Silesia, and 1.24-1.42x on 4 KiB frames with a
+dictionary (see [BENCHMARK.md](BENCHMARK.md)).
+
+Code written for 0.2 compiles unchanged, and compressed output is the
+same. It is a minor release because decoding is stricter: some invalid
+frames that 0.2 accepted are now rejected (see Changed).
+
 ### Added
 - **Long distance matching** (#151): `set_long_distance_matching` with
   `LongDistanceMatching::{Auto, Enabled, Disabled}` on `Compressor`,
@@ -28,8 +42,8 @@ section.
 - **Dictionary training** (#154): `train_dictionary` and
   `DictionaryTrainer`, a port of libzstd's default trainer (FastCOVER) with
   the same dictionaries, byte for byte, 1.07-1.16x as fast as C on the EPYC
-  7543. `DictionaryTrainer::finalize` makes
-  a dictionary from your own content (`ZDICT_finalizeDictionary`).
+  7543. `DictionaryTrainer::finalize` makes a dictionary from your own
+  content (`ZDICT_finalizeDictionary`).
 - **Prefixes** (#153), to compress a file against its previous version as
   `zstd --patch-from` does (`ZSTD_CCtx_refPrefix`): `set_prefix` on
   `Compressor`, `StreamEncoder` and `Encoder`, for one frame, and
@@ -385,7 +399,8 @@ compressed input.
   - MSRV 1.89
   - fuzzing, Miri, cargo-deny and OpenSSF Scorecard
 
-[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.3.0...HEAD
+[0.3.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.3.0
 [0.2.2+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.2.2
 [0.2.1+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.2.1
 [0.2.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.2.0
