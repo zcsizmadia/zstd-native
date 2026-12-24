@@ -221,20 +221,21 @@ mod io_types {
     /// use std::io::{Read, Seek, SeekFrom, Write};
     /// use zstd_native::{SeekableDecoder, SeekableEncoder};
     ///
-    /// let mut enc = SeekableEncoder::new(Vec::new(), 3, 256 << 10)?;
-    /// for i in 0..100_000 {
+    /// // (frames of 16 KiB, for little data)
+    /// let mut enc = SeekableEncoder::new(Vec::new(), 3, 16 << 10)?;
+    /// for i in 0..5000 {
     ///     writeln!(enc, "line {i:06}")?;
     /// }
     /// let file = enc.finish()?;
     ///
     /// let mut dec = SeekableDecoder::new(std::io::Cursor::new(&file))?;
-    /// dec.seek(SeekFrom::Start(77_777 * 12))?;
+    /// dec.seek(SeekFrom::Start(3333 * 12))?;
     /// let mut line = [0; 11];
     /// dec.read_exact(&mut line)?;
-    /// assert_eq!(&line, b"line 077777");
+    /// assert_eq!(&line, b"line 003333");
     ///
     /// // It is still a normal zstd file.
-    /// assert_eq!(zstd_native::decompress(&file).unwrap().len(), 1_200_000);
+    /// assert_eq!(zstd_native::decompress(&file).unwrap().len(), 60_000);
     /// # Ok::<(), std::io::Error>(())
     /// ```
     ///

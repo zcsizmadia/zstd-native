@@ -98,13 +98,14 @@ impl Decompressor {
     /// dictionary without one (raw content) if there is one, else none.
     ///
     /// ```
-    /// use zstd_native::{Compressor, Decompressor, Dictionary, train_dictionary};
-    /// # let samples = |s: &str| -> Vec<Vec<u8>> {
-    /// #     (0..2000).map(|i| format!("{s} {i}: {}", i * 7919 % 1000).into_bytes()).collect()
+    /// use zstd_native::{Compressor, Decompressor, Dictionary};
+    /// # // (not trained: that takes an hour in Miri)
+    /// # let dictionary = |s: &str| {
+    /// #     let samples: Vec<_> = (0..9).map(|i| format!("{s} {i}: {}", i * 7919 % 1000)).collect();
+    /// #     zstd_native::DictionaryTrainer::new(1000).finalize(samples.concat().as_bytes(), &samples)
     /// # };
-    /// # let (users, orders) = (samples("user name"), samples("order number"));
-    /// let old = train_dictionary(&users, 2000)?;
-    /// let new = train_dictionary(&orders, 2000)?;
+    /// # let (old, new) = (dictionary("user name")?, dictionary("order number")?);
+    /// // `old` and `new`: two dictionaries from `train_dictionary`
     /// let a = Compressor::with_dictionary(3, &old)?.compress(b"user name 5: 123")?;
     /// let b = Compressor::with_dictionary(3, &new)?.compress(b"order number 6: 7")?;
     ///
