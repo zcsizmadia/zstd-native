@@ -10,6 +10,10 @@ section.
 ## [Unreleased]
 
 ### Performance
+- **Faster single-symbol Huffman literals on AMD** (#42): counting the bits
+  used before a reload overlaps the last table lookup (as meta/zstd#5057
+  does in the double-symbol loop). EPYC 7543: up to 1.06x as fast (x-ray and
+  sao at level 1), 1.01x on Silesia, 1.02x on 4 and 16 KiB frames.
 - **Faster long distance matching** of repetitive data (#42): matches are
   extended backwards eight bytes at a time (as meta/zstd#5223). EPYC 7543,
   with `set_long_distance_matching`: 1.18x as fast at level 1 and 1.13x at
