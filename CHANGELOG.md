@@ -15,6 +15,9 @@ New API for what libzstd offers beyond plain compression: long distance
 matching, output size limits for untrusted input, frame inspection,
 dictionary training and prefixes (patches). Frames with a dictionary
 decompress faster on AMD, and long distance matching is faster everywhere.
+On the EPYC benchmark host (Zen 3), decompression is now 1.06-1.08x as fast
+as C libzstd 1.6.0 on Silesia, and 1.24-1.42x on 4 KiB frames with a
+dictionary (see [BENCHMARK.md](BENCHMARK.md)).
 
 Code written for 0.2 compiles unchanged, and compressed output is the
 same. It is a minor release because decoding is stricter: some invalid
