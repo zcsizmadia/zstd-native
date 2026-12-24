@@ -18,7 +18,8 @@
 //! # Streaming
 //!
 //! [`Decoder`] reads a zstd stream from any `std::io::Read` (frame after
-//! frame); [`StreamDecoder`] is the push API underneath (input and output
+//! frame), and `WriteDecoder` writes what it decompresses into a
+//! `std::io::Write`; [`StreamDecoder`] is the push API underneath (input and output
 //! in pieces of any size, no `std` needed).
 //!
 //! ```
@@ -34,7 +35,8 @@
 //!
 //! [`compress`] (and [`Compressor`], [`compress_to_slice`]) produce the
 //! same bytes as libzstd 1.6.0 at every level. [`Encoder`] compresses into
-//! any `std::io::Write`; [`StreamEncoder`] is the push API underneath
+//! any `std::io::Write`, `ReadEncoder` what it reads from a
+//! `std::io::Read`; [`StreamEncoder`] is the push API underneath
 //! (libzstd's `ZSTD_compressStream2`, byte-identical for the same calls).
 //! All of them take dictionaries too ([`compress_with_dictionary`],
 //! [`Compressor::with_dictionary`], or an [`EncoderDictionary`] prepared
@@ -42,8 +44,8 @@
 //! samples. With `std`, [`Compressor`],
 //! [`StreamEncoder`] and [`Encoder`] also compress with worker threads
 //! (`set_workers`, libzstd's `ZSTD_c_nbWorkers`; `set_job_size` and
-//! `set_overlap_log` cut the input into jobs), with libzstd's
-//! multithreaded output. Their `set_checksum` ends frames with a content
+//! `set_overlap_log` cut the input into jobs, `set_rsyncable` where the
+//! content says so), with libzstd's multithreaded output. Their `set_checksum` ends frames with a content
 //! checksum (`ZSTD_c_checksumFlag`, off by default).
 //!
 //! ```
@@ -61,8 +63,8 @@
 //! [`StreamEncoder`] and [`Encoder`] can override them one by one, as
 //! libzstd's `ZSTD_CCtx_setParameter`: the [`Strategy`], the window, hash,
 //! chain and search logs, the minimum match, the target length, the
-//! [`LiteralCompression`] mode and [`LongDistanceMatching`]. The output
-//! stays libzstd's for the same parameters.
+//! [`LiteralCompression`] mode and [`LongDistanceMatching`] with its
+//! settings (`set_ldm_*`). The output stays libzstd's for the same parameters.
 //!
 //! [`set_libzstd_identical(false)`](Compressor::set_libzstd_identical)
 //! lets zstd-native make its own choices where they compress faster

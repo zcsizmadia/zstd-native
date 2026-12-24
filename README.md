@@ -14,7 +14,7 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
 [![License](https://img.shields.io/crates/l/zstd-native)](LICENSE)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/zcsizmadia/zstd-native/badge)](https://scorecard.dev/viewer/?uri=github.com/zcsizmadia/zstd-native)
 
-> **Status:** 0.3. Decompression and compression are
+> **Status:** 0.4. Decompression and compression are
 > complete and heavily tested; the encoder output is byte-identical to
 > libzstd 1.6.0 for the same parameters (unless you opt into zstd-native's
 > own, faster mode with `set_libzstd_identical(false)`). The API may still change before
@@ -97,7 +97,7 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
 
 ```toml
 [dependencies]
-zstd-native = "0.3"
+zstd-native = "0.4"
 ```
 
 The full API reference is on [docs.rs](https://docs.rs/zstd-native);
@@ -195,7 +195,9 @@ let compressed = c.compress(&large_input)?;
 ```
 
 `set_job_size` and `set_overlap_log` change how the input is cut into jobs
-(`ZSTD_c_jobSize`, `ZSTD_c_overlapLog`).
+(`ZSTD_c_jobSize`, `ZSTD_c_overlapLog`). `set_rsyncable` cuts them where
+the content says so (`ZSTD_c_rsyncable`, the CLI's `--rsyncable`), so that a
+small change of the input changes little of the output.
 
 Frame options follow libzstd's defaults, and can be changed on
 `Compressor`, `StreamEncoder` and `Encoder`:
@@ -213,7 +215,7 @@ Compression parameters can be set one by one over the level's, as
 libzstd's `ZSTD_CCtx_setParameter`, on `Compressor`, `StreamEncoder` and
 `Encoder`: the strategy, the window, hash, chain and search logs, the
 minimum match, the target length, the literal compression mode and long
-distance matching (the CLI's `--long`). The output stays libzstd's for the same parameters:
+distance matching (the CLI's `--long`) with its own settings (`set_ldm_*`). The output stays libzstd's for the same parameters:
 
 ```rust
 use zstd_native::{Compressor, Strategy};
@@ -267,8 +269,7 @@ flush pattern, and covers:
 - long distance matching, set with `set_long_distance_matching` or where
   libzstd turns it on by itself (levels 16 and up, with large inputs);
 - multithreaded compression, for the same worker count, job size and
-  overlap, also with
-  `set_rsyncable`.
+  overlap, also with `set_rsyncable`.
 
 It's tested on every dataset and size edge, and fuzzed with arbitrary
 parameters (see [How it's tested](#how-its-tested)).
@@ -304,7 +305,7 @@ decompressor, `decompress_to_slice` stops at the end of its slice, and
 | Dictionaries: zstd format and raw content, prepared (`ZSTD_DDict` / `ZSTD_CDict`) | yes | yes |
 | Dictionary training (FastCOVER, `ZDICT_trainFromBuffer`), `ZDICT_finalizeDictionary` | - | yes (identical to libzstd) |
 | Long distance matching | yes | yes, set or where libzstd turns it on by itself |
-| Multithreaded compression (`ZSTD_c_nbWorkers`) | - | yes |
+| Multithreaded compression (`ZSTD_c_nbWorkers`), rsyncable (`ZSTD_c_rsyncable`) | - | yes |
 | Streaming: `std::io::Read` / `Write`, push API without `std` | yes | yes |
 | Skippable frames as data (`SkippableFrame`), frame sizes without decompressing (`frame_compressed_size`, `decompress_bound`, `decompressed_size`) | yes | yes |
 | `no_std` + `alloc` | yes | yes |
@@ -364,14 +365,14 @@ pinned by SHA and tokens are read-only.
 ## Versioning
 
 The crate follows SemVer for its own API. The build metadata names the
-libzstd release whose output and behaviour it matches: `0.3.0+zstd.1.6.0`
-is release 0.3.0, compatible with libzstd 1.6.0. Depend on it as
-`zstd-native = "0.3"`; Cargo ignores the metadata.
+libzstd release whose output and behaviour it matches: `0.4.0+zstd.1.6.0`
+is release 0.4.0, compatible with libzstd 1.6.0. Depend on it as
+`zstd-native = "0.4"`; Cargo ignores the metadata.
 
-Before 1.0, a minor release (0.4) may break code, and a patch release
-(0.3.1) adds API or fixes bugs. Following a new libzstd release that
+Before 1.0, a minor release (0.5) may break code, and a patch release
+(0.4.1) adds API or fixes bugs. Following a new libzstd release that
 changes the compressed output is at least a minor release, with new
-metadata (for example `0.4.0+zstd.1.6.1`), never a patch. The minimum
+metadata (for example `0.5.0+zstd.1.6.1`), never a patch. The minimum
 Rust version (1.89) is raised only in minor releases. Git tags are
 `vX.Y.Z`.
 
