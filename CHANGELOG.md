@@ -10,6 +10,14 @@ section.
 ## [Unreleased]
 
 ### Performance
+- **Faster long distance matching** of repetitive data (#42): matches are
+  extended backwards eight bytes at a time (as meta/zstd#5223). EPYC 7543,
+  with `set_long_distance_matching`: 1.18x as fast at level 1 and 1.13x at
+  level 3 on nci and xml, 1.06-1.09x on samba, no change on files with few
+  long matches.
+- The block pre-splitter's fingerprints are compiled for each sampling rate
+  and compared with 32-bit multiplies (as meta/zstd#5006): 1.005-1.01x as
+  fast at level 3.
 - **Faster compression of small frames with a trained dictionary**: the
   first block reads the dictionary's entropy tables in place instead of
   from a copy made for every frame, whose speed depended on where the heap
