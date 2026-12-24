@@ -17,6 +17,7 @@ pub(crate) const BLOCK_HEADER_SIZE: usize = 3;
 
 /// A parsed zstd frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FrameHeader {
     /// Decompressed size of the frame, when the header stores it.
     pub content_size: Option<u64>,

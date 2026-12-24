@@ -129,6 +129,7 @@ impl Params {
             LiteralCompression::Auto => ParamSwitch::Auto,
             LiteralCompression::Enabled => ParamSwitch::Enable,
             LiteralCompression::Disabled => ParamSwitch::Disable,
+            other => unreachable!("{other:?}"),
         }));
         v
     }

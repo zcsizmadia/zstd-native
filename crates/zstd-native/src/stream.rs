@@ -55,6 +55,7 @@ const DEFAULT_WINDOW_LOG_MAX: u32 = 27;
 
 /// What one [`StreamDecoder::decode`] call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Progress {
     /// Input bytes consumed.
     pub read: usize,

@@ -88,6 +88,7 @@ pub enum EndOp {
 
 /// What one [`StreamEncoder::compress`] call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CompressProgress {
     /// Input bytes consumed.
     pub read: usize,

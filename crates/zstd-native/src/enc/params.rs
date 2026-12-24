@@ -36,6 +36,7 @@
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
+#[non_exhaustive]
 pub enum Strategy {
     /// `ZSTD_fast`: one hash table, levels 2 and below.
     Fast = 1,
@@ -62,6 +63,7 @@ pub enum Strategy {
 /// `ZSTD_c_literalCompressionMode`, see
 /// [`Compressor::set_literal_compression`](crate::Compressor::set_literal_compression)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum LiteralCompression {
     /// `ZSTD_ps_auto`, the default: literals are stored raw with the `fast`
     /// strategy at negative levels (a nonzero target length), and
@@ -79,6 +81,7 @@ pub enum LiteralCompression {
 /// `ZSTD_c_enableLongDistanceMatching`, see
 /// [`Compressor::set_long_distance_matching`](crate::Compressor::set_long_distance_matching)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum LongDistanceMatching {
     /// `ZSTD_ps_auto`, the default: used with [`Strategy::BtOpt`] and above
     /// when the window is at least 128 MiB (level 22 on inputs over 64 MiB

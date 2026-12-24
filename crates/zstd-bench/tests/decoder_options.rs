@@ -218,19 +218,15 @@ fn magicless_frames() {
             n.set_magicless(false);
             let normal = n.compress(&shifted[1..]).unwrap();
             assert!(normal[4..] == got, "{what}");
-            let (a, b) = (
+            let (a, mut b) = (
                 FrameHeader::parse(&normal).unwrap(),
                 FrameHeader::parse_magicless(&got).unwrap(),
             );
-            assert_eq!(a.header_size, b.header_size + 4);
-            assert_eq!(
-                FrameHeader {
-                    header_size: a.header_size,
-                    ..b
-                },
-                a
-            );
-            for cut in 0..b.header_size {
+            let size = b.header_size;
+            assert_eq!(a.header_size, size + 4);
+            b.header_size += 4;
+            assert_eq!(a, b);
+            for cut in 0..size {
                 let e = FrameHeader::parse_magicless(&got[..cut]);
                 assert_eq!(e, Err(Error::Truncated));
             }
