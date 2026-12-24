@@ -240,6 +240,11 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    byte. Part of the crate without a feature: it is small, and not linked
    into programs that don't call it. Not ported: plain COVER, the legacy
    trainer, `shrinkDict` and training with threads.
+   ~~Seekable format~~ (done, #176, `seekable.rs`): a port of
+   `contrib/seekable_format`, with its bytes (it sets
+   `ZSTD_c_srcSizeHint` to the frame size, so that is ported too). The
+   reader is `Read + Seek`; as libzstd's it rejects frames that don't end
+   where the table says.
 
 ## Benchmarks
 

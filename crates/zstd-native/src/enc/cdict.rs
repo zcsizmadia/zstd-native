@@ -200,11 +200,11 @@ impl CDict {
         // ZSTD_getCParamsFromCCtxParams(.., ZSTD_CONTENTSIZE_UNKNOWN,
         // dictSize, ZSTD_cpm_createCDict): ZSTD_getCParams_internal, the
         // overrides, then one more adjustment
-        let unknown = CONTENTSIZE_UNKNOWN;
+        let size = ov.size_or_hint(CONTENTSIZE_UNKNOWN);
         let mode = CParamMode::CreateCDict;
-        let mut cp = get_cparams_internal(level, unknown, dict_size, mode);
+        let mut cp = get_cparams_internal(level, size, dict_size, mode);
         ov.apply(&mut cp);
-        let cparams = adjust_cparams_internal(cp, unknown, dict_size, mode, ParamSwitch::Auto);
+        let cparams = adjust_cparams_internal(cp, size, dict_size, mode, ParamSwitch::Auto);
         if ov.hash_log != 0 || ov.chain_log != 0 {
             MatchState::check_tables_fit(&cparams, true)?;
         }
@@ -375,6 +375,7 @@ pub(crate) fn frame_cparams(
         Some(cd) if should_attach(cd, size) => CParamMode::AttachDict,
         _ => CParamMode::NoAttachDict,
     };
+    let size = ov.size_or_hint(size);
     let mut cp = get_cparams_internal(level, size, dict_size, mode);
     ov.apply(&mut cp);
     let cp = adjust_cparams_internal(cp, size, dict_size, mode, ParamSwitch::Auto);

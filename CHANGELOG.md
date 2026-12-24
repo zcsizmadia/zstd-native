@@ -17,6 +17,13 @@ section.
   `StreamDecoder`.
 - `Encoder::auto_finish` ends the frame on drop, except after an error or
   a panic.
+- **Seekable format** (#176), compatible with libzstd's
+  `contrib/seekable_format`: `SeekableEncoder` writes files that any zstd
+  decoder reads, with libzstd's bytes, and `SeekableDecoder` reads them from
+  any position (`Read` and `Seek`). `SeekTable` gives the frames, also
+  without `std`.
+- `set_src_size_hint` on `StreamEncoder` and `Encoder` (#178, libzstd's
+  `ZSTD_c_srcSizeHint`).
 
 ### Performance
 - **Faster single-symbol Huffman literals on AMD** (#42): counting the bits

@@ -18,6 +18,8 @@ zstd = { version = "0.14", default-features = false, features = ["zstdmt", "expe
 [dev-dependencies]
 # Used by the tests, benches and examples only (not the library).
 zstd-native = { path = "../zstd-native" }
+# The C seekable format, the oracle of `tests/seekable.rs`.
+zstd-safe = { version = "8.4", default-features = false, features = ["seekable"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # Pure-Rust competitors.
 ruzstd = "0.9"

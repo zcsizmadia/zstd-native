@@ -570,6 +570,40 @@ impl StreamEncoder {
         Ok(())
     }
 
+    /// Tells the encoder about how large the next frames of unknown size
+    /// will be (libzstd's `ZSTD_c_srcSizeHint`; 0: no hint, the default). It
+    /// chooses the parameters for that size, which saves memory and time
+    /// for small frames. Unlike a [pledged size](Self::set_pledged_src_size),
+    /// it needn't be right and isn't written to the frame, but a hint far
+    /// too small makes large frames compress worse.
+    ///
+    /// ```
+    /// use zstd_native::{EndOp, FrameHeader, StreamEncoder};
+    /// let mut enc = StreamEncoder::new(3);
+    /// enc.set_src_size_hint(10_000)?;
+    /// let mut out = [0u8; 256];
+    /// let p = enc.compress(b"a small message", &mut out, EndOp::Continue)?;
+    /// let q = enc.compress(&[], &mut out[p.written..], EndOp::End)?;
+    /// // Without the hint, the window would be 2 MiB.
+    /// let frame = &out[..p.written + q.written];
+    /// assert_eq!(FrameHeader::parse(frame)?.window_size, 16 << 10);
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame,
+    /// [`Error::ParameterOutOfBound`] over `i32::MAX`.
+    pub fn set_src_size_hint(&mut self, size: u32) -> Result<()> {
+        self.set_params(|p| {
+            if size > i32::MAX as u32 {
+                return Err(Error::ParameterOutOfBound);
+            }
+            p.src_size_hint = size;
+            Ok(())
+        })
+    }
+
     /// Ends the next frames with a content checksum (libzstd's
     /// `ZSTD_c_checksumFlag`; off by default; see
     /// [`Compressor::set_checksum`](crate::Compressor::set_checksum)).

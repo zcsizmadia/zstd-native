@@ -573,6 +573,7 @@ dependencies = [
  "zrip",
  "zstd",
  "zstd-native",
+ "zstd-safe",
 ]
 
 [[package]]

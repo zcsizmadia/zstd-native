@@ -94,6 +94,13 @@
 //! previous version of a file (the CLI's `--patch-from`): `set_prefix` on
 //! the three encoders, and [`Decompressor::decompress_with_prefix`].
 //!
+//! # Random access
+//!
+//! `SeekableEncoder` writes libzstd's seekable format: a normal zstd file of
+//! independent frames, with a table of them at the end. `SeekableDecoder`
+//! reads it from any position, and [`SeekTable`] gives the frames, for
+//! example to decode them in parallel.
+//!
 //! # Untrusted input
 //!
 //! Corrupt input returns an [`Error`] and never panics, but a few bytes can
@@ -167,6 +174,7 @@ mod inspect;
 #[cfg(feature = "std")]
 mod io;
 mod prefix;
+mod seekable;
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
 mod seq_asm;
 mod stream;
@@ -187,6 +195,9 @@ pub use inspect::{SkippableFrame, decompress_bound, decompressed_size, frame_com
 #[cfg(feature = "std")]
 pub use io::{AutoFinishEncoder, Decoder, Encoder, ReadEncoder, WriteDecoder};
 pub use prefix::Prefix;
+pub use seekable::{SeekTable, SeekableFrame};
+#[cfg(feature = "std")]
+pub use seekable::{SeekableDecoder, SeekableEncoder};
 pub use stream::{Progress, StreamDecoder};
 pub use xxhash::xxh64;
 
