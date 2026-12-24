@@ -185,7 +185,7 @@ pub use error::Error;
 pub use frame::FrameHeader;
 pub use inspect::{SkippableFrame, decompress_bound, decompressed_size, frame_compressed_size};
 #[cfg(feature = "std")]
-pub use io::{Decoder, Encoder};
+pub use io::{AutoFinishEncoder, Decoder, Encoder, ReadEncoder, WriteDecoder};
 pub use prefix::Prefix;
 pub use stream::{Progress, StreamDecoder};
 pub use xxhash::xxh64;
