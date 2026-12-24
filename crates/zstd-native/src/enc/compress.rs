@@ -56,6 +56,93 @@ impl EntropyTables {
     }
 }
 
+/// The entropy tables of libzstd's `ZSTD_blockState_t`: the previous
+/// block's and the ones being built.
+///
+/// A frame with a dictionary starts from the dictionary's tables. libzstd
+/// copies them (`cdict->cBlockState`, about 5 KB) into the context for
+/// every frame; here the first compressed block reads them in place.
+pub(super) struct BlockEntropy {
+    /// `prevCBlock->entropy`, unless [`dict`](Self::dict) is set.
+    prev: Box<EntropyTables>,
+    /// `nextCBlock->entropy`
+    next: Box<EntropyTables>,
+    /// The dictionary whose tables are the previous block's, until a block
+    /// is compressed.
+    dict: Option<Arc<CDict>>,
+}
+
+impl BlockEntropy {
+    fn new() -> Self {
+        BlockEntropy {
+            prev: Box::new(EntropyTables::new()),
+            next: Box::new(EntropyTables::new()),
+            dict: None,
+        }
+    }
+
+    /// `ZSTD_reset_compressedBlockState`, without the repcodes.
+    fn reset(&mut self) {
+        self.dict = None;
+        // Table contents don't matter while the repeat modes say none.
+        for e in [&mut self.prev, &mut self.next] {
+            e.huf.repeat = HufRepeat::None;
+            e.fse.ll_repeat = FseRepeat::None;
+            e.fse.of_repeat = FseRepeat::None;
+            e.fse.ml_repeat = FseRepeat::None;
+        }
+    }
+
+    /// Makes the dictionary's tables the previous block's, just after a
+    /// [`reset`](Self::reset).
+    fn start_from(&mut self, cd: &Arc<CDict>) {
+        debug_assert!(self.dict.is_none() && self.prev.huf.repeat == HufRepeat::None);
+        // A dictionary with entropy tables always has a Huffman table. Raw
+        // content and prefixes have none: that's the state after a reset,
+        // and they aren't kept alive for it.
+        if cd.entropy.huf.repeat != HufRepeat::None {
+            self.dict = Some(Arc::clone(cd));
+        }
+    }
+
+    /// The previous block's tables and the next block's.
+    #[inline]
+    pub(super) fn tables(&mut self) -> (&EntropyTables, &mut EntropyTables) {
+        let prev = match &self.dict {
+            Some(cd) => &cd.entropy,
+            None => &*self.prev,
+        };
+        (prev, &mut self.next)
+    }
+
+    /// `ZSTD_blockState_confirmRepcodesAndEntropyTables`, without the
+    /// repcodes: the tables just built are the previous block's.
+    #[inline]
+    pub(super) fn confirm(&mut self) {
+        core::mem::swap(&mut self.prev, &mut self.next);
+        self.dict = None;
+    }
+
+    /// After every block: a dictionary's offset table is only known to be
+    /// valid for the first one (`FSE_repeat_valid` becomes
+    /// `FSE_repeat_check`).
+    #[inline]
+    pub(super) fn end_block(&mut self) {
+        if let Some(cd) = &self.dict {
+            if cd.entropy.fse.of_repeat != FseRepeat::Valid {
+                return;
+            }
+            // The first block wasn't compressed: the state now differs
+            // from the dictionary's.
+            (*self.prev).clone_from(&cd.entropy);
+            self.dict = None;
+        }
+        if self.prev.fse.of_repeat == FseRepeat::Valid {
+            self.prev.fse.of_repeat = FseRepeat::Check;
+        }
+    }
+}
+
 /// libzstd's `ZSTD_COMPRESSBOUND`: the largest compressed size of `n` bytes.
 pub const fn compress_bound(n: usize) -> usize {
     n + (n >> 8)
@@ -471,10 +558,8 @@ pub(crate) struct FrameCompressor {
     pub(super) cp: CParams,
     pub(super) ms: MatchState,
     pub(super) ss: SeqStore,
-    /// `blockState.prevCBlock->entropy`
-    pub(super) prev: Box<EntropyTables>,
-    /// `blockState.nextCBlock->entropy`
-    pub(super) next: Box<EntropyTables>,
+    /// `blockState.prevCBlock->entropy` and `blockState.nextCBlock->entropy`
+    pub(super) entropy: BlockEntropy,
     /// `blockState.prevCBlock->rep`
     pub(super) rep: [u32; 3],
     fp: Box<FpStats>,
@@ -530,8 +615,7 @@ impl FrameCompressor {
             cp,
             ms: MatchState::new(cp),
             ss: SeqStore::new(bsm, cp.min_match),
-            prev: Box::new(EntropyTables::new()),
-            next: Box::new(EntropyTables::new()),
+            entropy: BlockEntropy::new(),
             rep: REP_START_VALUE,
             fp: Box::new(FpStats::new()),
             first_block: true,
@@ -613,13 +697,7 @@ impl FrameCompressor {
         } else {
             self.ss.reset();
         }
-        // Table contents don't matter while the repeat modes say none.
-        for e in [&mut self.prev, &mut self.next] {
-            e.huf.repeat = HufRepeat::None;
-            e.fse.ll_repeat = FseRepeat::None;
-            e.fse.of_repeat = FseRepeat::None;
-            e.fse.ml_repeat = FseRepeat::None;
-        }
+        self.entropy.reset();
         self.rep = REP_START_VALUE;
         self.first_block = true;
         self.split = block_splitter_enabled(frame_cp);
@@ -850,9 +928,9 @@ impl FrameCompressor {
     /// The dictionary's ID, and its entropy tables and repcodes as the
     /// previous block's (`cdict->cBlockState`), with what the optimal
     /// parser seeds its statistics from.
-    fn take_block_state(&mut self, cd: &CDict) {
+    fn take_block_state(&mut self, cd: &Arc<CDict>) {
         self.dict_id = cd.dict_id;
-        (*self.prev).clone_from(&cd.entropy);
+        self.entropy.start_from(cd);
         self.rep = cd.rep;
         if let Some(o) = self.ms.opt.as_deref_mut() {
             o.dict_costs = DictCosts::new(&cd.entropy);
@@ -916,12 +994,13 @@ impl FrameCompressor {
             0
         } else {
             let ch = SeqChunk::full(&self.ss);
+            let (prev, next) = self.entropy.tables();
             let mut c = entropy_compress_seq_store(
                 dst,
                 &mut self.ss,
                 &ch,
-                &self.prev,
-                &mut self.next,
+                prev,
+                next,
                 &self.cp,
                 // zstd-native's own mode: Huffman literals for large blocks
                 // of almost only literals (`MatchState::huf_block`).
@@ -940,12 +1019,10 @@ impl FrameCompressor {
             c
         };
         if c_size > 1 {
-            core::mem::swap(&mut self.prev, &mut self.next);
+            self.entropy.confirm();
             self.rep = next_rep;
         }
-        if self.prev.fse.of_repeat == FseRepeat::Valid {
-            self.prev.fse.of_repeat = FseRepeat::Check;
-        }
+        self.entropy.end_block();
         Ok(c_size)
     }
 

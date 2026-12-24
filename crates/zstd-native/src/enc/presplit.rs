@@ -42,7 +42,9 @@ fn hash2(p: &[u8], hash_log: u32) -> usize {
 #[derive(Clone, Debug)]
 pub(crate) struct Fingerprint {
     events: [u32; HASHTABLESIZE],
-    nb_events: usize,
+    /// At most the block size; 32 bits, so that [`fp_distance`] can use
+    /// widening multiplies (as meta/zstd#5006).
+    nb_events: u32,
 }
 
 impl Fingerprint {
@@ -86,23 +88,24 @@ impl Default for FpStats {
 
 /// `addEvents_generic()`.
 #[inline(always)]
-fn add_events(fp: &mut Fingerprint, src: &[u8], sampling_rate: usize, hash_log: u32) {
+fn add_events<const SAMPLING_RATE: usize, const HASH_LOG: u32>(fp: &mut Fingerprint, src: &[u8]) {
     debug_assert!(src.len() >= HASHLENGTH);
     let limit = src.len() - HASHLENGTH + 1;
-    let mut n = 0;
-    while n < limit {
-        fp.events[hash2(&src[n..], hash_log)] += 1;
-        n += sampling_rate;
+    for p in src.windows(HASHLENGTH).step_by(SAMPLING_RATE) {
+        fp.events[hash2(p, HASH_LOG)] += 1;
     }
-    fp.nb_events += limit / sampling_rate;
+    fp.nb_events += (limit / SAMPLING_RATE) as u32;
 }
 
-/// `recordFingerprint_generic()`.
-#[inline(always)]
-fn record_fingerprint(fp: &mut Fingerprint, src: &[u8], sampling_rate: usize, hash_log: u32) {
-    fp.events[..1 << hash_log].fill(0);
+/// `recordFingerprint_generic()`, compiled for each sampling rate and hash
+/// size, as libzstd's `ZSTD_GEN_RECORD_FINGERPRINT`.
+fn record_fingerprint<const SAMPLING_RATE: usize, const HASH_LOG: u32>(
+    fp: &mut Fingerprint,
+    src: &[u8],
+) {
+    fp.events[..1 << HASH_LOG].fill(0);
     fp.nb_events = 0;
-    add_events(fp, src, sampling_rate, hash_log);
+    add_events::<SAMPLING_RATE, HASH_LOG>(fp, src);
 }
 
 /// `abs64()`.
@@ -114,11 +117,12 @@ fn abs64(s: i64) -> u64 {
 /// `fpDistance()`.
 fn fp_distance(fp1: &Fingerprint, fp2: &Fingerprint, hash_log: u32) -> u64 {
     debug_assert!(hash_log <= HASHLOG_MAX);
+    let len = 1usize << hash_log;
+    let (nb1, nb2) = (u64::from(fp1.nb_events), u64::from(fp2.nb_events));
     let mut distance = 0u64;
-    for n in 0..1usize << hash_log {
+    for (&e1, &e2) in fp1.events[..len].iter().zip(&fp2.events[..len]) {
         distance = distance.wrapping_add(abs64(
-            (i64::from(fp1.events[n]) * fp2.nb_events as i64)
-                .wrapping_sub(i64::from(fp2.events[n]) * fp1.nb_events as i64),
+            ((u64::from(e1) * nb2) as i64).wrapping_sub((u64::from(e2) * nb1) as i64),
         ));
     }
     distance
@@ -133,7 +137,7 @@ fn compare_fingerprints(
 ) -> bool {
     debug_assert!(reference.nb_events > 0);
     debug_assert!(newfp.nb_events > 0);
-    let p50 = reference.nb_events as u64 * newfp.nb_events as u64;
+    let p50 = u64::from(reference.nb_events) * u64::from(newfp.nb_events);
     let deviation = fp_distance(reference, newfp, hash_log);
     let threshold =
         p50 * (THRESHOLD_BASE as i64 + i64::from(penalty)) as u64 / THRESHOLD_PENALTY_RATE;
@@ -141,8 +145,9 @@ fn compare_fingerprints(
 }
 
 /// `mergeEvents()`.
-fn merge_events(acc: &mut Fingerprint, newfp: &Fingerprint) {
-    for (a, n) in acc.events.iter_mut().zip(newfp.events.iter()) {
+fn merge_events(acc: &mut Fingerprint, newfp: &Fingerprint, hash_log: u32) {
+    let len = 1usize << hash_log;
+    for (a, n) in acc.events[..len].iter_mut().zip(&newfp.events[..len]) {
         *a += *n;
     }
     acc.nb_events += newfp.nb_events;
@@ -151,34 +156,26 @@ fn merge_events(acc: &mut Fingerprint, newfp: &Fingerprint) {
 /// `ZSTD_splitBlock_byChunks()`: levels 0..=3 sample every 43rd, 11th,
 /// 5th or every position, with 8, 9, 10 and 10 hash bits.
 fn split_block_by_chunks(block: &[u8], level: usize, fpstats: &mut FpStats) -> usize {
-    const SAMPLING: [usize; 4] = [43, 11, 5, 1];
-    const HASH_PARAMS: [u32; 4] = [8, 9, 10, 10];
+    let (record, hash_log): (fn(&mut Fingerprint, &[u8]), u32) = match level {
+        0 => (record_fingerprint::<43, 8>, 8),
+        1 => (record_fingerprint::<11, 9>, 9),
+        2 => (record_fingerprint::<5, 10>, 10),
+        _ => (record_fingerprint::<1, 10>, 10),
+    };
     debug_assert!(level <= 3);
-    let rate = SAMPLING[level];
-    let hash_log = HASH_PARAMS[level];
     let block_size = block.len();
     debug_assert!(block_size == 128 << 10);
     let mut penalty = THRESHOLD_PENALTY;
 
     fpstats.init();
-    record_fingerprint(
-        &mut fpstats.past_events,
-        &block[..CHUNKSIZE],
-        rate,
-        hash_log,
-    );
+    record(&mut fpstats.past_events, &block[..CHUNKSIZE]);
     let mut pos = CHUNKSIZE;
     while pos <= block_size - CHUNKSIZE {
-        record_fingerprint(
-            &mut fpstats.new_events,
-            &block[pos..pos + CHUNKSIZE],
-            rate,
-            hash_log,
-        );
+        record(&mut fpstats.new_events, &block[pos..pos + CHUNKSIZE]);
         if compare_fingerprints(&fpstats.past_events, &fpstats.new_events, penalty, hash_log) {
             return pos;
         }
-        merge_events(&mut fpstats.past_events, &fpstats.new_events);
+        merge_events(&mut fpstats.past_events, &fpstats.new_events, hash_log);
         if penalty > 0 {
             penalty -= 1;
         }
@@ -213,8 +210,8 @@ fn split_block_from_borders(block: &[u8], fpstats: &mut FpStats) -> usize {
         &mut fpstats.new_events.events,
         &block[block_size - SEGMENT_SIZE..],
     );
-    fpstats.past_events.nb_events = SEGMENT_SIZE;
-    fpstats.new_events.nb_events = SEGMENT_SIZE;
+    fpstats.past_events.nb_events = SEGMENT_SIZE as u32;
+    fpstats.new_events.nb_events = SEGMENT_SIZE as u32;
     if !compare_fingerprints(&fpstats.past_events, &fpstats.new_events, 0, 8) {
         return block_size;
     }
@@ -222,7 +219,7 @@ fn split_block_from_borders(block: &[u8], fpstats: &mut FpStats) -> usize {
     let mut middle = Fingerprint::new();
     let mid = block_size / 2 - SEGMENT_SIZE / 2;
     hist_add(&mut middle.events, &block[mid..mid + SEGMENT_SIZE]);
-    middle.nb_events = SEGMENT_SIZE;
+    middle.nb_events = SEGMENT_SIZE as u32;
     let dist_from_begin = fp_distance(&fpstats.past_events, &middle, 8);
     let dist_from_end = fp_distance(&fpstats.new_events, &middle, 8);
     const MIN_DISTANCE: u64 = (SEGMENT_SIZE * SEGMENT_SIZE / 3) as u64;
@@ -418,10 +415,10 @@ mod tests {
         let mut b = Fingerprint::new();
         // 10 positions sampled every 3rd -> events at 0,3,6,9 (4 events)
         // but nbEvents = limit / rate = 10 / 3 = 3, as in libzstd.
-        record_fingerprint(&mut a, &[0u8; 11], 3, 8);
+        record_fingerprint::<3, 8>(&mut a, &[0u8; 11]);
         assert_eq!(a.nb_events, 3);
         assert_eq!(a.events[0], 4);
-        record_fingerprint(&mut b, &[1u8; 11], 3, 8);
+        record_fingerprint::<3, 8>(&mut b, &[1u8; 11]);
         // distance = |4*3 - 0*3| + |0*3 - 4*3| = 24
         assert_eq!(fp_distance(&a, &b, 8), 24);
         // threshold = 3*3*(14+0)/16 = 7 -> 24 >= 7

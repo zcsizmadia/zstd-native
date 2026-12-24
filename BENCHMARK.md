@@ -327,7 +327,8 @@ Three cells are below 1.00x:
   depends on where the heap puts the buffers. With another heap layout
   (`GLIBC_TUNABLES=glibc.malloc.mmap_threshold=65536`) the same binary ran
   at 441 and 442 MiB/s, instead of 398 and 406. 0.2.2 has the same copy and
-  was fast in this cell.
+  was fast in this cell. Fixed after 0.3.0 (see the CHANGELOG): the tables
+  aren't copied anymore.
 - **Raw xml in 16 KiB frames at L4** (0.99x; 0.998x at L3 by the median).
 
 ### Streaming decompression

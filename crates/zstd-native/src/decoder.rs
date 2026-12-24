@@ -197,6 +197,11 @@ impl Decompressor {
     /// Decompresses every frame in `src` into `dst`, returning the
     /// decompressed size.
     ///
+    /// All of `dst` may be used as workspace: the bytes past the returned
+    /// size can be overwritten, and after an error the content of `dst` is
+    /// unspecified. To decompress next to data you keep, pass only the part
+    /// of the buffer the output may use.
+    ///
     /// # Errors
     ///
     /// [`Error::OutputTooSmall`] if `dst` can't hold the result, or any
