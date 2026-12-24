@@ -9,6 +9,17 @@ section.
 
 ## [Unreleased]
 
+## [0.4.1+zstd.1.6.0]
+
+Documentation only; the code is that of 0.4.0.
+
+- The crate documentation compares zstd-native with the other zstd crates,
+  with the main benchmark figures.
+- README and BENCHMARK.md: speeds in MiB/s and compression ratios next to the
+  relative figures (the 0.3.0 measurements), and a note on the unrelated
+  Node.js and Java packages with similar names.
+- The `pure-rust` keyword on crates.io.
+
 ## [0.4.0+zstd.1.6.0]
 
 More of libzstd's advanced API: the
@@ -460,7 +471,8 @@ compressed input.
   - MSRV 1.89
   - fuzzing, Miri, cargo-deny and OpenSSF Scorecard
 
-[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.4.1...HEAD
+[0.4.1+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.4.1
 [0.4.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.4.0
 [0.3.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.3.0
 [0.2.2+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.2.2

@@ -84,6 +84,21 @@ up to 2.7% (x-ray at level 3), in either direction.
 | Decompression, level 9 frames | 1.06x (1.01-1.11) | 1.05x (0.95-1.10) | 1.01x (0.99-1.03) |
 | Decompression, level 19 frames | 1.07x (1.04-1.12) | 1.06x (1.01-1.12) | 1.01x (0.96-1.06) |
 
+The same as speeds, in MiB/s (geometric mean of the per-file figures below),
+and the compression ratio of the whole corpus (its size divided by the sum of
+the compressed sizes):
+
+| | zstd-native | libzstd 1.6.0 | structured-zstd 0.5.0 | Ratio (native = libzstd) | Ratio (structured-zstd) |
+|---|---:|---:|---:|---:|---:|
+| Compression, level 1 | 482 | 451 | 443 | 2.894 | 2.889 |
+| Compression, level 3 | 240 | 224 | 230 | 3.205 | 3.195 |
+| Compression, level 9 | 73.2 | 61.3 | 65.4 | 3.587 | 3.567 |
+| Compression, level 19 | 4.8 | 3.4 | 4.1 | 4.007 | 4.003 |
+| Decompression, level 1 frames | 1534 | 1424 | 1455 | | |
+| Decompression, level 3 frames | 1364 | 1281 | 1320 | | |
+| Decompression, level 9 frames | 1481 | 1396 | 1411 | | |
+| Decompression, level 19 frames | 1442 | 1349 | 1360 | | |
+
 The ranges in brackets are the slowest and fastest file. zstd-native
 compresses faster than libzstd 1.6.0 on every file and level, and faster
 than structured-zstd everywhere but on x-ray at level 3, where they are

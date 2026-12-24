@@ -5,6 +5,10 @@ as libzstd at every level, the same strictness on bad input, at or above
 libzstd's speed, without the C, the build scripts or the memory-safety
 risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
 
+This is a Rust crate, and "native" means written in Rust: it is not a
+binding to the C library. It has nothing to do with the Node.js addon of the
+same name on npm, or with zstd-jni for Java, which both wrap C libzstd.
+
 [![CI](https://github.com/zcsizmadia/zstd-native/actions/workflows/ci.yml/badge.svg)](https://github.com/zcsizmadia/zstd-native/actions/workflows/ci.yml)
 [![Fuzz](https://github.com/zcsizmadia/zstd-native/actions/workflows/fuzz.yml/badge.svg)](https://github.com/zcsizmadia/zstd-native/actions/workflows/fuzz.yml)
 [![Miri](https://github.com/zcsizmadia/zstd-native/actions/workflows/miri.yml/badge.svg)](https://github.com/zcsizmadia/zstd-native/actions/workflows/miri.yml)
@@ -42,14 +46,26 @@ risk. Sibling of [xz-native](https://github.com/zcsizmadia/xz-native).
   decoder). Machines, methods and per-file tables are in
   [BENCHMARK.md](BENCHMARK.md):
 
-  | zstd-native speed (1.25x = 25% faster) | vs C libzstd 1.6.0 | vs [structured-zstd](https://crates.io/crates/structured-zstd) 0.5.0 |
+  | Speed in MiB/s of uncompressed data | zstd-native | C libzstd 1.6.0 | [structured-zstd](https://crates.io/crates/structured-zstd) 0.5.0 | vs C | vs structured-zstd |
+  |---|---:|---:|---:|---:|---:|
+  | Compression, level 1 | 482 | 451 | 443 | 1.07x | 1.09x |
+  | Compression, level 3 (default) | 240 | 224 | 230 | 1.07x | 1.05x |
+  | Compression, level 9 | 73 | 61 | 65 | 1.20x | 1.12x |
+  | Compression, level 19 | 4.8 | 3.4 | 4.1 | 1.41x | 1.14x |
+  | Decompression, level 1 frames | 1534 | 1424 | 1455 | 1.08x | 1.05x |
+  | Decompression, level 3 frames | 1364 | 1281 | 1320 | 1.06x | 1.03x |
+  | Decompression, level 9 frames | 1481 | 1396 | 1411 | 1.06x | 1.05x |
+  | Decompression, level 19 frames | 1442 | 1349 | 1360 | 1.07x | 1.06x |
+
+  With 16 threads, compression is 1.10-1.66x as fast as libzstd's
+  (structured-zstd has no multithreading).
+
+  | Compression ratio, whole corpus | zstd-native = C libzstd 1.6.0 | structured-zstd 0.5.0 |
   |---|---:|---:|
-  | Compression, level 1 | 1.07x | 1.09x |
-  | Compression, level 3 (default) | 1.07x | 1.05x |
-  | Compression, level 9 | 1.20x | 1.12x |
-  | Compression, level 19 | 1.41x | 1.14x |
-  | Decompression (frames of levels 1-19) | 1.06-1.08x | 1.03-1.06x |
-  | Compression, 16 threads (levels 1-19) | 1.10-1.66x | no multithreading |
+  | Level 1 | 2.894 | 2.889 |
+  | Level 3 (default) | 3.205 | 3.195 |
+  | Level 9 | 3.587 | 3.567 |
+  | Level 19 | 4.007 | 4.003 |
 
   zstd-native compresses faster than libzstd 1.6.0 on every Silesia file
   and level. It decompresses 6-8% faster (and 1.0-1.7% faster than
@@ -365,12 +381,12 @@ pinned by SHA and tokens are read-only.
 ## Versioning
 
 The crate follows SemVer for its own API. The build metadata names the
-libzstd release whose output and behaviour it matches: `0.4.0+zstd.1.6.0`
-is release 0.4.0, compatible with libzstd 1.6.0. Depend on it as
+libzstd release whose output and behaviour it matches: `0.4.1+zstd.1.6.0`
+is release 0.4.1, compatible with libzstd 1.6.0. Depend on it as
 `zstd-native = "0.4"`; Cargo ignores the metadata.
 
 Before 1.0, a minor release (0.5) may break code, and a patch release
-(0.4.1) adds API or fixes bugs. Following a new libzstd release that
+(0.4.2) adds API or fixes bugs. Following a new libzstd release that
 changes the compressed output is at least a minor release, with new
 metadata (for example `0.5.0+zstd.1.6.1`), never a patch. The minimum
 Rust version (1.89) is raised only in minor releases. Git tags are

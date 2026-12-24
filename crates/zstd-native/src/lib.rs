@@ -2,6 +2,11 @@
 //! built to match or beat C libzstd 1.6.0 in speed. No C code, `no_std` +
 //! `alloc` capable.
 //!
+//! "Native" means written in Rust: this is not a binding to the C library,
+//! and it is unrelated to the Node.js addon of the same name and to zstd-jni
+//! for Java. It has no dependencies and no build script. `unsafe` and x86-64
+//! assembly are limited to the hot loops.
+//!
 //! # One-shot
 //!
 //! ```
@@ -102,6 +107,34 @@
 //! independent frames, with a table of them at the end. `SeekableDecoder`
 //! reads it from any position, and [`SeekTable`] gives the frames, for
 //! example to decode them in parallel.
+//!
+//! # Compared with other zstd crates
+//!
+//! | Crate | Implementation | Compressed output |
+//! |---|---|---|
+//! | `zstd-native` | pure Rust | the same bytes as libzstd 1.6.0 |
+//! | [`zstd`](https://crates.io/crates/zstd) | bindings to C libzstd, needs a C compiler | libzstd |
+//! | [`structured-zstd`](https://crates.io/crates/structured-zstd) | pure Rust | its own |
+//! | [`ruzstd`](https://crates.io/crates/ruzstd) | pure Rust, decompresses 3-7x slower than zstd-native | its own |
+//!
+//! Speed in MiB/s of uncompressed data, on one core of an AMD EPYC 7543
+//! (x86-64, Zen 3), geometric mean over the 12 files of the Silesia corpus,
+//! measured with zstd-native 0.3.0:
+//!
+//! | | zstd-native | C libzstd 1.6.0 (`zstd` crate) | structured-zstd 0.5.0 |
+//! |---|---:|---:|---:|
+//! | Compression, level 1 | 482 | 451 | 443 |
+//! | Compression, level 3 (default) | 240 | 224 | 230 |
+//! | Compression, level 9 | 73 | 61 | 65 |
+//! | Compression, level 19 | 4.8 | 3.4 | 4.1 |
+//! | Decompression, level 1 frames | 1534 | 1424 | 1455 |
+//! | Decompression, level 3 frames | 1364 | 1281 | 1320 |
+//! | Decompression, level 19 frames | 1442 | 1349 | 1360 |
+//!
+//! Single files differ: structured-zstd decompresses a few of them up to 6%
+//! faster. ARM runs the Rust code without the assembly, and its speed hasn't
+//! been measured. Methods and per-file figures are in
+//! [BENCHMARK.md](https://github.com/zcsizmadia/zstd-native/blob/main/BENCHMARK.md).
 //!
 //! # Untrusted input
 //!

@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 readme = "../../README.md"
-keywords = ["zstd", "zstandard", "compression", "decompression"]
+keywords = ["zstd", "zstandard", "compression", "decompression", "pure-rust"]
 categories = ["compression", "no-std"]
 
 [package.metadata.docs.rs]
