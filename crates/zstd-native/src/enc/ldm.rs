@@ -612,23 +612,42 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 
 /// `ZSTD_ldm_countBackwardsMatch()`: the bytes matching backwards before
 /// `p_in` (not below `p_anchor`) in `ibuf` and `p_match` (not below
-/// `p_match_base`) in `mbuf`.
+/// `p_match_base`) in `mbuf`. Eight bytes at a time (as meta/zstd#5223).
 #[inline]
 fn count_backwards(
     ibuf: &[u8],
-    mut p_in: usize,
+    p_in: usize,
     p_anchor: usize,
     mbuf: &[u8],
-    mut p_match: usize,
+    p_match: usize,
     p_match_base: usize,
 ) -> usize {
-    let mut match_length = 0;
-    while p_in > p_anchor && p_match > p_match_base && ibuf[p_in - 1] == mbuf[p_match - 1] {
-        p_in -= 1;
-        p_match -= 1;
-        match_length += 1;
+    let max = p_in
+        .saturating_sub(p_anchor)
+        .min(p_match.saturating_sub(p_match_base));
+    common_suffix(&ibuf[p_in - max..p_in], &mbuf[p_match - max..p_match])
+}
+
+/// The length of the common suffix of `a` and `b`.
+#[inline]
+fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[a.len() - n..], &b[b.len() - n..]);
+    // the bytes left to compare
+    let mut i = n;
+    while i >= 8 {
+        let x = u64::from_le_bytes(a[i - 8..i].try_into().unwrap());
+        let y = u64::from_le_bytes(b[i - 8..i].try_into().unwrap());
+        let d = x ^ y;
+        if d != 0 {
+            return n - i + (d.leading_zeros() / 8) as usize;
+        }
+        i -= 8;
     }
-    match_length
+    while i > 0 && a[i - 1] == b[i - 1] {
+        i -= 1;
+    }
+    n - i
 }
 
 /// The LDM state of a context (`ldmState_t`, with its parameters and its
@@ -1229,6 +1248,35 @@ mod tests {
     use crate::enc::params::one_shot_cparams;
     use crate::{EndOp, StreamEncoder};
     use alloc::vec::Vec;
+
+    /// Against the byte-by-byte definition, for every length and limit
+    /// around the 8-byte steps.
+    #[test]
+    fn count_backwards_matches_bytewise() {
+        let a = [7u8; 40];
+        for same in 0..=33 {
+            let mut b = [7u8; 40];
+            // `same` equal bytes before position 36 of `b`
+            if same < 36 {
+                b[35 - same] = 8;
+            }
+            for p_in in [0, 1, 7, 8, 9, 20, 36, 40] {
+                for anchor in [0, 1, 5, 12, 40] {
+                    for base in [0, 2, 9, 28, 36] {
+                        let mut want = 0;
+                        while p_in > anchor + want
+                            && 36 > base + want
+                            && a[p_in - want - 1] == b[36 - want - 1]
+                        {
+                            want += 1;
+                        }
+                        let got = count_backwards(&a, p_in, anchor, &b, 36, base);
+                        assert_eq!(got, want, "{same} {p_in} {anchor} {base}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn params() {
