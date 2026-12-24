@@ -21,8 +21,7 @@ use super::compress::{FrameCompressor, FrameParams, compress_bound};
 use super::fse_enc::{fse_normalize_count, fse_write_ncount};
 use super::huf_enc::{HufCTable, huf_build_ctable, huf_write_ctable};
 use super::params::{
-    BLOCKSIZE_MAX, CLEVEL_DEFAULT, CONTENTSIZE_UNKNOWN, CParamMode, get_cparams_internal,
-    ldm_enabled,
+    BLOCKSIZE_MAX, CLEVEL_DEFAULT, CONTENTSIZE_UNKNOWN, CParamMode, get_cparams_internal, ldm_auto,
 };
 use super::seq_store::{MAX_LL, MAX_ML, REP_START_VALUE, hash_at, highbit32, seq_to_codes};
 use crate::error::{Error, Result};
@@ -636,7 +635,7 @@ fn compressed_size(
         // ZSTD_compress_usingCDict
         let cp = using_cdict_cparams(&cd, src.len() as u64);
         let pledged = Some(src.len() as u64);
-        let f = FrameCompressor::start_frame(fc, cp, Some(&cd), pledged, ldm_enabled(&cp));
+        let f = FrameCompressor::start_frame(fc, cp, Some(&cd), pledged, ldm_auto(&cp));
         f.set_frame_params(FrameParams::default());
         total += f.compress(&mut dst, src)?;
     }
@@ -666,7 +665,7 @@ impl Stats {
     ) {
         // ZSTD_compressBegin_usingCDict, ZSTD_compressBlock
         let cp = using_cdict_cparams(cd, CONTENTSIZE_UNKNOWN);
-        let f = FrameCompressor::start_frame(fc, cp, Some(cd), None, ldm_enabled(&cp));
+        let f = FrameCompressor::start_frame(fc, cp, Some(cd), None, ldm_auto(&cp));
         f.set_frame_params(FrameParams::default());
         // A sample larger than the window, or that doesn't compress, isn't
         // counted.

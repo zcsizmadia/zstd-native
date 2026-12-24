@@ -447,6 +447,62 @@ impl Compressor {
         self.params.ldm = mode;
     }
 
+    /// Sets the size of the table of [long distance
+    /// matching](Self::set_long_distance_matching) (libzstd's
+    /// `ZSTD_c_ldmHashLog`): `1 << log` entries of 8 bytes. A larger table
+    /// remembers more of the window and takes more memory. 0, the default, is
+    /// automatic: 1/128 of the window at the fast levels, 1/16 at the highest.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`](crate::Error::ParameterOutOfBound)
+    /// unless `log` is 0 or 6 to 30.
+    pub fn set_ldm_hash_log(&mut self, log: u32) -> crate::error::Result<()> {
+        self.params.set(CParam::LdmHashLog, log)
+    }
+
+    /// Sets the shortest match [long distance
+    /// matching](Self::set_long_distance_matching) looks for, in bytes
+    /// (libzstd's `ZSTD_c_ldmMinMatch`). 0, the default, is automatic: 64, or
+    /// 32 from `btultra` on.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`](crate::Error::ParameterOutOfBound)
+    /// unless `length` is 0 or 4 to 4096.
+    pub fn set_ldm_min_match(&mut self, length: u32) -> crate::error::Result<()> {
+        self.params.set(CParam::LdmMinMatch, length)
+    }
+
+    /// Sets how many positions with the same hash [long distance
+    /// matching](Self::set_long_distance_matching) keeps (libzstd's
+    /// `ZSTD_c_ldmBucketSizeLog`): `1 << log`. More find better matches and
+    /// take more time. 0, the default, is automatic: 4 to 8 by strategy.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`](crate::Error::ParameterOutOfBound)
+    /// unless `log` is 0 or 1 to 8.
+    pub fn set_ldm_bucket_size_log(&mut self, log: u32) -> crate::error::Result<()> {
+        self.params.set(CParam::LdmBucketSizeLog, log)
+    }
+
+    /// Sets how often [long distance
+    /// matching](Self::set_long_distance_matching) looks for a match and
+    /// remembers a position (libzstd's `ZSTD_c_ldmHashRateLog`): every
+    /// `1 << log` bytes on average. Higher is faster and finds less. 0, the
+    /// default, is automatic: as often as fills the table set with
+    /// [`set_ldm_hash_log`](Self::set_ldm_hash_log), else every 128 bytes at
+    /// the fast levels to every 16 at the highest.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`](crate::Error::ParameterOutOfBound)
+    /// unless `log` is at most 25 (24 on 32-bit targets).
+    pub fn set_ldm_hash_rate_log(&mut self, log: u32) -> crate::error::Result<()> {
+        self.params.set(CParam::LdmHashRateLog, log)
+    }
+
     /// Whether the output is byte-identical to libzstd 1.6.0's (`true`, the
     /// default). With `false`, zstd-native makes its own choices where they
     /// compress faster: the output is valid zstd, which every decoder
@@ -609,6 +665,28 @@ impl Compressor {
     #[cfg(feature = "std")]
     pub fn set_overlap_log(&mut self, log: u32) {
         self.mt_params.set_overlap_log(log);
+    }
+
+    /// Sets whether multithreaded compression ends its jobs where the content
+    /// says so (libzstd's `ZSTD_c_rsyncable`; the CLI's `--rsyncable`), instead
+    /// of every [job size](Self::set_job_size) bytes. After a local change of
+    /// the input, the compressed data is then soon the same as before, so that
+    /// `rsync` and deduplicating storage transfer or store little of it. Jobs
+    /// are half the job size on average, at least 128 KiB. Off by default;
+    /// without [workers](Self::set_workers) it does nothing.
+    ///
+    /// ```
+    /// let data = b"nightly backup of a slowly changing file, ".repeat(50_000);
+    /// let mut c = zstd_native::Compressor::new(3);
+    /// c.set_workers(2);
+    /// c.set_rsyncable(true);
+    /// let frame = c.compress(&data)?;
+    /// assert_eq!(zstd_native::decompress(&frame)?, data);
+    /// # Ok::<(), zstd_native::Error>(())
+    /// ```
+    #[cfg(feature = "std")]
+    pub fn set_rsyncable(&mut self, on: bool) {
+        self.mt_params.rsyncable = on;
     }
 
     /// `ZSTD_compress2` with workers: the multithreaded path for `src`, if

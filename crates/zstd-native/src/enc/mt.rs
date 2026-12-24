@@ -53,7 +53,7 @@ use std::vec::Vec;
 use super::cdict::{CDict, load_prefix};
 use super::compress::{FrameCompressor, FrameParams, compress_bound};
 use super::ldm::{LdmState, RawSeqStore};
-use super::params::{BLOCKSIZE_MAX, CParams, Strategy, cycle_log};
+use super::params::{BLOCKSIZE_MAX, CParams, LdmTuning, Strategy, cycle_log};
 use super::stream::{CompressProgress, EndOp};
 use crate::error::{Error, Result};
 use crate::xxhash::Xxh64;
@@ -98,6 +98,8 @@ pub(crate) struct MtParams {
     pub(crate) job_size: usize,
     /// `overlapLog` (0: automatic per strategy, else 1 to 9).
     pub(crate) overlap_log: u32,
+    /// `rsyncable`
+    pub(crate) rsyncable: bool,
 }
 
 impl MtParams {
@@ -128,6 +130,73 @@ impl MtParams {
     pub(crate) fn applies(&self, pledged: Option<u64>) -> bool {
         self.workers > 0 && pledged.is_none_or(|p| p > JOBSIZE_MIN as u64)
     }
+}
+
+/// `RSYNC_LENGTH`: the bytes a synchronization point depends on.
+const RSYNC_LENGTH: usize = 32;
+/// `RSYNC_MIN_BLOCK_SIZE`: the smallest job a synchronization point ends.
+const RSYNC_MIN_BLOCK_SIZE: usize = 1 << 17;
+/// `prime8bytes`
+const PRIME_8_BYTES: u64 = 0xCF1B_BCDC_B7A5_6463;
+/// `ZSTD_ROLL_HASH_CHAR_OFFSET`
+const ROLL_HASH_CHAR_OFFSET: u64 = 10;
+
+/// `ZSTD_rollingHash_append()` of a byte.
+#[inline]
+fn rsync_append(hash: u64, byte: u8) -> u64 {
+    hash.wrapping_mul(PRIME_8_BYTES)
+        .wrapping_add(u64::from(byte) + ROLL_HASH_CHAR_OFFSET)
+}
+
+/// What [`rsync_append`] of the next byte must add to take a byte out of
+/// the window of [`RSYNC_LENGTH`] bytes (the subtraction of
+/// `ZSTD_rollingHash_rotate()`, after its multiplication).
+static RSYNC_REMOVE: [u64; 256] = {
+    let power = PRIME_8_BYTES.wrapping_pow(RSYNC_LENGTH as u32);
+    let mut t = [0; 256];
+    let mut b = 0;
+    while b < 256 {
+        t[b] = (b as u64 + ROLL_HASH_CHAR_OFFSET)
+            .wrapping_mul(power)
+            .wrapping_neg();
+        b += 1;
+    }
+    t
+};
+
+/// Rolls `hash`, the hash of the first [`RSYNC_LENGTH`] bytes of `data`,
+/// through the others; returns after how many of them it matches `mask`.
+///
+/// Two bytes at a time: the hash after both is computed from the one before
+/// them, so that only one multiplication and one addition per pair depend
+/// on the last pair.
+fn rsync_scan(data: &[u8], mut hash: u64, mask: u64) -> Option<usize> {
+    const SQUARE: u64 = PRIME_8_BYTES.wrapping_mul(PRIME_8_BYTES);
+    let change = |add: u8, remove: u8| {
+        (u64::from(add) + ROLL_HASH_CHAR_OFFSET).wrapping_add(RSYNC_REMOVE[remove as usize])
+    };
+    let adds = data.get(RSYNC_LENGTH..)?;
+    let (pairs, last) = adds.as_chunks::<2>();
+    let (removes, _) = data.as_chunks::<2>();
+    for (i, (a, r)) in pairs.iter().zip(removes).enumerate() {
+        let first = change(a[0], r[0]);
+        let second = first
+            .wrapping_mul(PRIME_8_BYTES)
+            .wrapping_add(change(a[1], r[1]));
+        let middle = hash.wrapping_mul(PRIME_8_BYTES).wrapping_add(first);
+        hash = hash.wrapping_mul(SQUARE).wrapping_add(second);
+        if middle & mask == mask {
+            return Some(2 * i + 1);
+        }
+        if hash & mask == mask {
+            return Some(2 * i + 2);
+        }
+    }
+    let &[add] = last else { return None };
+    hash = hash
+        .wrapping_mul(PRIME_8_BYTES)
+        .wrapping_add(change(add, data[adds.len() - 1]));
+    (hash & mask == mask).then_some(adds.len())
 }
 
 /// `ZSTDMT_computeTargetJobLog()`.
@@ -201,6 +270,10 @@ pub(crate) struct FrameSizes {
     pub(crate) target: usize,
     /// `targetPrefixSize`: the overlap.
     pub(crate) prefix_size: usize,
+    /// `rsync.hitMask` (0: not `rsyncable`): a job ends where the hash of
+    /// the last [`RSYNC_LENGTH`] bytes has these bits set, on average every
+    /// job size (before it is raised to the overlap's).
+    pub(crate) sync_mask: u64,
     /// The output buffer of a job (`ZSTD_compressBound(targetSectionSize)`).
     pub(crate) out_cap: usize,
     /// `roundBuff.capacity`: `max(windowSize, targetSectionSize *
@@ -230,6 +303,11 @@ impl FrameSizes {
         } else {
             p.job_size
         };
+        let sync_mask = if p.rsyncable {
+            (1u64 << target.ilog2()) - 1
+        } else {
+            0
+        };
         // job size must be >= overlap size
         let target = target.max(prefix_size);
         // compress_bound(n) <= n + n / 256 + 64
@@ -252,6 +330,7 @@ impl FrameSizes {
             (Some(out_cap), Some(ring_cap)) if ring_cap <= MAX - RING_SLACK => Ok(FrameSizes {
                 target,
                 prefix_size,
+                sync_mask,
                 out_cap,
                 ring_cap,
             }),
@@ -469,12 +548,12 @@ fn run_job(fc: &mut Option<Box<FrameCompressor>>, job: &Job) -> Result<(Vec<u8>,
     let size = buf.len() - src_start;
     let fc = if job.id == 0 {
         // the frame's parameters and size, the dictionary
-        let fc = FrameCompressor::start_frame(fc, f.cp, f.cdict.as_ref(), f.pledged, false);
+        let fc = FrameCompressor::start_frame(fc, f.cp, f.cdict.as_ref(), f.pledged, None);
         fc.set_frame_params(f.fparams);
         fc
     } else {
         // the job's size, the previous job's end as a prefix
-        let fc = FrameCompressor::start_frame_for_prefix(fc, f.cp, Some(size as u64), false);
+        let fc = FrameCompressor::start_frame_for_prefix(fc, f.cp, Some(size as u64), None);
         fc.set_job_params(f.fparams.literals, f.fparams.native, f.cdict.is_some());
         load_prefix(&mut fc.ms, buf, 0, src_start);
         fc
@@ -638,6 +717,8 @@ pub(crate) struct MtCtx {
     target: usize,
     /// `targetPrefixSize`
     prefix_size: usize,
+    /// `rsync.hitMask` (see [`FrameSizes::sync_mask`]).
+    sync_mask: u64,
     /// `roundBuff.capacity` and `roundBuff.pos`.
     ring_cap: usize,
     ring_pos: usize,
@@ -707,6 +788,7 @@ impl MtCtx {
             frame: None,
             target: 0,
             prefix_size: 0,
+            sync_mask: 0,
             ring_cap: 0,
             ring_pos: 0,
             in_buf: None,
@@ -745,14 +827,14 @@ impl MtCtx {
         &mut self,
         p: &MtParams,
         cp: CParams,
-        ldm: bool,
+        ldm: Option<LdmTuning>,
         cdict: Option<Arc<CDict>>,
         pledged: Option<u64>,
         fparams: FrameParams,
     ) -> Result<()> {
         debug_assert!(p.workers > 0);
         self.abandon();
-        let sizes = FrameSizes::new(p, &cp, ldm)?;
+        let sizes = FrameSizes::new(p, &cp, ldm.is_some())?;
         if self.pool.size != p.workers {
             self.pool = Pool::new(0); // join the old workers first
             self.pool = Pool::new(p.workers);
@@ -761,6 +843,7 @@ impl MtCtx {
         let target = sizes.target;
         self.prefix_size = sizes.prefix_size;
         self.target = target;
+        self.sync_mask = sizes.sync_mask;
         self.out_cap = sizes.out_cap;
         self.ring_cap = sizes.ring_cap;
         self.ring_pos = 0;
@@ -781,7 +864,7 @@ impl MtCtx {
             .max_spare
             .store(self.max_jobs + 1, Ordering::Relaxed);
         self.generation += 1;
-        let serial = if ldm {
+        let serial = if let Some(set) = ldm {
             let s = self.serial.get_or_insert_with(|| {
                 Arc::new(Serial {
                     state: Mutex::new(SerialState {
@@ -799,8 +882,8 @@ impl MtCtx {
                 g.generation = self.generation;
                 g.next_job = 0;
                 match g.ldm.as_deref_mut() {
-                    Some(l) => l.reset(&cp, target),
-                    None => g.ldm = Some(Box::new(LdmState::new(&cp, target))),
+                    Some(l) => l.reset(&cp, set, target),
+                    None => g.ldm = Some(Box::new(LdmState::new(&cp, set, target))),
                 }
                 // (the copy of the round buffer grows as jobs use it)
                 // (a CDict's content isn't loaded, a prefix of any size is)
@@ -949,7 +1032,10 @@ impl MtCtx {
                 self.get_input_range(input[*ip..].as_ptr() as usize);
             }
             let filled = self.filled();
-            let to_load = (input.len() - *ip).min(self.target - filled);
+            let (to_load, sync) = self.find_sync_point(&input[*ip..], filled);
+            if sync && op == EndOp::Continue {
+                op = EndOp::Flush;
+            }
             self.consumed += to_load as u64;
             if self.pledged.is_some_and(|p| self.consumed > p) {
                 return Err(Error::SrcSizeWrong);
@@ -983,6 +1069,45 @@ impl MtCtx {
         } else {
             r
         })
+    }
+
+    /// `findSynchronizationPoint()`: how much of `input` to load behind the
+    /// `filled` bytes of the input buffer, and whether the job must end
+    /// there because the content says so (`rsyncable`).
+    fn find_sync_point(&self, input: &[u8], filled: usize) -> (usize, bool) {
+        let to_load = input.len().min(self.target - filled);
+        let mask = self.sync_mask;
+        // Not where it would make too small jobs.
+        if mask == 0 || filled + input.len() < RSYNC_MIN_BLOCK_SIZE {
+            return (to_load, false);
+        }
+        let b = self.in_buf.as_ref().expect("input range");
+        let loaded = &b[self.in_prefix..];
+        // the RSYNC_LENGTH bytes before `input[pos]`
+        let mut window = [0u8; RSYNC_LENGTH];
+        let pos = RSYNC_MIN_BLOCK_SIZE.saturating_sub(filled);
+        let old = RSYNC_LENGTH.saturating_sub(pos);
+        window[..old].copy_from_slice(&loaded[filled - old..]);
+        window[old..].copy_from_slice(&input[pos + old - RSYNC_LENGTH..pos]);
+        let mut hash = window.iter().fold(0u64, |h, &c| rsync_append(h, c));
+        if filled >= RSYNC_MIN_BLOCK_SIZE && hash & mask == mask {
+            // already at a synchronization point
+            return (0, true);
+        }
+        // the bytes leaving the window: its own, then `input`'s
+        let end = to_load.min(pos + RSYNC_LENGTH);
+        for (i, (&add, &remove)) in input[pos..end].iter().zip(&window).enumerate() {
+            hash = rsync_append(hash, add).wrapping_add(RSYNC_REMOVE[remove as usize]);
+            if hash & mask == mask {
+                return (pos + i + 1, true);
+            }
+        }
+        if end < to_load
+            && let Some(n) = rsync_scan(&input[pos..to_load], hash, mask)
+        {
+            return (end + n, true);
+        }
+        (to_load, false)
     }
 
     /// `ZSTDMT_tryGetInputRange()`, which here always succeeds: the next
@@ -1252,7 +1377,7 @@ mod tests {
                 checksum: true,
                 ..FrameParams::default()
             };
-            m.init_frame(&p, cp, false, None, Some(data.len() as u64), fp)
+            m.init_frame(&p, cp, None, None, Some(data.len() as u64), fp)
                 .unwrap();
             if inline {
                 m.pool = Pool {
@@ -1271,14 +1396,14 @@ mod tests {
 
     #[test]
     fn frame_sizes_without_overflow() {
-        use super::super::params::{CParamMode, ldm_enabled};
+        use super::super::params::{CParamMode, ldm_auto};
         const MB: usize = 1 << 20;
         let unknown = u64::MAX;
         // level 22, size unknown: windowLog 27, LDM on, 512 MiB jobs (256
         // MiB on 32-bit targets: ZSTDMT_JOBLOG_MAX is 28 there), the whole
         // 128 MiB window as overlap
         let cp22 = get_cparams_internal(22, unknown, 0, CParamMode::NoAttachDict);
-        assert!(ldm_enabled(&cp22));
+        assert!(ldm_auto(&cp22).is_some());
         let cp3 = get_cparams_internal(3, unknown, 0, CParamMode::NoAttachDict);
         let mut p = MtParams::default();
         p.set_workers(8);
@@ -1298,6 +1423,7 @@ mod tests {
             Ok(FrameSizes {
                 target: 8 * MB,
                 prefix_size: 256 << 10,
+                sync_mask: 0,
                 out_cap: compress_bound(8 * MB),
                 ring_cap: 4 * 8 * MB + 3 * 8 * MB,
             })

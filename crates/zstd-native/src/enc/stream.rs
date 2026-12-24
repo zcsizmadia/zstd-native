@@ -299,6 +299,22 @@ impl StreamEncoder {
         Ok(())
     }
 
+    /// Sets whether multithreaded compression ends its jobs where the content
+    /// says so (see
+    /// [`Compressor::set_rsyncable`](crate::Compressor::set_rsyncable)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StageWrong`] in the middle of a frame.
+    #[cfg(feature = "std")]
+    pub fn set_rsyncable(&mut self, on: bool) -> Result<()> {
+        if self.stage != Stage::Init {
+            return Err(Error::StageWrong);
+        }
+        self.mt_params.rsyncable = on;
+        Ok(())
+    }
+
     /// A streaming compressor for `level` with the dictionary `dict` (see
     /// [`set_dictionary`](Self::set_dictionary)).
     ///
@@ -551,6 +567,54 @@ impl StreamEncoder {
             p.ldm = mode;
             Ok(())
         })
+    }
+
+    /// Sets the size of the long distance matching table
+    /// (see
+    /// [`Compressor::set_ldm_hash_log`](crate::Compressor::set_ldm_hash_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`] unless `log` is 0 or 6 to 30;
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_ldm_hash_log(&mut self, log: u32) -> Result<()> {
+        self.set_params(|p| p.set(CParam::LdmHashLog, log))
+    }
+
+    /// Sets the shortest match of long distance matching
+    /// (see
+    /// [`Compressor::set_ldm_min_match`](crate::Compressor::set_ldm_min_match)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`] unless `length` is 0 or 4 to 4096;
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_ldm_min_match(&mut self, length: u32) -> Result<()> {
+        self.set_params(|p| p.set(CParam::LdmMinMatch, length))
+    }
+
+    /// Sets how many positions with the same hash long distance matching keeps
+    /// (see
+    /// [`Compressor::set_ldm_bucket_size_log`](crate::Compressor::set_ldm_bucket_size_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`] unless `log` is 0 or 1 to 8;
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_ldm_bucket_size_log(&mut self, log: u32) -> Result<()> {
+        self.set_params(|p| p.set(CParam::LdmBucketSizeLog, log))
+    }
+
+    /// Sets how often long distance matching looks for a match
+    /// (see
+    /// [`Compressor::set_ldm_hash_rate_log`](crate::Compressor::set_ldm_hash_rate_log)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParameterOutOfBound`] unless `log` is at most 25 (24 on 32-bit targets);
+    /// [`Error::StageWrong`] in the middle of a frame.
+    pub fn set_ldm_hash_rate_log(&mut self, log: u32) -> Result<()> {
+        self.set_params(|p| p.set(CParam::LdmHashRateLog, log))
     }
 
     /// Declares the size of the next frame's content (libzstd's

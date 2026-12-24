@@ -267,7 +267,8 @@ flush pattern, and covers:
 - long distance matching, set with `set_long_distance_matching` or where
   libzstd turns it on by itself (levels 16 and up, with large inputs);
 - multithreaded compression, for the same worker count, job size and
-  overlap.
+  overlap, also with
+  `set_rsyncable`.
 
 It's tested on every dataset and size edge, and fuzzed with arbitrary
 parameters (see [How it's tested](#how-its-tested)).
