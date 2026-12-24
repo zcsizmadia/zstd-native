@@ -7,6 +7,13 @@
 //! for zstd-format dictionaries (trained with ZDICT) and raw content, every
 //! level, input sizes on both sides of the attach / copy / reload cutoffs,
 //! reused contexts and streaming.
+//!
+//! libzstd's bytes depend on where the input is: an input right behind the
+//! dictionary in memory continues it (`ZSTD_window_update`), and compresses
+//! differently. `ZSTD_CCtx_loadDictionary` copies the dictionary to a buffer
+//! of its size, which the allocator may put just before the input's.
+//! zstd-native never treats them as one, so inputs start one byte into their
+//! buffer here.
 
 use std::io::Write;
 
@@ -137,11 +144,11 @@ fn sizes_for(level: i32) -> impl Iterator<Item = usize> {
 
 #[test]
 fn loaded_one_shot() {
-    let data = input(1_200_000, 7);
+    let data = input(1_200_001, 7);
     for (name, dict) in dictionaries() {
         for level in levels() {
             for n in sizes_for(level) {
-                let src = &data[..n];
+                let src = &data[1..=n];
                 let what = format!("{name} L{level} n={n}");
                 let want = c_loaded(level, &dict, src);
                 let got = zstd_native::compress_with_dictionary(src, &dict, level)
@@ -236,20 +243,21 @@ fn prepared_attached_many_frames() {
 fn first_blocks_not_compressed() {
     const BLOCK: usize = 128 << 10;
     let text = input(BLOCK, 14);
-    let noise = random_corpus(2 * BLOCK);
+    let noise = random_corpus(1 + 2 * BLOCK);
+    // (each with a byte before it, see the module's comment)
     let mut frames = Vec::new();
     for blocks in [1, 2] {
         for tail in [300, 3000, 20_000] {
-            let mut raw = noise[..blocks * BLOCK].to_vec();
+            let mut raw = noise[..1 + blocks * BLOCK].to_vec();
             raw.extend_from_slice(&text[..tail]);
-            let mut rle = noise[..BLOCK].to_vec();
-            rle.resize(BLOCK + blocks * BLOCK, 7);
+            let mut rle = noise[..1 + BLOCK].to_vec();
+            rle.resize(1 + BLOCK + blocks * BLOCK, 7);
             rle.extend_from_slice(&text[..tail]);
-            frames.extend([raw, rle, text[tail..2 * tail].to_vec()]);
+            frames.extend([raw, rle, text[tail - 1..2 * tail].to_vec()]);
         }
     }
     // small incompressible frames, one block each
-    frames.extend([noise[..500].to_vec(), text[..500].to_vec()]);
+    frames.extend([noise[..501].to_vec(), text[..501].to_vec()]);
     let dicts = dictionaries();
     for (name, dict) in [&dicts[0], &dicts[1], &dicts[5]] {
         for level in [-5, 1, 2, 3, 4, 5, 7, 9, 12, 13, 16, 18, 19, 22] {
@@ -263,7 +271,8 @@ fn first_blocks_not_compressed() {
                 zstd::bulk::Compressor::with_dictionary(level, dict).unwrap(),
                 Compressor::with_dictionary(level, dict).unwrap(),
             );
-            for (i, src) in frames.iter().enumerate() {
+            for (i, frame) in frames.iter().enumerate() {
+                let src = &frame[1..];
                 for (kind, (c, n)) in [("prepared", &mut prepared), ("loaded", &mut loaded)] {
                     let what = format!("{name} {kind} L{level} frame {i}");
                     let want = c.compress(src).unwrap();
@@ -417,7 +426,7 @@ fn script(
 
 #[test]
 fn streaming_loaded_and_prepared() {
-    let data = input(2_500_000, 11);
+    let data = input(2_500_001, 11);
     let dicts = dictionaries();
     let cases: &[(i32, u32, usize, usize, usize, usize)] = &[
         // level, windowLog, size, chunk, flush every, out size
@@ -437,7 +446,7 @@ fn streaming_loaded_and_prepared() {
     ];
     for (name, dict) in &dicts {
         for &(level, wlog, size, chunk, flush_every, out_size) in cases {
-            let src = &data[..size];
+            let src = &data[1..=size];
             let mut ops = script(size, chunk, flush_every, out_size);
             if flush_every == 0 && chunk > 30_000 {
                 // the last piece with `End` (libzstd's `ZSTD_compressEnd` shortcut
@@ -486,11 +495,11 @@ fn streaming_loaded_and_prepared() {
 
 #[test]
 fn io_encoders() {
-    let data = input(700_000, 12);
+    let data = input(700_001, 12);
     for (name, dict) in dictionaries() {
         for level in [1, 3, 7, 11, 17, 19] {
             for n in [0, 100, 20_000, 700_000] {
-                let src = &data[..n];
+                let src = &data[1..=n];
                 let what = format!("{name} io L{level} n={n}");
                 let mut c = zstd::stream::write::Encoder::with_dictionary(Vec::new(), level, &dict)
                     .unwrap();
@@ -575,7 +584,7 @@ fn set_stream_flags(e: &mut StreamEncoder, (checksum, content_size, dict_id): (b
 /// contexts) and streaming with flushes.
 #[test]
 fn frame_flags() {
-    let data = input(700_000, 31);
+    let data = input(700_001, 31);
     let dicts = dictionaries();
     for (name, dict) in dicts
         .iter()
@@ -629,7 +638,7 @@ fn frame_flags() {
                 } else {
                     700_000
                 };
-                let src = &data[..size];
+                let src = &data[1..=size];
                 let ops = script(size, 30_000, 4, 5000);
                 for frame in 0..2 {
                     let pledged = (frame == 1).then_some(size as u64);
