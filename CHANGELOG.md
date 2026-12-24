@@ -35,6 +35,14 @@ section.
   for long distance matching, and, on `StreamEncoder` and `Encoder`,
   `set_src_size_hint` (`ZSTD_c_srcSizeHint`).
 
+### Changed
+- **Breaking:** `FrameHeader`, `Progress`, `CompressProgress`, `Strategy`,
+  `LiteralCompression` and `LongDistanceMatching` are `#[non_exhaustive]`,
+  so that later versions can add fields and variants. Reading their fields
+  and passing their variants works as before; code outside the crate can no
+  longer build the structs with a literal, destructure them without `..`, or
+  match the enums without a `_` arm.
+
 ### Performance
 - **Faster single-symbol Huffman literals on AMD** (#42): counting the bits
   used before a reload overlaps the last table lookup (as meta/zstd#5057
