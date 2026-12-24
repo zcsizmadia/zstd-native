@@ -231,7 +231,9 @@ const SIZES: &[usize] = &[1000, 5000, 20_000, 70_000, 200_000];
 
 #[test]
 fn one_shot_loaded_and_prepared() {
-    let data = input(200_000);
+    // Not at the start of its buffer: libzstd's bytes differ for an input
+    // right behind the loaded dictionary's copy (see `dict_encode.rs`).
+    let data = input(200_001);
     for (name, dict) in dictionaries() {
         for level in LEVELS {
             let mut c = zstd::bulk::Compressor::with_dictionary(level, &dict).unwrap();
@@ -241,7 +243,7 @@ fn one_shot_loaded_and_prepared() {
             let edict = EncoderDictionary::new(&dict, level).unwrap();
             let mut np = Compressor::with_prepared_dictionary(&edict);
             for &size in SIZES {
-                let src = &data[..size];
+                let src = &data[1..=size];
                 let what = format!("{name} L{level} n={size}");
                 let want = c.compress(src).unwrap();
                 let got = n.compress(src).unwrap();
@@ -318,11 +320,11 @@ fn stream_both(
 
 #[test]
 fn streaming_loaded_and_prepared() {
-    let data = input(200_000);
+    let data = input(200_001);
     for (name, dict) in dictionaries() {
         for level in LEVELS {
             for &(size, chunk) in &[(5000usize, 1000usize), (200_000, 30_000)] {
-                let src = &data[..size];
+                let src = &data[1..=size];
                 let what = format!("{name} stream L{level} n={size}");
                 let mut c = CCtx::create();
                 c.set_parameter(CParameter::CompressionLevel(level))
