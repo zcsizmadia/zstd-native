@@ -214,6 +214,12 @@ impl<'a> BitReader<'a> {
         self.ip == self.start && self.consumed == 64
     }
 
+    /// Whether exactly the bits from byte `pos` of the source on have been
+    /// consumed: [`is_end`](Self::is_end) for a stream that starts there.
+    pub(crate) fn is_at(&self, pos: usize) -> bool {
+        self.pos() as u64 * 8 + 64 == pos as u64 * 8 + self.consumed
+    }
+
     /// Bytes between the stream start and the window.
     #[inline]
     pub(crate) fn pos(&self) -> usize {

@@ -848,6 +848,13 @@ pub(crate) fn decode_4x(
             bits[s] = (read_u64_le(src, ip[s]) | 1) << (last.leading_zeros() + 1);
         }
         let mut st = FastState { ip, op, bits };
+        // How far back each stream's window may go: into the stream before
+        // it, as in libzstd, so the loops stop close to the end of the
+        // output, not at the first stream that nears its start. The bits of
+        // another stream never decide a symbol: the symbols are counted,
+        // and a code ends before the bits after it matter. Each stream's
+        // end is checked below.
+        let lows = [0, starts[0], starts[1], starts[2]];
         if x2
             && let HufRef::Own(t) = &mut t
             && !t.x2_ready
@@ -859,12 +866,12 @@ pub(crate) fn decode_4x(
             HufRef::Shared(_, dt2) => dt2.filter(|_| x2),
         };
         match dt2 {
-            Some(dt2) => fast_loop_x2_dispatch(&mut st, out, src, &starts, &seg_ends, dt2, cpu),
-            None => fast_loop_dispatch(&mut st, out, src, &starts, &t.get().dt, cpu),
+            Some(dt2) => fast_loop_x2_dispatch(&mut st, out, src, &lows, &seg_ends, dt2, cpu),
+            None => fast_loop_dispatch(&mut st, out, src, &lows, &t.get().dt, cpu),
         }
         op = st.op;
         for s in 0..4 {
-            resume[s] = Some((st.ip[s] - starts[s], st.bits[s].trailing_zeros()));
+            resume[s] = Some((st.ip[s], st.bits[s].trailing_zeros()));
         }
     }
     // The tails with the double-symbol table when it's built (libzstd's
@@ -875,17 +882,19 @@ pub(crate) fn decode_4x(
         HufRef::Shared(_, dt2) => dt2.filter(|_| x2),
     };
     for s in 0..4 {
-        let stream = &src[starts[s]..starts[s] + lens[s]];
-        let mut br = match resume[s] {
-            Some((pos, consumed)) => BitReader::from_parts(stream, pos, consumed),
-            None => BitReader::new(stream)?,
+        // After a fast loop the window can start before the stream: the
+        // reader covers `src` up to the stream's end.
+        let end = starts[s] + lens[s];
+        let (mut br, start) = match resume[s] {
+            Some((pos, consumed)) => (BitReader::from_parts(&src[..end], pos, consumed), starts[s]),
+            None => (BitReader::new(&src[starts[s]..end])?, 0),
         };
         let tail = &mut out[op[s]..seg_ends[s]];
         match dt2 {
             Some(dt2) => decode_stream_x2(tail, &mut br, t.get(), dt2),
             None => decode_stream(tail, &mut br, t.get()),
         }
-        if !br.is_end() {
+        if !br.is_at(start) {
             return Err(Error::Corrupted);
         }
     }
@@ -903,7 +912,7 @@ fn fast_loop_dispatch(
     st: &mut FastState,
     out: &mut [u8],
     src: &[u8],
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     dt: &[u16; 1 << HUF_TABLELOG_MAX],
     cpu: Features,
 ) {
@@ -913,7 +922,7 @@ fn fast_loop_dispatch(
             st,
             out,
             src,
-            starts,
+            lows,
             None,
             dt.as_ptr().cast(),
             cpu.huf_x1_short,
@@ -925,12 +934,12 @@ fn fast_loop_dispatch(
         #[allow(unsafe_code)]
         // SAFETY: the caller detected BMI2 (and BMI1/LZCNT) on this CPU.
         unsafe {
-            fast_loop_bmi2(st, out, src, starts, dt)
+            fast_loop_bmi2(st, out, src, lows, dt)
         };
         return;
     }
     let _ = cpu;
-    fast_loop(st, out, src, starts, dt);
+    fast_loop(st, out, src, lows, dt);
 }
 
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
@@ -939,20 +948,20 @@ fn fast_loop_bmi2(
     st: &mut FastState,
     out: &mut [u8],
     src: &[u8],
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     dt: &[u16; 1 << HUF_TABLELOG_MAX],
 ) {
-    fast_loop_body(st, out, src, starts, dt);
+    fast_loop_body(st, out, src, lows, dt);
 }
 
 fn fast_loop(
     st: &mut FastState,
     out: &mut [u8],
     src: &[u8],
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     dt: &[u16; 1 << HUF_TABLELOG_MAX],
 ) {
-    fast_loop_body(st, out, src, starts, dt);
+    fast_loop_body(st, out, src, lows, dt);
 }
 
 /// libzstd's `HUF_decompress4X1_usingDTable_internal_fast_c_loop`.
@@ -962,7 +971,7 @@ fn fast_loop_body(
     st: &mut FastState,
     out: &mut [u8],
     src: &[u8],
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     dt: &[u16; 1 << HUF_TABLELOG_MAX],
 ) {
     let oend = out.len();
@@ -975,10 +984,10 @@ fn fast_loop_body(
     loop {
         // 5 symbols per stream per iteration, up to 55 bits < 7 bytes.
         let oiters = (oend - op3) / 5;
-        let iiters = ((ip0 - starts[0]) / 7)
-            .min((ip1 - starts[1]) / 7)
-            .min((ip2 - starts[2]) / 7)
-            .min((ip3 - starts[3]) / 7);
+        let iiters = ((ip0 - lows[0]) / 7)
+            .min((ip1 - lows[1]) / 7)
+            .min((ip2 - lows[2]) / 7)
+            .min((ip3 - lows[3]) / 7);
         let iters = oiters.min(iiters);
         if iters == 0 {
             break;
@@ -986,8 +995,8 @@ fn fast_loop_body(
         let olimit = op3 + iters * 5;
         // SAFETY: `iters` bounds every access: each stream's output stays
         // within its segment (stream 3's segment is the shortest and all
-        // advance in lock step), each `ip` stays at or above its stream's
-        // start (at most 7 bytes back per iteration), and `ip + 8` never
+        // advance in lock step), each `ip` stays at or above its low
+        // bound (at most 7 bytes back per iteration), and `ip + 8` never
         // passes the stream's end since `ip` only decreases. Indexes into
         // `dt` are `bits >> 53` < 2048.
         unsafe {
@@ -1049,7 +1058,7 @@ fn fast_loop_x2_dispatch(
     st: &mut FastState,
     out: &mut [u8],
     src: &[u8],
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     seg_ends: &[usize; 4],
     dt2: &[u32; 1 << FAST_TABLELOG],
     cpu: Features,
@@ -1061,7 +1070,7 @@ fn fast_loop_x2_dispatch(
                 st,
                 out,
                 src,
-                starts,
+                lows,
                 Some(seg_ends),
                 dt2.as_ptr().cast(),
                 false,
@@ -1070,19 +1079,19 @@ fn fast_loop_x2_dispatch(
             #[allow(unsafe_code)]
             // SAFETY: the caller detected BMI2 (and BMI1/LZCNT) on this CPU.
             unsafe {
-                fast_loop_x2_bmi2(st, out, src, starts, seg_ends, dt2)
+                fast_loop_x2_bmi2(st, out, src, lows, seg_ends, dt2)
             };
         }
         #[allow(unsafe_code)]
         // SAFETY: as above (`huf_asm` implies `bmi2`).
         unsafe {
-            x2_narrow_bmi2(st, out, src, starts, seg_ends, dt2)
+            x2_narrow_bmi2(st, out, src, lows, seg_ends, dt2)
         };
         return;
     }
     let _ = cpu;
-    fast_loop_x2(st, out, src, starts, seg_ends, dt2);
-    x2_narrow(st, out, src, starts, seg_ends, dt2);
+    fast_loop_x2(st, out, src, lows, seg_ends, dt2);
+    x2_narrow(st, out, src, lows, seg_ends, dt2);
 }
 
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
@@ -1091,22 +1100,22 @@ fn fast_loop_x2_bmi2(
     st: &mut FastState,
     out: &mut [u8],
     src: &[u8],
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     seg_ends: &[usize; 4],
     dt2: &[u32; 1 << FAST_TABLELOG],
 ) {
-    fast_loop_x2_body(st, out, src, starts, seg_ends, dt2);
+    fast_loop_x2_body(st, out, src, lows, seg_ends, dt2);
 }
 
 fn fast_loop_x2(
     st: &mut FastState,
     out: &mut [u8],
     src: &[u8],
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     seg_ends: &[usize; 4],
     dt2: &[u32; 1 << FAST_TABLELOG],
 ) {
-    fast_loop_x2_body(st, out, src, starts, seg_ends, dt2);
+    fast_loop_x2_body(st, out, src, lows, seg_ends, dt2);
 }
 
 /// libzstd's `HUF_decompress4X2_usingDTable_internal_fast_c_loop`: 5
@@ -1117,7 +1126,7 @@ fn fast_loop_x2_body(
     st: &mut FastState,
     out: &mut [u8],
     src: &[u8],
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     seg_ends: &[usize; 4],
     dt2: &[u32; 1 << FAST_TABLELOG],
 ) {
@@ -1130,10 +1139,10 @@ fn fast_loop_x2_body(
     debug_assert!(seg_ends[3] <= out.len());
     loop {
         // Up to 55 bits (< 7 bytes) and 10 output bytes per stream per iteration.
-        let iiters = ((ip0 - starts[0]) / 7)
-            .min((ip1 - starts[1]) / 7)
-            .min((ip2 - starts[2]) / 7)
-            .min((ip3 - starts[3]) / 7);
+        let iiters = ((ip0 - lows[0]) / 7)
+            .min((ip1 - lows[1]) / 7)
+            .min((ip2 - lows[2]) / 7)
+            .min((ip3 - lows[3]) / 7);
         let oiters = ((seg_ends[0] - op0) / 10)
             .min((seg_ends[1] - op1) / 10)
             .min((seg_ends[2] - op2) / 10)
@@ -1145,7 +1154,7 @@ fn fast_loop_x2_body(
         // SAFETY: `iters` bounds every access: each stream writes at most
         // 10 bytes per iteration (the 2-byte store of the last lookup ends
         // at most 10 bytes in) inside its own segment, each `ip` stays at or
-        // above its stream's start (at most 7 bytes back per iteration) and
+        // above its low bound (at most 7 bytes back per iteration) and
         // only decreases, and `dt2` indexes are `bits >> 53` < 2048.
         unsafe {
             macro_rules! sym {
@@ -1206,11 +1215,11 @@ fn x2_narrow_bmi2(
     st: &mut FastState,
     out: &mut [u8],
     src: &[u8],
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     seg_ends: &[usize; 4],
     dt2: &[u32; 1 << FAST_TABLELOG],
 ) {
-    x2_narrow_body(st, out, src, starts, seg_ends, dt2);
+    x2_narrow_body(st, out, src, lows, seg_ends, dt2);
 }
 
 #[inline(never)]
@@ -1218,11 +1227,11 @@ fn x2_narrow(
     st: &mut FastState,
     out: &mut [u8],
     src: &[u8],
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     seg_ends: &[usize; 4],
     dt2: &[u32; 1 << FAST_TABLELOG],
 ) {
-    x2_narrow_body(st, out, src, starts, seg_ends, dt2);
+    x2_narrow_body(st, out, src, lows, seg_ends, dt2);
 }
 
 /// After the four-stream double-symbol loop: the streams produce 1 or 2
@@ -1238,7 +1247,7 @@ fn x2_narrow_body(
     st: &mut FastState,
     out: &mut [u8],
     src: &[u8],
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     seg_ends: &[usize; 4],
     dt2: &[u32; 1 << FAST_TABLELOG],
 ) {
@@ -1246,7 +1255,7 @@ fn x2_narrow_body(
     let outp = out.as_mut_ptr();
     let dtp = dt2.as_ptr();
     debug_assert!(seg_ends[3] <= out.len());
-    let room = |st: &FastState, s: usize| st.ip[s] - starts[s] >= 7 && seg_ends[s] - st.op[s] >= 10;
+    let room = |st: &FastState, s: usize| st.ip[s] - lows[s] >= 7 && seg_ends[s] - st.op[s] >= 10;
     loop {
         let mut ids = [0usize; 4];
         let mut n = 0;
@@ -1263,11 +1272,11 @@ fn x2_narrow_body(
                 srcp,
                 outp,
                 dtp,
-                starts,
+                lows,
                 seg_ends,
             ),
-            2 => x2_ways(st, [ids[0], ids[1]], srcp, outp, dtp, starts, seg_ends),
-            1 => x2_ways(st, [ids[0]], srcp, outp, dtp, starts, seg_ends),
+            2 => x2_ways(st, [ids[0], ids[1]], srcp, outp, dtp, lows, seg_ends),
+            1 => x2_ways(st, [ids[0]], srcp, outp, dtp, lows, seg_ends),
             // 4 is impossible: the loop above ran until one stream had no
             // room left.
             _ => break,
@@ -1286,26 +1295,26 @@ fn x2_ways<const N: usize>(
     srcp: *const u8,
     outp: *mut u8,
     dtp: *const u32,
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     seg_ends: &[usize; 4],
 ) {
     let mut ip = ids.map(|s| st.ip[s]);
     let mut op = ids.map(|s| st.op[s]);
     let mut b = ids.map(|s| st.bits[s]);
-    let start = ids.map(|s| starts[s]);
+    let low = ids.map(|s| lows[s]);
     let end = ids.map(|s| seg_ends[s]);
     loop {
         let mut iters = usize::MAX;
         for k in 0..N {
-            debug_assert!(ip[k] >= start[k] && op[k] <= end[k]);
-            iters = iters.min((ip[k] - start[k]) / 7).min((end[k] - op[k]) / 10);
+            debug_assert!(ip[k] >= low[k] && op[k] <= end[k]);
+            iters = iters.min((ip[k] - low[k]) / 7).min((end[k] - op[k]) / 10);
         }
         if iters == 0 {
             break;
         }
         // SAFETY: as in `fast_loop_x2_body`: `iters` bounds every access
         // of each stream (at most 10 output bytes, inside its segment, and
-        // 7 input bytes, not before its start, per iteration); `dt2`
+        // 7 input bytes, not before its low bound, per iteration); `dt2`
         // indexes are `bits >> 53` < 2048.
         unsafe {
             for _ in 0..iters {
@@ -1344,7 +1353,7 @@ fn fast_loop_asm(
     st: &mut FastState,
     out: &mut [u8],
     src: &[u8],
-    starts: &[usize; 4],
+    lows: &[usize; 4],
     seg_ends: Option<&[usize; 4]>,
     dt: *const u8,
     short: bool,
@@ -1353,7 +1362,7 @@ fn fast_loop_asm(
     let srcp = src.as_ptr();
     let outp = out.as_mut_ptr();
     loop {
-        let iiters = (0..4).map(|s| (st.ip[s] - starts[s]) / 7).min().unwrap();
+        let iiters = (0..4).map(|s| (st.ip[s] - lows[s]) / 7).min().unwrap();
         let oiters = match seg_ends {
             // Double-symbol: up to 10 bytes per stream per iteration.
             Some(ends) => (0..4).map(|s| (ends[s] - st.op[s]) / 10).min().unwrap(),

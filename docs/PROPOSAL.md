@@ -89,7 +89,10 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
   (at most two 8-byte reloads per sequence); the checked reader finishes
   the block. Rejected: decoding literals into the output buffer after the
   block's room (libzstd's `ZSTD_in_dst`, one write stream instead of
-  two): neutral once code alignment was held constant.
+  two): neutral once code alignment was held constant. Not tried: large
+  literals at the end of the block's room, to save the memory of the
+  separate buffer (meta/zstd#5155). Making that memory 2x and 4x as large
+  costs 0.1-0.3% on Zen 3, so there is little to save.
 - **Code alignment**: the hot loops' speed swings 2-5% with their
   placement mod 64, which the linker decides from the whole binary
   (issue #19: the criterion and `profile_decode` binaries differed by
@@ -106,7 +109,11 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
   derived from the X1 table (cell `i` = X1 at `i`, plus X1 at
   `(i << n1) & 2047` when that code fits), built from one template per code
   length. Fast loops decode 5 lookups per stream per iteration with no
-  bounds checks (iteration count computed up front); stream tails use the
+  bounds checks (iteration count computed up front), until the output of a
+  stream or the literals section's start is near: a stream may read on into
+  the one before it, as in libzstd. The loops' code is sensitive: without
+  the array of low bounds (a plain 0 instead), the X2 loop spilled more
+  registers and was 4% slower. Stream tails use the
   X2 table when it's built, else X1, and every stream must be consumed
   exactly, so X1 and X2 accept exactly the same inputs. (The fast path of libzstd up to 1.6.0 skips
   that end check.)
