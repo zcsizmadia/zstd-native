@@ -386,11 +386,19 @@ is release 0.4.1, compatible with libzstd 1.6.0. Depend on it as
 `zstd-native = "0.4"`; Cargo ignores the metadata.
 
 Before 1.0, a minor release (0.5) may break code, and a patch release
-(0.4.2) adds API or fixes bugs. Following a new libzstd release that
-changes the compressed output is at least a minor release, with new
-metadata (for example `0.5.0+zstd.1.6.1`), never a patch. The minimum
-Rust version (1.89) is raised only in minor releases. Git tags are
-`vX.Y.Z`.
+(0.4.2) adds API or fixes bugs. The minimum Rust version (1.89) is raised
+only in minor releases. Git tags are `vX.Y.Z`.
+
+Following a new libzstd release is at least a minor release, never a
+patch, with new metadata (for example `0.5.0+zstd.1.6.1`). Such a release
+can, also after 1.0:
+- change the compressed output for the same input and settings (it stays
+  valid zstd that every decoder reads);
+- reject invalid input that the previous release accepted, where libzstd
+  now rejects it.
+
+Neither counts as a breaking change, so don't rely on the exact compressed
+bytes across minor releases.
 
 ## Development
 

@@ -74,9 +74,10 @@ fn walk(src: &[u8]) -> Result<FrameSizes> {
     })
 }
 
-/// The skippable frame at the start of `src`, `None` if another kind of
-/// frame (or nothing recognizable) is there.
-fn skippable(src: &[u8]) -> Result<Option<SkippableFrame<'_>>> {
+/// The magic variant and content size in the header of the skippable frame
+/// at the start of `src`, `None` if another kind of frame (or nothing
+/// recognizable) is there.
+pub(crate) fn skippable_header(src: &[u8]) -> Result<Option<(u8, usize)>> {
     let Some(magic) = src.first_chunk::<4>() else {
         return Err(Error::Truncated);
     };
@@ -84,13 +85,25 @@ fn skippable(src: &[u8]) -> Result<Option<SkippableFrame<'_>>> {
     if !frame::is_skippable(magic) {
         return Ok(None);
     }
-    let Some((head, rest)) = src.split_at_checked(SKIPPABLE_HEADER_SIZE) else {
+    if src.len() < SKIPPABLE_HEADER_SIZE {
         return Err(Error::Truncated);
+    }
+    let size = frame::read_le32(src, 4) as usize;
+    Ok(Some(((magic - frame::SKIPPABLE_MAGIC) as u8, size)))
+}
+
+/// The skippable frame at the start of `src`, `None` as in
+/// [`skippable_header`].
+fn skippable(src: &[u8]) -> Result<Option<SkippableFrame<'_>>> {
+    let Some((magic_variant, size)) = skippable_header(src)? else {
+        return Ok(None);
     };
-    let size = frame::read_le32(head, 4) as usize;
+    let content = src[SKIPPABLE_HEADER_SIZE..]
+        .get(..size)
+        .ok_or(Error::Truncated)?;
     Ok(Some(SkippableFrame {
-        magic_variant: (magic - frame::SKIPPABLE_MAGIC) as u8,
-        content: rest.get(..size).ok_or(Error::Truncated)?,
+        magic_variant,
+        content,
     }))
 }
 
