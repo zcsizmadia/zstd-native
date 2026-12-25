@@ -381,12 +381,12 @@ pinned by SHA and tokens are read-only.
 ## Versioning
 
 The crate follows SemVer for its own API. The build metadata names the
-libzstd release whose output and behaviour it matches: `0.5.0+zstd.1.6.0`
-is release 0.5.0, compatible with libzstd 1.6.0. Depend on it as
+libzstd release whose output and behaviour it matches: `0.5.1+zstd.1.6.0`
+is release 0.5.1, compatible with libzstd 1.6.0. Depend on it as
 `zstd-native = "0.5"`; Cargo ignores the metadata.
 
 Before 1.0, a minor release (0.6) may break code, and a patch release
-(0.5.1) adds API or fixes bugs. The minimum Rust version (1.89) is raised
+(0.5.2) adds API or fixes bugs. The minimum Rust version (1.89) is raised
 only in minor releases. Git tags are `vX.Y.Z`.
 
 Following a new libzstd release is at least a minor release, never a

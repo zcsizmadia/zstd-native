@@ -9,6 +9,11 @@ section.
 
 ## [Unreleased]
 
+## [0.5.1+zstd.1.6.0]
+
+Faster decompression of small frames. The API and the compressed output are
+those of 0.5.0.
+
 ### Performance
 - Decompression of small frames: the four-stream Huffman loops run closer to
   the end of the literals. EPYC 7543: 1.01-1.04x as fast on 1 and 4 KiB
@@ -495,7 +500,8 @@ compressed input.
   - MSRV 1.89
   - fuzzing, Miri, cargo-deny and OpenSSF Scorecard
 
-[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.5.1...HEAD
+[0.5.1+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.1
 [0.5.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.0
 [0.4.1+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.4.1
 [0.4.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.4.0
