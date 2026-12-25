@@ -9,6 +9,12 @@ section.
 
 ## [Unreleased]
 
+## [0.5.0+zstd.1.6.0]
+
+A minor release because `content_size` returns something else for skippable
+frames. Code that doesn't pass it skippable frames needs no change. The
+compressed output is that of 0.4.1.
+
 ### Changed
 - **Breaking:** `content_size` returns `Some(0)` for a skippable frame, as
   libzstd's `ZSTD_getFrameContentSize` and as `decompressed_size` does. It
@@ -484,7 +490,8 @@ compressed input.
   - MSRV 1.89
   - fuzzing, Miri, cargo-deny and OpenSSF Scorecard
 
-[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.5.0...HEAD
+[0.5.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.0
 [0.4.1+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.4.1
 [0.4.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.4.0
 [0.3.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.3.0
