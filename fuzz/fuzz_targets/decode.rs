@@ -15,13 +15,16 @@ thread_local! {
 
 fuzz_target!(|data: &[u8]| {
     // Header parsing never panics.
-    let _ = zstd_native::content_size(data);
+    let content = zstd_native::content_size(data);
     let _ = zstd_native::FrameHeader::parse(data);
     let first = zstd_native::frame_compressed_size(data);
     let bound = zstd_native::decompress_bound(data);
     let total = zstd_native::decompressed_size(data);
     // The sizes are libzstd's (which gives some for frames zstd-native
     // rejects).
+    if let Ok(n) = content {
+        assert_eq!(zstd::zstd_safe::get_frame_content_size(data).ok(), Some(n));
+    }
     if let Ok(n) = first {
         assert_eq!(zstd::zstd_safe::find_frame_compressed_size(data), Ok(n));
     }

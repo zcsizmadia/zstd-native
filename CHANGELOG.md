@@ -9,6 +9,13 @@ section.
 
 ## [Unreleased]
 
+### Changed
+- **Breaking:** `content_size` returns `Some(0)` for a skippable frame, as
+  libzstd's `ZSTD_getFrameContentSize` and as `decompressed_size` does. It
+  returned `Error::UnknownFrame`. `FrameHeader::parse` still does.
+- README, Versioning: what following a new libzstd release can change, before
+  and after 1.0.
+
 ## [0.4.1+zstd.1.6.0]
 
 Documentation only; the code is that of 0.4.0.

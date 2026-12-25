@@ -1,5 +1,5 @@
-//! `frame_compressed_size`, `decompress_bound`, `decompressed_size` and
-//! `SkippableFrame` against libzstd: the same answers on valid input,
+//! `content_size`, `frame_compressed_size`, `decompress_bound`,
+//! `decompressed_size` and `SkippableFrame` against libzstd: the same answers on valid input,
 //! truncated anywhere, and an answer on corrupt input only where libzstd
 //! gives the same one (zstd-native also checks block sizes).
 
@@ -10,7 +10,7 @@
 use zstd::zstd_safe::{self, zstd_sys};
 use zstd_bench::{Rng, c_compress, log_corpus, random_corpus};
 use zstd_native::{
-    Error, SkippableFrame, decompress_bound, decompressed_size, frame_compressed_size,
+    Error, SkippableFrame, content_size, decompress_bound, decompressed_size, frame_compressed_size,
 };
 
 fn c_write_skippable(variant: u32, content: &[u8]) -> Vec<u8> {
@@ -81,6 +81,9 @@ fn frames() -> Vec<(Vec<u8>, usize, bool)> {
 /// what libzstd accepts.
 #[track_caller]
 fn compare(src: &[u8], strict_ok: bool) -> bool {
+    let c = zstd_safe::get_frame_content_size(src).ok();
+    let n = content_size(src).ok();
+    assert!(n == c || (strict_ok && n.is_none()), "content {n:?} {c:?}");
     let c = zstd_safe::find_frame_compressed_size(src).ok();
     let n = frame_compressed_size(src).ok();
     assert!(n == c || (strict_ok && n.is_none()), "size {n:?} {c:?}");
@@ -216,6 +219,16 @@ fn skippable_frames() {
         assert_eq!(SkippableFrame::parse(&v[1..]), Ok(s));
         assert_eq!(c_read_skippable(&v[1..]), Some((variant, content.to_vec())));
         assert_eq!(zstd_native::decompress(&v[1..]).unwrap(), b"");
+        // The header is enough for the content size, but all of it.
+        for n in 1..v.len() {
+            let want = if n < 8 {
+                Err(Error::Truncated)
+            } else {
+                Ok(Some(0))
+            };
+            assert_eq!(content_size(&v[1..][..n]), want, "{n}");
+            compare(&v[1..][..n], false);
+        }
     }
     assert_eq!(
         SkippableFrame::new(16, b""),
