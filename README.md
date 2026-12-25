@@ -18,7 +18,7 @@ same name on npm, or with zstd-jni for Java, which both wrap C libzstd.
 [![License](https://img.shields.io/crates/l/zstd-native)](LICENSE)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/zcsizmadia/zstd-native/badge)](https://scorecard.dev/viewer/?uri=github.com/zcsizmadia/zstd-native)
 
-> **Status:** 0.4. Decompression and compression are
+> **Status:** 0.5. Decompression and compression are
 > complete and heavily tested; the encoder output is byte-identical to
 > libzstd 1.6.0 for the same parameters (unless you opt into zstd-native's
 > own, faster mode with `set_libzstd_identical(false)`). The API may still change before
@@ -113,7 +113,7 @@ same name on npm, or with zstd-jni for Java, which both wrap C libzstd.
 
 ```toml
 [dependencies]
-zstd-native = "0.4"
+zstd-native = "0.5"
 ```
 
 The full API reference is on [docs.rs](https://docs.rs/zstd-native);
@@ -381,16 +381,16 @@ pinned by SHA and tokens are read-only.
 ## Versioning
 
 The crate follows SemVer for its own API. The build metadata names the
-libzstd release whose output and behaviour it matches: `0.4.1+zstd.1.6.0`
-is release 0.4.1, compatible with libzstd 1.6.0. Depend on it as
-`zstd-native = "0.4"`; Cargo ignores the metadata.
+libzstd release whose output and behaviour it matches: `0.5.0+zstd.1.6.0`
+is release 0.5.0, compatible with libzstd 1.6.0. Depend on it as
+`zstd-native = "0.5"`; Cargo ignores the metadata.
 
-Before 1.0, a minor release (0.5) may break code, and a patch release
-(0.4.2) adds API or fixes bugs. The minimum Rust version (1.89) is raised
+Before 1.0, a minor release (0.6) may break code, and a patch release
+(0.5.1) adds API or fixes bugs. The minimum Rust version (1.89) is raised
 only in minor releases. Git tags are `vX.Y.Z`.
 
 Following a new libzstd release is at least a minor release, never a
-patch, with new metadata (for example `0.5.0+zstd.1.6.1`). Such a release
+patch, with new metadata (for example `0.6.0+zstd.1.6.1`). Such a release
 can, also after 1.0:
 - change the compressed output for the same input and settings (it stays
   valid zstd that every decoder reads);
