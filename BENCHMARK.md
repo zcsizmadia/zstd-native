@@ -1,6 +1,6 @@
 # Benchmarks
 
-zstd-native 0.3.0 (main `28c25a5`) against C libzstd 1.6.0 and
+zstd-native 0.5.1 (`c6af365`) against C libzstd 1.6.0 and
 [structured-zstd](https://crates.io/crates/structured-zstd) 0.5.0, the
 fastest other pure-Rust zstd crate. [ruzstd](https://crates.io/crates/ruzstd)
 decompresses 3-7x slower than zstd-native, so it isn't in the tables.
@@ -8,8 +8,8 @@ Other levels and multithreading, measured against C only, are in
 [More levels and multithreading](#more-levels-and-multithreading); small
 frames, flushes, dictionaries and streaming decompression are in
 [Small frames, flushes, dictionaries, streaming](#small-frames-flushes-dictionaries-streaming).
-The previous tables, of zstd-native 0.2.1 (main `5f37c74`), are in this
-file's history ([#134](https://github.com/zcsizmadia/zstd-native/pull/134));
+The previous tables, of zstd-native 0.3.0 (main `28c25a5`), are in this
+file's history ([#169](https://github.com/zcsizmadia/zstd-native/pull/169));
 those against libzstd 1.5.7 are in
 [#91](https://github.com/zcsizmadia/zstd-native/pull/91).
 
@@ -31,35 +31,39 @@ those against libzstd 1.5.7 are in
   binary (made with `cp`, at paths of different lengths), in two rounds:
   six runs per cell. Each table (one level, one direction) ran on one
   core, its runs in a new random order each round. Each figure is the
-  best of the runs. The median gives the same geomeans within 0.01x.
+  best of the runs. The median gives the same geomeans within 0.02x.
   Cells whose copies differed by more than 5%, or whose best and median
   fell on different sides of 1.00x against libzstd or structured-zstd,
   got 2 more rounds (12 runs), right after the table's first two and in
-  the same lane: 101 cells.
-- **One table per socket:** two tables ran at a time, with nothing else
-  running: the compression tables and the flushes on CPU 8 (socket 0),
-  the decompression tables and the other small-frame tables on CPU 40
-  (socket 1), each with its memory on its own node (`numactl --membind`).
-  Before the run, sao, osdb, nci and samba at levels 2 and 3 (both
-  libraries, 3 copies, 3 rounds) ran alone on CPU 8, alone on CPU 40, on
-  both at once, and alone on CPU 8 again. The cells run in parallel were
-  within 0.7% of the same cells run alone (median of the runs, geomean
-  1.000), the same spread as the repeat alone (0.997-1.007, geomean
-  1.001). CPU 40 ran 0.7% slower than CPU 8, which leaves the ratio of the
-  two libraries unchanged (geomean 1.003).
-- **Against the previous release:** a build of zstd-native 0.2.2
-  (`a348e41`, with the same zstd-sys 2.2.0) ran interleaved in the same
+  the same lane: 74 cells.
+- **Eight tables at a time:** eight cores measured side by side, four per
+  socket (CPUs 8, 16, 24 and 28; 40, 48, 56 and 60), each with its own L3
+  cache and its memory on its own node (`numactl --membind`), with nothing
+  else running. Each core took the next table when it finished one;
+  compression at level 19 was split by file over four cores. The
+  multithreaded tables ran alone, after the others.
+  Before the run, sao, osdb, nci and samba, compressed at levels 2 and 3
+  and decompressed at level 3 (both libraries, 3 copies, 2 rounds), ran
+  alone on CPU 8, alone on CPU 40, on all eight at once, and alone on CPU 8
+  again. Running together changed the speeds by at most 0.5% per core
+  (geomean of the medians, against the same socket's core alone), and the
+  ratio of zstd-native to libzstd by at most 0.12%; the repeat alone was
+  within 0.03%. CPU 40 ran 0.7% slower than CPU 8, which leaves the ratio
+  of the two libraries nearly unchanged (0.25%).
+- **Against the previous release:** a build of zstd-native 0.3.0
+  (`914d33c`, with the same zstd-sys 2.2.0) ran interleaved in the same
   rounds: compression at levels 1-4, 9 and 19, and decompression at every
   level.
 - **Why three copies:** speed can move several percent with where the
   binary's data and stack land in memory (see
   [#34](https://github.com/zcsizmadia/zstd-native/issues/34)). Some cells
-  are bimodal: webster decoded at levels 3 and 9 (zstd-native's copies 6%
-  and 20% apart), nci at level 19 (8%), and libzstd's compression of nci,
-  xml and samba at levels 5-9 (the `zstd` crate's build up to 36% between
-  copies, the clang CLI up to 40%), with the same instruction count. The
-  best of the runs takes that noise out of the comparison; where the median
-  differs, the text gives both.
+  are bimodal: webster decoded at levels 3 and 9 (zstd-native's copies up
+  to 8% apart, libzstd's up to 16%), nci at level 19 (7% apart in 0.3.0's
+  build), and libzstd's compression of nci, xml and samba at levels 5-9
+  (the `zstd` crate's build up to 39% between copies, the clang CLI up to
+  43%), with the same instruction count. The best of the runs takes that
+  noise out of the comparison; where the median differs, the text gives
+  both.
 - **Reproduce:**
   `cargo run --release -p zstd-bench --example profile_encode -- <file> <level> <native|c|structured> <seconds>`
   (and `profile_decode`), with `ZSTD_BENCH_CORPUS=<silesia dir>`.
@@ -67,22 +71,22 @@ those against libzstd 1.5.7 are in
 Speeds are MiB/s of uncompressed data. Above 1.00x, zstd-native is faster.
 **zstd-native's output is byte-identical to libzstd 1.6.0's**, so their
 ratios are the same; the compressed sizes were checked equal in every
-compression cell of this file (and the 0.2.2 build's too).
+compression cell of this file (and the 0.3.0 build's too).
 structured-zstd's output differs from libzstd's, and its ratios differ by
 up to 2.7% (x-ray at level 3), in either direction.
 
 ## Summary (geometric mean over the 12 files)
 
-| | vs libzstd 1.6.0 | vs structured-zstd 0.5.0 | vs zstd-native 0.2.2 (median) |
+| | vs libzstd 1.6.0 | vs structured-zstd 0.5.0 | vs zstd-native 0.3.0 (median) |
 |---|---:|---:|---:|
-| Compression, level 1 | 1.07x (1.04-1.20) | 1.09x (1.01-1.18) | 0.999x (0.97-1.01) |
-| Compression, level 3 | 1.07x (1.05-1.11) | 1.05x (0.99-1.16) | 1.00x (0.99-1.00) |
-| Compression, level 9 | 1.20x (1.14-1.29) | 1.12x (1.08-1.16) | 0.997x (0.99-1.01) |
-| Compression, level 19 | 1.41x (1.24-1.70) | 1.14x (1.05-1.25) | 1.00x (1.00-1.01) |
-| Decompression, level 1 frames | 1.08x (1.04-1.18) | 1.05x (0.95-1.14) | 1.02x (1.00-1.05) |
-| Decompression, level 3 frames | 1.06x (1.05-1.13) | 1.03x (0.96-1.10) | 1.01x (1.00-1.05) |
-| Decompression, level 9 frames | 1.06x (1.01-1.11) | 1.05x (0.95-1.10) | 1.01x (0.99-1.03) |
-| Decompression, level 19 frames | 1.07x (1.04-1.12) | 1.06x (1.01-1.12) | 1.01x (0.96-1.06) |
+| Compression, level 1 | 1.06x (1.03-1.21) | 1.09x (1.01-1.18) | 0.997x (0.99-1.00) |
+| Compression, level 3 | 1.07x (1.04-1.11) | 1.05x (1.01-1.16) | 1.00x (1.00-1.01) |
+| Compression, level 9 | 1.20x (1.15-1.29) | 1.12x (1.07-1.15) | 1.00x (1.00-1.01) |
+| Compression, level 19 | 1.40x (1.24-1.71) | 1.13x (1.05-1.24) | 0.999x (0.99-1.00) |
+| Decompression, level 1 frames | 1.10x (1.04-1.25) | 1.08x (1.01-1.15) | 1.02x (1.00-1.06) |
+| Decompression, level 3 frames | 1.08x (1.05-1.17) | 1.05x (0.99-1.12) | 1.02x (1.00-1.03) |
+| Decompression, level 9 frames | 1.08x (1.06-1.13) | 1.06x (0.99-1.11) | 1.01x (1.00-1.03) |
+| Decompression, level 19 frames | 1.07x (1.04-1.12) | 1.07x (1.01-1.12) | 1.01x (1.00-1.06) |
 
 The same as speeds, in MiB/s (geometric mean of the per-file figures below),
 and the compression ratio of the whole corpus (its size divided by the sum of
@@ -90,52 +94,44 @@ the compressed sizes):
 
 | | zstd-native | libzstd 1.6.0 | structured-zstd 0.5.0 | Ratio (native = libzstd) | Ratio (structured-zstd) |
 |---|---:|---:|---:|---:|---:|
-| Compression, level 1 | 482 | 451 | 443 | 2.894 | 2.889 |
-| Compression, level 3 | 240 | 224 | 230 | 3.205 | 3.195 |
-| Compression, level 9 | 73.2 | 61.3 | 65.4 | 3.587 | 3.567 |
-| Compression, level 19 | 4.8 | 3.4 | 4.1 | 4.007 | 4.003 |
-| Decompression, level 1 frames | 1534 | 1424 | 1455 | | |
-| Decompression, level 3 frames | 1364 | 1281 | 1320 | | |
-| Decompression, level 9 frames | 1481 | 1396 | 1411 | | |
-| Decompression, level 19 frames | 1442 | 1349 | 1360 | | |
+| Compression, level 1 | 480 | 451 | 440 | 2.894 | 2.890 |
+| Compression, level 3 | 241 | 226 | 229 | 3.205 | 3.195 |
+| Compression, level 9 | 73.5 | 61.3 | 65.8 | 3.587 | 3.567 |
+| Compression, level 19 | 4.7 | 3.4 | 4.2 | 4.007 | 4.003 |
+| Decompression, level 1 frames | 1571 | 1427 | 1457 | | |
+| Decompression, level 3 frames | 1385 | 1283 | 1323 | | |
+| Decompression, level 9 frames | 1501 | 1391 | 1412 | | |
+| Decompression, level 19 frames | 1444 | 1346 | 1355 | | |
 
 The ranges in brackets are the slowest and fastest file. zstd-native
 compresses faster than libzstd 1.6.0 on every file and level, and faster
 than structured-zstd everywhere but on x-ray at level 3, where they are
-equal (0.992x by the best, 1.001x by the median; structured-zstd's output
+equal (1.005x by the best, 1.000x by the median; structured-zstd's output
 is 2.7% larger there).
 
-**Decompression against libzstd 1.6.0:** zstd-native decodes 6-8% faster
-(1.078x, 1.065x, 1.061x and 1.069x at levels 1, 3, 9 and 19; the same
-within 0.005x by the median), up from 3-4% in the 0.2.1 tables. By the
-best of the runs, every file is 1.008x or more (the lowest: mozilla at
-level 9, 1.027x or more by the median for every file there). By the
-median, one cell is below 1.00x: nci at level 19 (0.976x; bimodal, 1.039x
-by the best).
+**Decompression against libzstd 1.6.0:** zstd-native decodes 7-10% faster
+(1.101x, 1.079x, 1.079x and 1.073x at levels 1, 3, 9 and 19; the same
+within 0.01x by the median), up from 6-8% in the 0.3.0 tables. Every file
+is faster: 1.037x or more by the best of the runs (the lowest: mozilla at
+level 19), 1.041x or more by the median (reymont at level 1).
 
-**Against structured-zstd 0.5.0,** zstd-native decodes 3-6% faster
-(geomean; it was 1.00-1.04x against 0.4.4). It is slower in these cells,
-by the best of the runs:
-- level 1: sao 0.955x, mozilla 0.997x;
-- level 3: sao 0.960x, nci and x-ray 0.998x;
-- level 9: nci 0.947x (0.969x by the median).
+**Against structured-zstd 0.5.0,** zstd-native decodes 5-8% faster
+(geomean; it was 3-6% in the 0.3.0 tables). It is slower in two cells:
+- sao at level 3: 0.995x (0.991x by the median);
+- nci at level 9: 0.992x (0.980x by the median).
 
-By the median also sao at level 9 (0.997x) and the bimodal nci at level 19
-(0.962x, 1.011x by the best).
-
-**Against zstd-native 0.2.2,** interleaved with this run: compression has
-the same speed (geomean 0.997-1.002x by the median at levels 1-4, 9 and
-19). Decompression is 1.0-1.7% faster by the best, 0.9-1.6% by the median,
-most on osdb (up to 1.05x) and reymont (up to 1.07x). By the best no file
-is below 0.99x. By the median, one decompression cell is below that: the
-bimodal nci at level 19 (0.955x, 1.003x by the best).
+**Against zstd-native 0.3.0,** interleaved with this run: compression has
+the same speed (geomean 0.996-1.005x by the median at levels 1-4, 9 and
+19; no file below 0.985x). Decompression is 0.5-2.3% faster by the best,
+1.1-2.3% by the median, most on x-ray, sao and osdb at level 1 (1.05-1.06x).
+No file decodes slower than 0.995x.
 
 Level 19 compression speeds have one decimal (2.3-6.4 MiB/s), so
 single-file ratios there are ±2-4%.
 
 ## More levels and multithreading
 
-Measured against C libzstd 1.6.0 only, at main `28c25a5`.
+Measured against C libzstd 1.6.0 only, at `c6af365`.
 
 ### Levels 1-4
 
@@ -145,25 +141,25 @@ brackets the median (2 rounds, 4 for cells whose copies differed by over
 
 | File | L1 | L2 | L3 | L4 |
 |---|---:|---:|---:|---:|
-| dickens | 1.04x (1.04x) | 1.04x (1.04x) | 1.05x (1.05x) | 1.04x (1.04x) |
-| mozilla | 1.06x (1.06x) | 1.06x (1.06x) | 1.09x (1.09x) | 1.09x (1.09x) |
-| mr | 1.07x (1.07x) | 1.07x (1.07x) | 1.07x (1.07x) | 1.06x (1.07x) |
-| nci | 1.10x (1.10x) | 1.11x (1.11x) | 1.07x (1.07x) | 1.08x (1.07x) |
-| ooffice | 1.06x (1.06x) | 1.06x (1.06x) | 1.09x (1.09x) | 1.09x (1.11x) |
-| osdb | 1.05x (1.05x) | 1.07x (1.06x) | 1.07x (1.07x) | 1.07x (1.07x) |
-| reymont | 1.04x (1.04x) | 1.04x (1.04x) | 1.05x (1.05x) | 1.04x (1.04x) |
-| samba | 1.05x (1.05x) | 1.07x (1.07x) | 1.06x (1.07x) | 1.07x (1.07x) |
-| sao | 1.04x (1.04x) | 1.05x (1.05x) | 1.09x (1.09x) | 1.09x (1.09x) |
-| webster | 1.04x (1.04x) | 1.04x (1.04x) | 1.06x (1.06x) | 1.05x (1.05x) |
-| x-ray | 1.20x (1.17x) | 1.13x (1.11x) | 1.11x (1.12x) | 1.10x (1.10x) |
-| xml | 1.08x (1.08x) | 1.09x (1.09x) | 1.06x (1.06x) | 1.06x (1.06x) |
-| **geometric mean** | **1.07x (1.07x)** | **1.07x (1.07x)** | **1.07x (1.07x)** | **1.07x (1.07x)** |
+| dickens | 1.04x (1.04x) | 1.03x (1.03x) | 1.04x (1.04x) | 1.03x (1.04x) |
+| mozilla | 1.05x (1.05x) | 1.06x (1.06x) | 1.08x (1.08x) | 1.08x (1.08x) |
+| mr | 1.07x (1.07x) | 1.07x (1.06x) | 1.07x (1.07x) | 1.06x (1.06x) |
+| nci | 1.10x (1.09x) | 1.10x (1.10x) | 1.06x (1.07x) | 1.08x (1.06x) |
+| ooffice | 1.06x (1.06x) | 1.06x (1.06x) | 1.09x (1.09x) | 1.09x (1.09x) |
+| osdb | 1.04x (1.04x) | 1.05x (1.05x) | 1.05x (1.06x) | 1.06x (1.05x) |
+| reymont | 1.03x (1.03x) | 1.03x (1.03x) | 1.04x (1.04x) | 1.03x (1.04x) |
+| samba | 1.04x (1.04x) | 1.06x (1.07x) | 1.06x (1.05x) | 1.06x (1.06x) |
+| sao | 1.05x (1.05x) | 1.05x (1.04x) | 1.08x (1.09x) | 1.08x (1.09x) |
+| webster | 1.03x (1.03x) | 1.04x (1.04x) | 1.05x (1.05x) | 1.04x (1.04x) |
+| x-ray | 1.21x (1.21x) | 1.14x (1.14x) | 1.11x (1.11x) | 1.09x (1.09x) |
+| xml | 1.06x (1.07x) | 1.09x (1.09x) | 1.07x (1.06x) | 1.06x (1.06x) |
+| **geometric mean** | **1.06x (1.06x)** | **1.07x (1.06x)** | **1.07x (1.07x)** | **1.06x (1.06x)** |
 
-No file is below 1.03x; the slowest is dickens at L2 (1.037x by the best)
-and webster at L1 (1.035x by the median). zstd-native 0.2.2, interleaved,
-has the same speed (geomean 0.999-1.002x by the median at each level; the
-lowest file is x-ray at L1 and L2, 0.97-0.98x by the median and 0.99-1.00x
-by the best).
+The slowest file is dickens at L2 (1.029x by the best, 1.028x by the
+median), then webster and reymont at L1 (1.03x). zstd-native 0.3.0,
+interleaved, has the same speed (geomean 0.996-1.005x by the median at each
+level; the lowest file is mozilla at L2, 0.985x by the median and 0.995x by
+the best).
 
 ### Levels 5-15
 
@@ -173,30 +169,28 @@ zstd-native's speed divided by each implementation's:
 
 | | `zstd` crate | libzstd, gcc -O3 | CLI clang | CLI gcc `-march=native` |
 |---|---:|---:|---:|---:|
-| L5 | 1.21x | 1.19x | 1.12x | 1.09x |
-| L7 | 1.24x | 1.18x | 1.20x | 1.09x |
-| L9 | 1.21x | 1.20x | 1.22x | 1.13x |
-| L11 | 1.17x | 1.18x | 1.26x | 1.17x |
-| L12 | 1.17x | 1.16x | 1.21x | 1.14x |
-| L15 | 1.16x | 1.17x | 1.17x | 1.14x |
+| L5 | 1.20x | 1.16x | 1.17x | 1.12x |
+| L7 | 1.17x | 1.16x | 1.20x | 1.10x |
+| L9 | 1.22x | 1.20x | 1.27x | 1.14x |
+| L11 | 1.17x | 1.18x | 1.25x | 1.17x |
+| L12 | 1.17x | 1.17x | 1.21x | 1.14x |
+| L15 | 1.18x | 1.17x | 1.16x | 1.13x |
 
-No file is below 1.03x against any build (the slowest: dickens at L5
-against `-march=native`, 1.035x by the median). By the best of the runs,
-zstd-native is 1.15x faster than the `zstd` crate at L5 and 1.17-1.20x at
-L7-L15.
+No file is below 1.03x against any build (the slowest: dickens and webster
+at L5 against `-march=native`, 1.04x). By the best of the runs, zstd-native
+is 1.16x faster than the `zstd` crate at L5 and L7 and 1.16-1.20x at L9-L15.
 
 libzstd is bimodal on nci, xml and samba at levels 5-9: with the `zstd`
-crate's build, nci differs by 36% between copies of the binary at L5 and
-by 28% at L7. zstd-native's nci at L5 differs by 11%. Which mode a run
-lands in moves the medians by a few percent: most of the higher medians at
-L5 and L7 than in the 0.2.1 tables (1.16x) come from that, as the best of
-the runs hardly moved.
+crate's build, nci differs by 39% between copies of the binary at L5 and
+by 18% at L7. zstd-native's nci at L5 differs by 7%. Which mode a run
+lands in moves the medians by a few percent, so the medians at L5-L9 differ
+more from the previous tables than the best of the runs does.
 
 The C builds, from upstream's 1.6.0 sources with gcc 11.4 and clang 14:
 - **libzstd, gcc -O3:** `make libzstd.a` in `lib/`, linked into the same
   bench binary through zstd-sys's pkg-config path
   (`ZSTD_SYS_USE_PKG_CONFIG`), so it runs the same loop as the `zstd`
-  crate. It is within 5% of the `zstd` crate's build (geomeans by level).
+  crate. It is within 4% of the `zstd` crate's build (geomeans by level).
 - **CLI:** `make zstd` in `programs/` with `CC=clang`, or with
   `MOREFLAGS=-march=native` for gcc, run as `zstd -q -b<level>
   --single-thread -i2 <file>`. It reports its fastest round, which
@@ -217,22 +211,22 @@ the runs where it differs by more than 0.02x):
 
 | | One-shot | Streaming (128 KB writes) |
 |---|---|---|
-| L1, 4 workers | 1823 / 1602 (1.14x) | 1600 / 1456 (1.10x; median 1.06x) |
-| L1, 8 workers | 3522 / 3027 (1.16x) | 2402 / 1978 (1.21x; median 1.04x) |
-| L1, 16 workers | 6576 / 5267 (1.25x) | 2422 / 1959 (1.24x; median 1.20x) |
-| L3, 4 workers | 906 / 796 (1.14x) | 796 / 719 (1.11x) |
-| L3, 8 workers | 1619 / 1343 (1.21x) | 1268 / 1109 (1.14x; median 1.04x) |
-| L3, 16 workers | 2325 / 1812 (1.28x) | 1797 / 1080 (1.66x; median 1.29x) |
-| L9, 4 workers | 269 / 229 (1.17x) | 253 / 218 (1.16x) |
-| L9, 8 workers | 405 / 322 (1.26x) | 350 / 302 (1.16x) |
-| L9, 16 workers | 669 / 560 (1.19x) | 483 / 441 (1.10x) |
-| L19, 8 workers | 18.6 / 14.0 (1.33x) | 18.5 / 13.9 (1.33x) |
-| L19, 16 workers | 18.5 / 14.1 (1.32x) | 18.5 / 14.0 (1.32x) |
+| L1, 4 workers | 1818 / 1607 (1.13x) | 1556 / 1464 (1.06x) |
+| L1, 8 workers | 3525 / 3042 (1.16x) | 2277 / 1964 (1.16x; median 1.05x) |
+| L1, 16 workers | 6558 / 5293 (1.24x) | 2376 / 1938 (1.23x) |
+| L3, 4 workers | 905 / 799 (1.13x) | 809 / 728 (1.11x) |
+| L3, 8 workers | 1620 / 1360 (1.19x) | 1232 / 1115 (1.11x; median 1.02x) |
+| L3, 16 workers | 2321 / 1827 (1.27x) | 1653 / 1071 (1.54x; median 1.25x) |
+| L9, 4 workers | 270 / 224 (1.21x) | 253 / 215 (1.17x) |
+| L9, 8 workers | 407 / 318 (1.28x) | 349 / 300 (1.16x) |
+| L9, 16 workers | 665 / 550 (1.21x) | 476 / 428 (1.11x) |
+| L19, 8 workers | 18.4 / 14.0 (1.32x) | 18.1 / 13.9 (1.30x) |
+| L19, 16 workers | 18.3 / 14.0 (1.31x; median 1.33x) | 18.6 / 13.9 (1.34x; median 1.32x) |
 
-zstd-native's streaming at L1 and L3 varies from run to run (its copies up
-to 17% apart at 16 workers), as in the previous tables; the cells where it
-matters give both figures. No cell is below 1.00x, by the best or the
-median. The compressed sizes were equal in every cell.
+zstd-native's streaming at L3 varies from run to run (its copies up to 10%
+apart at 16 workers), and at L1 with 8 workers, as in the previous tables;
+the cells where it matters give both figures. No cell is below 1.02x, by the
+best or the median. The compressed sizes were equal in every cell.
 
 The fixes behind these are in
 [#52](https://github.com/zcsizmadia/zstd-native/pull/52), with the full
@@ -243,13 +237,12 @@ The fixes behind these are in
 
 ## Small frames, flushes, dictionaries, streaming
 
-Against C libzstd 1.6.0 (the `zstd` crate) at main `28c25a5`, with
+Against C libzstd 1.6.0 (the `zstd` crate) at `c6af365`, with
 structured-zstd 0.5.0 where it has the same API. Median of the runs: 3
 copies of the binary, 2 rounds (2 more for cells whose copies differed
 by over 5%, or whose best and median fell on different sides of 1.00x),
-all runs of one table on one core (the 4 KiB frames, flushes and
-dictionary compression at levels 1, 2 and 19 on CPU 8, the rest on CPU
-40) in random order, at least 1.5 s each (1 s for decompression).
+all runs of one table on one core in random order, at least 1.5 s each
+(1 s for decompression).
 zstd-native / libzstd; above 1.00x, zstd-native is faster. The
 compressed sizes were equal in every cell.
 
@@ -261,23 +254,23 @@ a reused context
 
 | File | L1 vs libzstd | L1 vs structured | L3 vs libzstd | L3 vs structured | L19 vs libzstd | L19 vs structured |
 |---|---:|---:|---:|---:|---:|---:|
-| dickens | 1.08x | 1.22x | 1.10x | 1.28x | 1.16x | 1.13x |
-| mozilla | 1.06x | 0.90x | 1.10x | 0.93x | 1.46x | 0.84x |
-| mr | 1.07x | 1.19x | 1.11x | 1.26x | 1.20x | 1.04x |
-| nci | 1.08x | 1.29x | 1.09x | 1.36x | 1.63x | 1.07x |
-| ooffice | 1.04x | 1.16x | 1.07x | 1.26x | 1.14x | 1.08x |
-| osdb | 1.04x | 1.14x | 1.08x | 1.27x | 1.13x | 1.02x |
-| reymont | 1.10x | 1.23x | 1.10x | 1.28x | 1.20x | 1.13x |
-| samba | 1.07x | 1.17x | 1.09x | 1.25x | 1.46x | 1.08x |
-| sao | 1.01x | 1.14x | 1.08x | 1.26x | 1.04x | 1.02x |
-| webster | 1.07x | 1.22x | 1.08x | 1.28x | 1.31x | 1.15x |
-| x-ray | 1.06x | 1.29x | 1.09x | 1.38x | 1.10x | 1.02x |
-| xml | 1.07x | 1.25x | 1.09x | 1.31x | 1.67x | 1.10x |
-| **geometric mean** | **1.06x** | **1.18x** | **1.09x** | **1.26x** | **1.28x** | **1.05x** |
+| dickens | 1.08x | 1.21x | 1.09x | 1.26x | 1.14x | 1.14x |
+| mozilla | 1.07x | 0.90x | 1.10x | 0.92x | 1.47x | 0.84x |
+| mr | 1.06x | 1.18x | 1.11x | 1.25x | 1.19x | 1.04x |
+| nci | 1.09x | 1.29x | 1.10x | 1.36x | 1.63x | 1.07x |
+| ooffice | 1.03x | 1.15x | 1.07x | 1.23x | 1.13x | 1.09x |
+| osdb | 1.03x | 1.14x | 1.07x | 1.25x | 1.12x | 1.03x |
+| reymont | 1.11x | 1.22x | 1.09x | 1.24x | 1.19x | 1.14x |
+| samba | 1.08x | 1.17x | 1.09x | 1.22x | 1.46x | 1.08x |
+| sao | 1.02x | 1.15x | 1.08x | 1.23x | 1.03x | 1.03x |
+| webster | 1.07x | 1.21x | 1.10x | 1.26x | 1.30x | 1.15x |
+| x-ray | 1.06x | 1.28x | 1.11x | 1.35x | 1.08x | 1.02x |
+| xml | 1.07x | 1.23x | 1.09x | 1.30x | 1.67x | 1.10x |
+| **geometric mean** | **1.06x** | **1.17x** | **1.09x** | **1.23x** | **1.27x** | **1.06x** |
 
-No cell is below 1.00x against libzstd (the lowest: sao at L1, 1.01x).
+No cell is below 1.00x against libzstd (the lowest: sao at L1, 1.02x).
 Against structured-zstd 0.5.0, mozilla is below at every level (0.90x,
-0.93x, 0.84x; its output differs).
+0.92x, 0.84x; its output differs).
 
 ### Streaming compression with flushes
 
@@ -287,22 +280,22 @@ whole file, with a flush after every 1, 4, 16 or 64 KiB, default window
 
 | File, flush every | L1 | L2 | L3 | L4 |
 |---|---:|---:|---:|---:|
-| dickens, 1 KiB | 1.10x | 1.08x | 1.00x | 1.01x |
-| dickens, 4 KiB | 1.02x | 1.07x | 1.04x | 1.06x |
-| dickens, 16 KiB | 1.02x | 1.04x | 1.02x | 1.03x |
-| dickens, 64 KiB | 1.02x | 1.04x | 1.02x | 1.03x |
-| samba, 1 KiB | 1.20x | 1.13x | 1.08x | 1.11x |
-| samba, 4 KiB | 1.05x | 1.05x | 1.04x | 1.08x |
-| samba, 16 KiB | 1.04x | 1.05x | 1.04x | 1.09x |
+| dickens, 1 KiB | 1.11x | 1.08x | 1.01x | 1.01x |
+| dickens, 4 KiB | 1.03x | 1.06x | 1.04x | 1.06x |
+| dickens, 16 KiB | 1.03x | 1.04x | 1.02x | 1.03x |
+| dickens, 64 KiB | 1.02x | 1.04x | 1.01x | 1.03x |
+| samba, 1 KiB | 1.21x | 1.13x | 1.09x | 1.11x |
+| samba, 4 KiB | 1.05x | 1.05x | 1.05x | 1.09x |
+| samba, 16 KiB | 1.05x | 1.05x | 1.06x | 1.10x |
 | samba, 64 KiB | 1.03x | 1.04x | 1.04x | 1.09x |
 | xml, 1 KiB | 1.30x | 1.24x | 1.21x | 1.20x |
-| xml, 4 KiB | 1.06x | 1.08x | 1.09x | 1.07x |
-| xml, 16 KiB | 1.06x | 1.08x | 1.09x | 1.08x |
-| xml, 64 KiB | 1.05x | 1.08x | 1.08x | 1.07x |
+| xml, 4 KiB | 1.06x | 1.08x | 1.08x | 1.07x |
+| xml, 16 KiB | 1.07x | 1.09x | 1.09x | 1.08x |
+| xml, 64 KiB | 1.06x | 1.08x | 1.08x | 1.06x |
 | **geometric mean** | **1.08x** | **1.08x** | **1.06x** | **1.08x** |
 
 No cell is below 1.00x (the lowest: dickens at L3 with a flush every 1 KiB,
-1.004x).
+1.008x).
 
 ### Dictionaries
 
@@ -314,37 +307,32 @@ with a prepared 16 KiB dictionary (`EncoderDictionary` /
 
 | Dictionary, file, frame size | L1 | L2 | L3 | L4 | L19 |
 |---|---:|---:|---:|---:|---:|
-| raw, dickens, 1 KiB | 1.16x | 1.06x | 1.08x | 1.09x | 1.12x |
-| raw, dickens, 4 KiB | 1.04x | 1.05x | 1.07x | 1.10x | 1.11x |
-| raw, dickens, 16 KiB | 1.09x | 1.13x | 1.06x | 1.04x | 1.20x |
-| raw, samba, 1 KiB | 1.17x | 1.09x | 1.08x | 1.10x | 1.26x |
-| raw, samba, 4 KiB | 1.03x | 1.02x | 1.06x | 1.06x | 1.34x |
-| raw, samba, 16 KiB | 1.12x | 1.11x | 1.02x | 1.02x | 1.45x |
-| raw, xml, 1 KiB | 1.21x | 1.13x | 1.11x | 1.11x | 1.49x |
-| raw, xml, 4 KiB | 1.02x | 1.02x | 1.00x | 1.03x | 1.68x |
-| raw, xml, 16 KiB | 1.16x | 1.02x | 0.998x | 0.99x | 1.70x |
-| trained, dickens, 1 KiB | 1.02x | 1.02x | 1.04x | 1.04x | 1.13x |
-| trained, dickens, 4 KiB | 1.04x | 1.05x | 1.07x | 1.08x | 1.12x |
-| trained, dickens, 16 KiB | 1.10x | 1.12x | 1.04x | 1.03x | 1.20x |
-| trained, samba, 1 KiB | 1.02x | 1.01x | 1.02x | 1.04x | 1.32x |
-| trained, samba, 4 KiB | 1.04x | 1.03x | 1.02x | 1.05x | 1.36x |
-| trained, samba, 16 KiB | 1.10x | 1.13x | 1.02x | 1.01x | 1.47x |
-| trained, xml, 1 KiB | 1.04x | 1.02x | 1.03x | 1.03x | 1.61x |
-| trained, xml, 4 KiB | 1.03x | 1.03x | 0.92x | 0.94x | 1.62x |
-| trained, xml, 16 KiB | 1.16x | 1.06x | 1.01x | 1.01x | 1.73x |
-| **raw, geomean** | **1.11x** | **1.07x** | **1.05x** | **1.06x** | **1.36x** |
-| **trained, geomean** | **1.06x** | **1.05x** | **1.02x** | **1.03x** | **1.38x** |
+| raw, dickens, 1 KiB | 1.18x | 1.07x | 1.10x | 1.11x | 1.11x |
+| raw, dickens, 4 KiB | 1.03x | 1.05x | 1.08x | 1.11x | 1.11x |
+| raw, dickens, 16 KiB | 1.12x | 1.17x | 1.07x | 1.04x | 1.20x |
+| raw, samba, 1 KiB | 1.20x | 1.09x | 1.11x | 1.11x | 1.25x |
+| raw, samba, 4 KiB | 1.03x | 1.04x | 1.05x | 1.08x | 1.34x |
+| raw, samba, 16 KiB | 1.13x | 1.14x | 1.03x | 1.02x | 1.44x |
+| raw, xml, 1 KiB | 1.22x | 1.15x | 1.14x | 1.14x | 1.48x |
+| raw, xml, 4 KiB | 1.01x | 1.02x | 1.01x | 1.04x | 1.68x |
+| raw, xml, 16 KiB | 1.20x | 1.10x | 1.00x | 1.00x | 1.70x |
+| trained, dickens, 1 KiB | 1.03x | 1.03x | 1.05x | 1.06x | 1.13x |
+| trained, dickens, 4 KiB | 1.03x | 1.04x | 1.09x | 1.09x | 1.12x |
+| trained, dickens, 16 KiB | 1.12x | 1.14x | 1.06x | 1.03x | 1.20x |
+| trained, samba, 1 KiB | 1.05x | 1.03x | 1.04x | 1.06x | 1.32x |
+| trained, samba, 4 KiB | 1.04x | 1.04x | 1.05x | 1.07x | 1.36x |
+| trained, samba, 16 KiB | 1.12x | 1.16x | 1.04x | 1.03x | 1.47x |
+| trained, xml, 1 KiB | 1.05x | 1.04x | 1.04x | 1.07x | 1.60x |
+| trained, xml, 4 KiB | 1.03x | 1.04x | 1.02x | 1.04x | 1.63x |
+| trained, xml, 16 KiB | 1.19x | 1.14x | 1.02x | 1.02x | 1.72x |
+| **raw, geomean** | **1.12x** | **1.09x** | **1.07x** | **1.07x** | **1.35x** |
+| **trained, geomean** | **1.07x** | **1.07x** | **1.05x** | **1.05x** | **1.38x** |
 
-Three cells are below 1.00x:
-- **Trained xml in 4 KiB frames at L3 and L4** (0.92x and 0.94x; 1.02x and
-  1.03x in the 0.2.1 tables). The code isn't slower: the time goes to one
-  `memmove` per frame, of the dictionary's entropy tables, whose speed
-  depends on where the heap puts the buffers. With another heap layout
-  (`GLIBC_TUNABLES=glibc.malloc.mmap_threshold=65536`) the same binary ran
-  at 441 and 442 MiB/s, instead of 398 and 406. 0.2.2 has the same copy and
-  was fast in this cell. Fixed after 0.3.0 (see the CHANGELOG): the tables
-  aren't copied anymore.
-- **Raw xml in 16 KiB frames at L4** (0.99x; 0.998x at L3 by the median).
+No cell is below 1.00x (the lowest: raw xml in 16 KiB frames, 1.003x at L3
+and 1.005x at L4). Trained xml in 4 KiB frames at L3 and L4 was 0.92x and
+0.94x in the 0.3.0 tables, and is 1.02x and 1.04x here: the dictionary's
+entropy tables aren't copied for every frame anymore (since 0.4.0, see the
+[changelog](CHANGELOG.md)).
 
 ### Streaming decompression
 
@@ -354,23 +342,20 @@ The libzstd-made frame of each file, decoded through the streaming APIs
 
 | Mode | L3 frames | L19 frames |
 |---|---:|---:|
-| One-shot, for reference | 1.06x (0.97-1.13) | 1.06x (0.97-1.11) |
-| Push (`StreamDecoder` / `ZSTD_decompressStream`), whole output | 1.06x (0.97-1.13) | 1.07x (0.99-1.12) |
-| Push, 1 MiB output buffer | 1.07x (1.04-1.15) | 1.06x (1.01-1.11) |
-| Push, 128 KiB output buffer | 1.07x (1.03-1.14) | 1.06x (1.01-1.11) |
-| `io::Read` from a 128 KiB `BufReader`, 1 MiB reads | 1.06x (1.03-1.13) | 1.06x (1.03-1.11) |
-| `io::Read`, 128 KiB reads | 1.06x (1.04-1.13) | 1.06x (1.04-1.10) |
-| `read_to_end`, input in memory | 1.24x (1.10-2.44) | 2.20x (1.20-5.04) |
-| `read_to_end`, through a 128 KiB `BufReader` | 1.24x (1.11-2.41) | 2.17x (1.21-5.03) |
+| One-shot, for reference | 1.09x (1.05-1.16) | 1.08x (1.05-1.12) |
+| Push (`StreamDecoder` / `ZSTD_decompressStream`), whole output | 1.08x (1.05-1.16) | 1.08x (1.06-1.12) |
+| Push, 1 MiB output buffer | 1.08x (1.04-1.17) | 1.07x (1.01-1.11) |
+| Push, 128 KiB output buffer | 1.08x (1.04-1.17) | 1.07x (1.02-1.11) |
+| `io::Read` from a 128 KiB `BufReader`, 1 MiB reads | 1.08x (1.04-1.17) | 1.07x (1.04-1.11) |
+| `io::Read`, 128 KiB reads | 1.08x (1.04-1.16) | 1.07x (1.04-1.11) |
+| `read_to_end`, input in memory | 1.26x (1.11-2.47) | 2.25x (1.22-5.18) |
+| `read_to_end`, through a 128 KiB `BufReader` | 1.25x (1.10-2.45) | 2.22x (1.23-5.13) |
 
-Push into the whole output runs at one-shot speed (1348 against 1349
+Push into the whole output runs at one-shot speed (1378 against 1379
 MiB/s geomean at L3), and `read_to_end` decodes straight into the `Vec`
-([#73](https://github.com/zcsizmadia/zstd-native/pull/73)), up to 5.04x
-the `zstd` crate's speed. Below 1.00x are only bimodal cells, one-shot or
-pushed into the whole output. By the median: webster at L3 (0.970x and
-0.975x; 1.04x by the best) and nci at L19 (0.973x and 0.990x; 1.04x by the
-best). By the best: one-shot mozilla at L19 (0.997x; 1.046x by the
-median).
+([#73](https://github.com/zcsizmadia/zstd-native/pull/73)), up to 5.18x
+the `zstd` crate's speed. No cell is below 1.00x, by the best or the median
+(the lowest: nci at L19 pushed into a 1 MiB buffer, 1.014x).
 
 ### Dictionary decompression
 
@@ -382,87 +367,85 @@ libzstd (speed ratio):
 
 | Mode | L1 | L3 | L19 |
 |---|---:|---:|---:|
-| `warm`: one dictionary, installed once | 3011 / 4028 (1.34x) | 2567 / 3653 (1.42x) | 2344 / 2896 (1.24x) |
-| `reinstall`: the same dictionary installed before each frame | 3021 / 4051 (1.34x) | 2582 / 3628 (1.41x) | 2340 / 2915 (1.25x) |
-| `switch`: one decompressor, the next of 2048 prepared (cold) dictionaries each frame | 6867 / 20313 (2.96x) | 6268 / 20656 (3.30x) | 5270 / 18858 (3.58x) |
-| `fresh`: a cold decompressor with its own cold dictionary each frame, both sides | 18965 / 25479 (1.34x) | 18203 / 25612 (1.41x) | 17533 / 24049 (1.37x) |
-| `ctx`: as `fresh`, but libzstd reuses one warm `DCtx` | 18977 / 20304 (1.07x) | 18327 / 20713 (1.13x) | 17660 / 18654 (1.06x) |
-| `create`: parse a cold copy of the dictionary bytes, install, decode, free (the next one may land at the same address, warm for both) | 13074 / 22805 (1.74x) | 12394 / 22356 (1.80x) | 12257 / 21466 (1.75x) |
-| `create-keep`: as `create`, the previous dictionary freed after the next is parsed (every one cold) | 15289 / 24678 (1.61x) | 14442 / 24003 (1.66x) | 13857 / 22985 (1.66x) |
-| `parse`: only the parse of `create` | 9323 / 18610 (2.00x) | 9305 / 18526 (1.99x) | 9332 / 18736 (2.01x) |
-| `parse-warm`: `parse` from one in-cache copy of the bytes | 6699 / 7841 (1.17x) | 6789 / 7915 (1.17x) | 6812 / 7786 (1.14x) |
+| `warm`: one dictionary, installed once | 3033 / 4041 (1.33x) | 2568 / 3641 (1.42x) | 2346 / 2890 (1.23x) |
+| `reinstall`: the same dictionary installed before each frame | 3040 / 4031 (1.33x) | 2567 / 3635 (1.42x) | 2357 / 2898 (1.23x) |
+| `switch`: one decompressor, the next of 2048 prepared (cold) dictionaries each frame | 6943 / 21188 (3.05x) | 6323 / 21599 (3.42x) | 5313 / 19658 (3.70x) |
+| `fresh`: a cold decompressor with its own cold dictionary each frame, both sides | 19833 / 26575 (1.34x) | 19280 / 26791 (1.39x) | 18555 / 24719 (1.33x) |
+| `ctx`: as `fresh`, but libzstd reuses one warm `DCtx` | 19813 / 20961 (1.06x) | 19243 / 21591 (1.12x) | 18755 / 19796 (1.06x) |
+| `create`: parse a cold copy of the dictionary bytes, install, decode, free (the next one may land at the same address, warm for both) | 13150 / 22987 (1.75x) | 12438 / 22808 (1.83x) | 12234 / 22019 (1.80x) |
+| `create-keep`: as `create`, the previous dictionary freed after the next is parsed (every one cold) | 15329 / 24560 (1.60x) | 14523 / 24320 (1.67x) | 13809 / 23637 (1.71x) |
+| `parse`: only the parse of `create` | 9388 / 18711 (1.99x) | 9319 / 18781 (2.02x) | 9325 / 19052 (2.04x) |
+| `parse-warm`: `parse` from one in-cache copy of the bytes | 6745 / 7825 (1.16x) | 6907 / 7884 (1.14x) | 6699 / 7865 (1.17x) |
 
-No mode is below 1.00x, by the best or the median. In the 0.2.1 tables,
-`warm` and `reinstall` were 0.93-1.01x, `switch` 1.28-1.37x and the parsing
-modes 0.93-1.02x. The changes since then are in the
-[changelog](CHANGELOG.md), under 0.2.2 and 0.3.0
-([#111](https://github.com/zcsizmadia/zstd-native/issues/111)). The asm
-loops among them run on AMD only, until they're measured on Intel.
+No mode is below 1.05x, by the best or the median. The ratios are within
+4% of the 0.3.0 tables'. The asm loops behind them
+([#111](https://github.com/zcsizmadia/zstd-native/issues/111)) run on AMD
+only, until they're measured on Intel.
 
 The whole Silesia corpus catenated, first 4 MiB in 4 KiB frames, each
 compressed with a 110 KiB dictionary trained on them, all decoded by one
 decompressor holding the dictionary (`ZSTD_BENCH_DICT=4096 profile_decode
--- cat <level> <native|c> 2`, `ZSTD_BENCH_CAT_MB=4`): 892 against 636 MiB/s
-at L1 (1.40x), 974 against 662 at L3 (1.47x), 929 against 652 at L19
-(1.43x).
+-- cat <level> <native|c> 2`, `ZSTD_BENCH_CAT_MB=4`): 920 against 638 MiB/s
+at L1 (1.44x), 971 against 662 at L3 (1.47x), 926 against 652 at L19
+(1.42x).
 
 ## Per file
 
-Best of the runs. The zstd-native 0.2.2 column in decompression is a
-build of `a348e41`, run interleaved with the others.
+Best of the runs. The zstd-native 0.3.0 column in decompression is a
+build of `914d33c`, run interleaved with the others.
 
 ### Compression, level 1
 
 | File | zstd-native | libzstd | structured-zstd | vs libzstd | vs structured-zstd | Ratio (native = libzstd) | Ratio (structured-zstd) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| dickens | 315.9 | 304.0 | 293.9 | 1.04x | 1.07x | 2.392 | 2.392 |
-| mozilla | 458.1 | 432.1 | 413.8 | 1.06x | 1.11x | 2.565 | 2.554 |
-| mr | 426.9 | 398.0 | 403.2 | 1.07x | 1.06x | 2.615 | 2.615 |
-| nci | 943.2 | 854.8 | 806.4 | 1.10x | 1.17x | 11.779 | 11.779 |
-| ooffice | 393.6 | 371.7 | 378.2 | 1.06x | 1.04x | 1.712 | 1.712 |
-| osdb | 460.2 | 439.3 | 439.1 | 1.05x | 1.05x | 2.704 | 2.704 |
-| reymont | 316.3 | 303.5 | 287.1 | 1.04x | 1.10x | 3.084 | 3.084 |
-| samba | 534.8 | 511.8 | 498.4 | 1.05x | 1.07x | 3.937 | 3.916 |
-| sao | 377.9 | 362.7 | 375.4 | 1.04x | 1.01x | 1.160 | 1.160 |
-| webster | 358.9 | 345.9 | 332.0 | 1.04x | 1.08x | 3.035 | 3.035 |
-| x-ray | 852.8 | 707.8 | 722.9 | 1.20x | 1.18x | 1.251 | 1.251 |
-| xml | 764.5 | 711.1 | 675.6 | 1.08x | 1.13x | 7.710 | 7.688 |
-| **geometric mean** | | | | **1.07x** | **1.09x** | | |
+| dickens | 314.5 | 303.8 | 291.6 | 1.04x | 1.08x | 2.392 | 2.392 |
+| mozilla | 452.6 | 431.9 | 410.5 | 1.05x | 1.10x | 2.565 | 2.554 |
+| mr | 425.8 | 397.4 | 401.5 | 1.07x | 1.06x | 2.615 | 2.615 |
+| nci | 940.6 | 858.2 | 798.6 | 1.10x | 1.18x | 11.779 | 11.779 |
+| ooffice | 392.0 | 370.2 | 375.9 | 1.06x | 1.04x | 1.712 | 1.712 |
+| osdb | 458.6 | 439.7 | 435.9 | 1.04x | 1.05x | 2.704 | 2.704 |
+| reymont | 314.6 | 304.9 | 285.6 | 1.03x | 1.10x | 3.084 | 3.084 |
+| samba | 532.7 | 512.7 | 494.8 | 1.04x | 1.08x | 3.937 | 3.916 |
+| sao | 376.3 | 358.5 | 373.9 | 1.05x | 1.01x | 1.160 | 1.160 |
+| webster | 355.1 | 344.9 | 328.0 | 1.03x | 1.08x | 3.035 | 3.035 |
+| x-ray | 852.3 | 702.0 | 722.4 | 1.21x | 1.18x | 1.251 | 1.251 |
+| xml | 761.7 | 716.5 | 674.1 | 1.06x | 1.13x | 7.710 | 7.688 |
+| **geometric mean** | | | | **1.06x** | **1.09x** | | |
 
 ### Compression, level 3
 
 | File | zstd-native | libzstd | structured-zstd | vs libzstd | vs structured-zstd | Ratio (native = libzstd) | Ratio (structured-zstd) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| dickens | 164.5 | 157.3 | 158.8 | 1.05x | 1.04x | 2.782 | 2.785 |
-| mozilla | 250.5 | 230.8 | 233.6 | 1.09x | 1.07x | 2.810 | 2.808 |
-| mr | 201.3 | 187.6 | 195.5 | 1.07x | 1.03x | 2.811 | 2.784 |
-| nci | 707.2 | 658.9 | 612.3 | 1.07x | 1.16x | 11.840 | 11.844 |
-| ooffice | 179.9 | 164.8 | 170.4 | 1.09x | 1.06x | 1.968 | 1.968 |
-| osdb | 245.1 | 229.6 | 242.4 | 1.07x | 1.01x | 2.880 | 2.881 |
-| reymont | 212.8 | 203.4 | 205.5 | 1.05x | 1.04x | 3.420 | 3.420 |
-| samba | 335.8 | 316.7 | 326.5 | 1.06x | 1.03x | 4.360 | 4.359 |
-| sao | 139.4 | 127.9 | 138.8 | 1.09x | 1.00x | 1.312 | 1.311 |
-| webster | 201.1 | 190.6 | 194.9 | 1.06x | 1.03x | 3.427 | 3.430 |
-| x-ray | 135.0 | 121.5 | 136.0 | 1.11x | 0.99x | 1.393 | 1.357 |
-| xml | 533.7 | 501.2 | 483.6 | 1.06x | 1.10x | 8.414 | 8.407 |
+| dickens | 164.9 | 159.2 | 157.7 | 1.04x | 1.05x | 2.782 | 2.785 |
+| mozilla | 251.6 | 232.0 | 232.0 | 1.08x | 1.08x | 2.810 | 2.808 |
+| mr | 201.3 | 188.3 | 193.2 | 1.07x | 1.04x | 2.811 | 2.784 |
+| nci | 706.1 | 664.1 | 608.4 | 1.06x | 1.16x | 11.840 | 11.844 |
+| ooffice | 180.2 | 165.1 | 171.3 | 1.09x | 1.05x | 1.968 | 1.968 |
+| osdb | 244.9 | 232.5 | 241.1 | 1.05x | 1.02x | 2.880 | 2.881 |
+| reymont | 214.6 | 206.3 | 203.7 | 1.04x | 1.05x | 3.420 | 3.420 |
+| samba | 336.2 | 318.0 | 324.7 | 1.06x | 1.04x | 4.360 | 4.359 |
+| sao | 139.8 | 128.9 | 138.7 | 1.08x | 1.01x | 1.312 | 1.311 |
+| webster | 200.9 | 192.0 | 193.1 | 1.05x | 1.04x | 3.427 | 3.430 |
+| x-ray | 135.9 | 122.6 | 135.2 | 1.11x | 1.01x | 1.393 | 1.357 |
+| xml | 539.2 | 506.0 | 480.7 | 1.07x | 1.12x | 8.414 | 8.407 |
 | **geometric mean** | | | | **1.07x** | **1.05x** | | |
 
 ### Compression, level 9
 
 | File | zstd-native | libzstd | structured-zstd | vs libzstd | vs structured-zstd | Ratio (native = libzstd) | Ratio (structured-zstd) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| dickens | 48.9 | 42.7 | 42.6 | 1.15x | 1.15x | 3.105 | 3.088 |
-| mozilla | 77.4 | 65.6 | 69.1 | 1.18x | 1.12x | 3.073 | 3.054 |
-| mr | 60.6 | 53.0 | 54.1 | 1.14x | 1.12x | 3.006 | 2.987 |
-| nci | 135.3 | 108.6 | 119.7 | 1.25x | 1.13x | 14.935 | 14.970 |
-| ooffice | 63.6 | 52.8 | 57.6 | 1.21x | 1.10x | 2.155 | 2.139 |
-| osdb | 76.0 | 65.1 | 68.2 | 1.17x | 1.11x | 3.017 | 3.011 |
-| reymont | 56.7 | 49.7 | 49.1 | 1.14x | 1.16x | 3.967 | 3.952 |
-| samba | 96.9 | 81.1 | 86.3 | 1.20x | 1.12x | 4.967 | 4.931 |
-| sao | 62.7 | 48.6 | 56.0 | 1.29x | 1.12x | 1.390 | 1.393 |
-| webster | 60.4 | 52.3 | 53.6 | 1.16x | 1.13x | 4.041 | 4.014 |
-| x-ray | 60.6 | 47.8 | 56.2 | 1.27x | 1.08x | 1.581 | 1.559 |
-| xml | 125.7 | 103.1 | 114.8 | 1.22x | 1.10x | 10.340 | 10.342 |
+| dickens | 49.2 | 42.5 | 42.7 | 1.16x | 1.15x | 3.105 | 3.088 |
+| mozilla | 77.7 | 64.8 | 69.6 | 1.20x | 1.12x | 3.073 | 3.054 |
+| mr | 60.8 | 52.8 | 54.3 | 1.15x | 1.12x | 3.006 | 2.987 |
+| nci | 135.4 | 112.1 | 119.2 | 1.21x | 1.14x | 14.935 | 14.970 |
+| ooffice | 63.7 | 52.3 | 58.2 | 1.22x | 1.09x | 2.155 | 2.139 |
+| osdb | 76.5 | 63.4 | 69.0 | 1.21x | 1.11x | 3.017 | 3.011 |
+| reymont | 56.8 | 49.4 | 49.2 | 1.15x | 1.15x | 3.967 | 3.952 |
+| samba | 97.2 | 80.6 | 86.8 | 1.21x | 1.12x | 4.967 | 4.931 |
+| sao | 62.7 | 48.8 | 56.6 | 1.29x | 1.11x | 1.390 | 1.393 |
+| webster | 60.6 | 52.1 | 54.0 | 1.16x | 1.12x | 4.041 | 4.014 |
+| x-ray | 60.5 | 47.7 | 56.8 | 1.27x | 1.07x | 1.581 | 1.559 |
+| xml | 127.1 | 107.1 | 115.5 | 1.19x | 1.10x | 10.340 | 10.342 |
 | **geometric mean** | | | | **1.20x** | **1.12x** | | |
 
 ### Compression, level 19
@@ -470,90 +453,90 @@ build of `a348e41`, run interleaved with the others.
 | File | zstd-native | libzstd | structured-zstd | vs libzstd | vs structured-zstd | Ratio (native = libzstd) | Ratio (structured-zstd) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | dickens | 3.2 | 2.6 | 2.8 | 1.24x | 1.14x | 3.576 | 3.576 |
-| mozilla | 5.2 | 3.6 | 4.6 | 1.43x | 1.12x | 3.400 | 3.392 |
+| mozilla | 5.2 | 3.7 | 4.6 | 1.42x | 1.11x | 3.400 | 3.392 |
 | mr | 5.3 | 4.2 | 4.7 | 1.27x | 1.12x | 3.209 | 3.209 |
-| nci | 3.8 | 2.3 | 3.6 | 1.65x | 1.05x | 20.152 | 20.134 |
-| ooffice | 6.3 | 4.6 | 5.2 | 1.37x | 1.20x | 2.371 | 2.371 |
-| osdb | 4.9 | 3.3 | 4.1 | 1.46x | 1.18x | 3.253 | 3.253 |
-| reymont | 3.4 | 2.6 | 3.0 | 1.28x | 1.12x | 4.915 | 4.915 |
+| nci | 3.8 | 2.3 | 3.6 | 1.66x | 1.05x | 20.152 | 20.134 |
+| ooffice | 6.3 | 4.7 | 5.3 | 1.35x | 1.19x | 2.371 | 2.371 |
+| osdb | 4.9 | 3.3 | 4.2 | 1.47x | 1.17x | 3.253 | 3.253 |
+| reymont | 3.4 | 2.7 | 3.0 | 1.26x | 1.11x | 4.915 | 4.915 |
 | samba | 5.3 | 3.6 | 4.9 | 1.45x | 1.08x | 5.543 | 5.533 |
-| sao | 6.2 | 4.7 | 5.2 | 1.31x | 1.19x | 1.450 | 1.450 |
-| webster | 3.2 | 2.4 | 2.8 | 1.33x | 1.13x | 4.777 | 4.775 |
-| x-ray | 6.4 | 4.3 | 5.1 | 1.47x | 1.25x | 1.652 | 1.652 |
-| xml | 5.6 | 3.3 | 5.1 | 1.70x | 1.09x | 11.801 | 11.803 |
-| **geometric mean** | | | | **1.41x** | **1.14x** | | |
+| sao | 6.2 | 4.7 | 5.2 | 1.32x | 1.19x | 1.450 | 1.450 |
+| webster | 3.2 | 2.4 | 2.9 | 1.31x | 1.12x | 4.777 | 4.775 |
+| x-ray | 6.4 | 4.3 | 5.1 | 1.46x | 1.24x | 1.652 | 1.652 |
+| xml | 5.6 | 3.3 | 5.1 | 1.71x | 1.09x | 11.801 | 11.803 |
+| **geometric mean** | | | | **1.40x** | **1.13x** | | |
 
 ### Decompression, level 1
 
-| File | zstd-native | libzstd 1.6.0 | zstd-native 0.2.2 | structured-zstd | vs libzstd 1.6.0 | vs zstd-native 0.2.2 | vs structured-zstd |
+| File | zstd-native | libzstd 1.6.0 | zstd-native 0.3.0 | structured-zstd | vs libzstd 1.6.0 | vs zstd-native 0.3.0 | vs structured-zstd |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| dickens | 1395 | 1337 | 1395 | 1219 | 1.043x | 1.000x | 1.14x |
-| mozilla | 1234 | 1168 | 1238 | 1238 | 1.057x | 0.997x | 0.997x |
-| mr | 1506 | 1417 | 1511 | 1371 | 1.063x | 0.997x | 1.10x |
-| nci | 2498 | 2366 | 2436 | 2452 | 1.056x | 1.025x | 1.02x |
-| ooffice | 1061 | 1002 | 1057 | 1056 | 1.059x | 1.004x | 1.00x |
-| osdb | 1658 | 1490 | 1580 | 1557 | 1.113x | 1.049x | 1.06x |
-| reymont | 1453 | 1400 | 1451 | 1351 | 1.038x | 1.001x | 1.08x |
-| samba | 1997 | 1851 | 1931 | 1878 | 1.079x | 1.034x | 1.06x |
-| sao | 1092 | 1001 | 1094 | 1144 | 1.091x | 0.998x | 0.95x |
-| webster | 1536 | 1410 | 1477 | 1345 | 1.089x | 1.040x | 1.14x |
-| x-ray | 1250 | 1056 | 1251 | 1188 | 1.184x | 0.999x | 1.05x |
-| xml | 2458 | 2295 | 2352 | 2326 | 1.071x | 1.045x | 1.06x |
-| **geometric mean** | | | | | **1.078x** | **1.016x** | **1.05x** |
+| dickens | 1400 | 1339 | 1398 | 1218 | 1.046x | 1.001x | 1.15x |
+| mozilla | 1265 | 1176 | 1239 | 1245 | 1.076x | 1.021x | 1.02x |
+| mr | 1508 | 1421 | 1506 | 1371 | 1.061x | 1.001x | 1.10x |
+| nci | 2499 | 2364 | 2500 | 2453 | 1.057x | 1.000x | 1.02x |
+| ooffice | 1101 | 1004 | 1061 | 1058 | 1.097x | 1.038x | 1.04x |
+| osdb | 1737 | 1493 | 1661 | 1561 | 1.163x | 1.046x | 1.11x |
+| reymont | 1457 | 1403 | 1455 | 1352 | 1.038x | 1.001x | 1.08x |
+| samba | 2016 | 1860 | 1989 | 1870 | 1.084x | 1.014x | 1.08x |
+| sao | 1151 | 1005 | 1094 | 1143 | 1.145x | 1.052x | 1.01x |
+| webster | 1542 | 1411 | 1538 | 1353 | 1.093x | 1.003x | 1.14x |
+| x-ray | 1328 | 1059 | 1256 | 1190 | 1.254x | 1.057x | 1.12x |
+| xml | 2565 | 2303 | 2468 | 2338 | 1.114x | 1.039x | 1.10x |
+| **geometric mean** | | | | | **1.101x** | **1.023x** | **1.08x** |
 
 ### Decompression, level 3
 
-| File | zstd-native | libzstd 1.6.0 | zstd-native 0.2.2 | structured-zstd | vs libzstd 1.6.0 | vs zstd-native 0.2.2 | vs structured-zstd |
+| File | zstd-native | libzstd 1.6.0 | zstd-native 0.3.0 | structured-zstd | vs libzstd 1.6.0 | vs zstd-native 0.3.0 | vs structured-zstd |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| dickens | 1139 | 1087 | 1142 | 1062 | 1.048x | 0.997x | 1.07x |
-| mozilla | 1167 | 1112 | 1167 | 1155 | 1.049x | 1.000x | 1.01x |
-| mr | 1283 | 1220 | 1284 | 1213 | 1.052x | 0.999x | 1.06x |
-| nci | 2405 | 2284 | 2364 | 2411 | 1.053x | 1.017x | 0.998x |
-| ooffice | 981 | 930 | 982 | 974 | 1.055x | 0.999x | 1.01x |
-| osdb | 1679 | 1509 | 1600 | 1521 | 1.113x | 1.049x | 1.10x |
-| reymont | 1307 | 1247 | 1309 | 1227 | 1.048x | 0.998x | 1.07x |
-| samba | 1880 | 1780 | 1849 | 1792 | 1.056x | 1.017x | 1.05x |
-| sao | 878 | 828 | 881 | 915 | 1.060x | 0.997x | 0.96x |
-| webster | 1277 | 1212 | 1266 | 1202 | 1.054x | 1.009x | 1.06x |
-| x-ray | 929 | 821 | 929 | 931 | 1.132x | 1.000x | 0.998x |
-| xml | 2399 | 2258 | 2312 | 2331 | 1.062x | 1.038x | 1.03x |
-| **geometric mean** | | | | | **1.065x** | **1.010x** | **1.03x** |
+| dickens | 1142 | 1086 | 1141 | 1067 | 1.052x | 1.001x | 1.07x |
+| mozilla | 1190 | 1118 | 1171 | 1155 | 1.064x | 1.016x | 1.03x |
+| mr | 1301 | 1224 | 1285 | 1214 | 1.063x | 1.012x | 1.07x |
+| nci | 2443 | 2288 | 2403 | 2410 | 1.068x | 1.017x | 1.01x |
+| ooffice | 1004 | 933 | 985 | 976 | 1.076x | 1.019x | 1.03x |
+| osdb | 1716 | 1512 | 1682 | 1526 | 1.135x | 1.020x | 1.12x |
+| reymont | 1316 | 1250 | 1310 | 1236 | 1.053x | 1.005x | 1.06x |
+| samba | 1880 | 1778 | 1880 | 1800 | 1.057x | 1.000x | 1.04x |
+| sao | 908 | 827 | 879 | 913 | 1.098x | 1.033x | 0.99x |
+| webster | 1276 | 1210 | 1275 | 1205 | 1.055x | 1.001x | 1.06x |
+| x-ray | 960 | 822 | 931 | 934 | 1.168x | 1.031x | 1.03x |
+| xml | 2423 | 2265 | 2405 | 2341 | 1.070x | 1.007x | 1.04x |
+| **geometric mean** | | | | | **1.079x** | **1.014x** | **1.05x** |
 
 ### Decompression, level 9
 
-| File | zstd-native | libzstd 1.6.0 | zstd-native 0.2.2 | structured-zstd | vs libzstd 1.6.0 | vs zstd-native 0.2.2 | vs structured-zstd |
+| File | zstd-native | libzstd 1.6.0 | zstd-native 0.3.0 | structured-zstd | vs libzstd 1.6.0 | vs zstd-native 0.3.0 | vs structured-zstd |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| dickens | 1255 | 1186 | 1257 | 1150 | 1.058x | 0.998x | 1.09x |
-| mozilla | 1155 | 1146 | 1152 | 1126 | 1.008x | 1.003x | 1.03x |
-| mr | 1283 | 1207 | 1283 | 1167 | 1.063x | 1.000x | 1.10x |
-| nci | 3155 | 3116 | 3144 | 3330 | 1.013x | 1.003x | 0.95x |
-| ooffice | 979 | 924 | 976 | 943 | 1.060x | 1.003x | 1.04x |
-| osdb | 1692 | 1527 | 1632 | 1559 | 1.108x | 1.037x | 1.09x |
-| reymont | 1555 | 1445 | 1516 | 1440 | 1.076x | 1.026x | 1.08x |
-| samba | 2068 | 1941 | 2007 | 1963 | 1.065x | 1.030x | 1.05x |
-| sao | 1028 | 959 | 1026 | 1028 | 1.072x | 1.002x | 1.00x |
-| webster | 1483 | 1385 | 1457 | 1387 | 1.071x | 1.018x | 1.07x |
-| x-ray | 772 | 716 | 772 | 712 | 1.078x | 1.000x | 1.08x |
-| xml | 3015 | 2848 | 2920 | 2926 | 1.059x | 1.033x | 1.03x |
-| **geometric mean** | | | | | **1.061x** | **1.013x** | **1.05x** |
+| dickens | 1263 | 1196 | 1259 | 1159 | 1.056x | 1.003x | 1.09x |
+| mozilla | 1165 | 1102 | 1151 | 1128 | 1.057x | 1.012x | 1.03x |
+| mr | 1297 | 1208 | 1289 | 1170 | 1.074x | 1.006x | 1.11x |
+| nci | 3248 | 3035 | 3141 | 3273 | 1.070x | 1.034x | 0.99x |
+| ooffice | 994 | 927 | 979 | 942 | 1.072x | 1.015x | 1.06x |
+| osdb | 1722 | 1528 | 1701 | 1564 | 1.127x | 1.012x | 1.10x |
+| reymont | 1560 | 1451 | 1557 | 1443 | 1.075x | 1.002x | 1.08x |
+| samba | 2079 | 1941 | 2063 | 1966 | 1.071x | 1.008x | 1.06x |
+| sao | 1061 | 959 | 1033 | 1030 | 1.106x | 1.027x | 1.03x |
+| webster | 1483 | 1379 | 1485 | 1391 | 1.075x | 0.999x | 1.07x |
+| x-ray | 786 | 719 | 777 | 713 | 1.093x | 1.012x | 1.10x |
+| xml | 3063 | 2855 | 3033 | 2935 | 1.073x | 1.010x | 1.04x |
+| **geometric mean** | | | | | **1.079x** | **1.012x** | **1.06x** |
 
 ### Decompression, level 19
 
-| File | zstd-native | libzstd 1.6.0 | zstd-native 0.2.2 | structured-zstd | vs libzstd 1.6.0 | vs zstd-native 0.2.2 | vs structured-zstd |
+| File | zstd-native | libzstd 1.6.0 | zstd-native 0.3.0 | structured-zstd | vs libzstd 1.6.0 | vs zstd-native 0.3.0 | vs structured-zstd |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| dickens | 1317 | 1241 | 1319 | 1196 | 1.061x | 0.998x | 1.10x |
-| mozilla | 986 | 947 | 953 | 979 | 1.041x | 1.035x | 1.01x |
-| mr | 1238 | 1156 | 1233 | 1107 | 1.071x | 1.004x | 1.12x |
-| nci | 3586 | 3450 | 3576 | 3546 | 1.039x | 1.003x | 1.01x |
-| ooffice | 788 | 752 | 789 | 774 | 1.048x | 0.999x | 1.02x |
-| osdb | 1649 | 1499 | 1617 | 1558 | 1.100x | 1.020x | 1.06x |
-| reymont | 1694 | 1516 | 1584 | 1524 | 1.117x | 1.069x | 1.11x |
-| samba | 1957 | 1820 | 1899 | 1856 | 1.075x | 1.031x | 1.05x |
-| sao | 954 | 898 | 960 | 894 | 1.062x | 0.994x | 1.07x |
-| webster | 1513 | 1411 | 1506 | 1439 | 1.072x | 1.005x | 1.05x |
-| x-ray | 710 | 656 | 702 | 660 | 1.082x | 1.011x | 1.08x |
-| xml | 3184 | 2989 | 3066 | 3016 | 1.065x | 1.038x | 1.06x |
-| **geometric mean** | | | | | **1.069x** | **1.017x** | **1.06x** |
+| dickens | 1309 | 1244 | 1312 | 1193 | 1.052x | 0.998x | 1.10x |
+| mozilla | 949 | 915 | 940 | 932 | 1.037x | 1.010x | 1.02x |
+| mr | 1243 | 1162 | 1236 | 1110 | 1.070x | 1.006x | 1.12x |
+| nci | 3604 | 3444 | 3612 | 3552 | 1.046x | 0.998x | 1.01x |
+| ooffice | 794 | 750 | 788 | 776 | 1.059x | 1.008x | 1.02x |
+| osdb | 1683 | 1503 | 1664 | 1555 | 1.120x | 1.011x | 1.08x |
+| reymont | 1680 | 1508 | 1689 | 1529 | 1.114x | 0.995x | 1.10x |
+| samba | 1965 | 1820 | 1956 | 1847 | 1.080x | 1.005x | 1.06x |
+| sao | 968 | 898 | 957 | 896 | 1.078x | 1.011x | 1.08x |
+| webster | 1521 | 1416 | 1518 | 1437 | 1.074x | 1.002x | 1.06x |
+| x-ray | 706 | 658 | 705 | 661 | 1.073x | 1.001x | 1.07x |
+| xml | 3213 | 2999 | 3175 | 3015 | 1.071x | 1.012x | 1.07x |
+| **geometric mean** | | | | | **1.073x** | **1.005x** | **1.07x** |
 
 ## Other implementations
 

@@ -147,8 +147,8 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
 ## Roadmap
 
 1. Decoder speed at or above libzstd's. Against 1.6.0, whose decoder is
-   7-11% faster than 1.5.7's: Silesia geometric means 1.06-1.08x at levels
-   1-19 (0.3.0, BENCHMARK.md). Next (#111): libzstd's development branch
+   7-11% faster than 1.5.7's: Silesia geometric means 1.07-1.10x at levels
+   1-19 (0.5.1, BENCHMARK.md). Next (#111): libzstd's development branch
    has a rewritten, faster sequence decoder (meta/zstd#5155); measure
    against it, and catch up where it's ahead.
 2. ~~Streaming decoder~~ (done: `stream.rs`, `io.rs`; window buffer of
@@ -205,8 +205,9 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    libzstd's bytes. At levels 1-19 no change tried beat the existing
    levels at equal ratio (#118).
    Speed (#17, #50, see BENCHMARK.md): faster than libzstd 1.6.0 at every
-   level measured on one core of the EPYC host (Silesia geomean 1.07x
-   at levels 1-4, 1.09-1.26x at 5-15 against every C build, 1.41x at 19).
+   level measured on one core of the EPYC host (Silesia geomean
+   1.06-1.07x at levels 1-4, 1.09-1.25x at 5-15 against every C build,
+   1.40x at 19).
 4. ~~Multithreaded compression~~ (done, #23, `enc/mt.rs`, with `std`): a
    port of `zstdmt_compress.c` and of how `ZSTD_compressStream2` drives it
    (`nbWorkers >= 1`; still single-threaded for known sizes up to 512
@@ -226,7 +227,7 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    size and overlap log: one-shot (`ZSTD_compress2`) and streaming,
    every strategy, flushes, pledged sizes, dictionaries, LDM. Speed
    (#29): at or above libzstd with 1-16 workers at levels 1-19 on the
-   EPYC host (1.11-1.52x libzstd 1.6.0 with 16 workers). The job input is
+   EPYC host (1.11-1.54x libzstd 1.6.0 with 16 workers). The job input is
    placed 2 KiB from the caller's input mod 4 KiB, which avoids glibc's 4K-aliasing
    `memcpy` path. With 8+ workers the job table is twice libzstd's (up to
    256 MiB of job input). `ZSTD_c_rsyncable` is

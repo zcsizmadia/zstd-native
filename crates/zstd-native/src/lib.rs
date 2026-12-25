@@ -119,20 +119,20 @@
 //!
 //! Speed in MiB/s of uncompressed data, on one core of an AMD EPYC 7543
 //! (x86-64, Zen 3), geometric mean over the 12 files of the Silesia corpus,
-//! measured with zstd-native 0.3.0:
+//! measured with zstd-native 0.5.1:
 //!
 //! | | zstd-native | C libzstd 1.6.0 (`zstd` crate) | structured-zstd 0.5.0 |
 //! |---|---:|---:|---:|
-//! | Compression, level 1 | 482 | 451 | 443 |
-//! | Compression, level 3 (default) | 240 | 224 | 230 |
-//! | Compression, level 9 | 73 | 61 | 65 |
-//! | Compression, level 19 | 4.8 | 3.4 | 4.1 |
-//! | Decompression, level 1 frames | 1534 | 1424 | 1455 |
-//! | Decompression, level 3 frames | 1364 | 1281 | 1320 |
-//! | Decompression, level 19 frames | 1442 | 1349 | 1360 |
+//! | Compression, level 1 | 480 | 451 | 440 |
+//! | Compression, level 3 (default) | 241 | 226 | 229 |
+//! | Compression, level 9 | 73 | 61 | 66 |
+//! | Compression, level 19 | 4.7 | 3.4 | 4.2 |
+//! | Decompression, level 1 frames | 1571 | 1427 | 1457 |
+//! | Decompression, level 3 frames | 1385 | 1283 | 1323 |
+//! | Decompression, level 19 frames | 1444 | 1346 | 1355 |
 //!
-//! Single files differ: structured-zstd decompresses a few of them up to 6%
-//! faster. ARM runs the Rust code without the assembly, and its speed hasn't
+//! Single files differ: structured-zstd decompresses two of them up to 2%
+//! faster at one level. ARM runs the Rust code without the assembly, and its speed hasn't
 //! been measured. Methods and per-file figures are in
 //! [BENCHMARK.md](https://github.com/zcsizmadia/zstd-native/blob/main/BENCHMARK.md).
 //!

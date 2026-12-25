@@ -9,6 +9,12 @@ section.
 
 ## [Unreleased]
 
+### Documentation
+- BENCHMARK.md, README.md and the crate documentation: the figures are now
+  those of 0.5.1. Against C libzstd 1.6.0 on an EPYC 7543, no measured case is
+  slower, and decompression is 1.07-1.10x as fast on Silesia (0.3.0:
+  1.06-1.08x).
+
 ## [0.5.1+zstd.1.6.0]
 
 Faster decompression of small frames. The API and the compressed output are
