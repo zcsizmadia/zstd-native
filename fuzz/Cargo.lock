@@ -157,6 +157,7 @@ dependencies = [
  "libfuzzer-sys",
  "zstd",
  "zstd-native",
+ "zstd-safe",
 ]
 
 [[package]]

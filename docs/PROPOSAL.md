@@ -222,7 +222,8 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    EPYC host (1.11-1.52x libzstd 1.6.0 with 16 workers). The job input is
    placed 2 KiB from the caller's input mod 4 KiB, which avoids glibc's 4K-aliasing
    `memcpy` path. With 8+ workers the job table is twice libzstd's (up to
-   256 MiB of job input). Not ported: `ZSTD_c_rsyncable`.
+   256 MiB of job input). `ZSTD_c_rsyncable` is
+   ported since 0.4.0 (`set_rsyncable`).
    The frame parameters `ZSTD_c_checksumFlag`, `ZSTD_c_contentSizeFlag` and
    `ZSTD_c_dictIDFlag` are exposed (`set_checksum`, `set_content_size_flag`,
    `set_dict_id_flag` on `Compressor`, `StreamEncoder` and `Encoder`), in
@@ -265,7 +266,9 @@ input picks its parameters with `arbitrary`:
 | `decode` | arbitrary bytes | never panics; the asm and Rust Huffman loops, the slice and the `Vec` APIs agree; whatever zstd-native accepts, libzstd accepts with the same output |
 | `stream_decode` | arbitrary bytes, input pieces, output sizes, a dictionary from arbitrary bytes (raw, trained, or trained and mutated), a window limit | as `decode` for `StreamDecoder` against `ZSTD_decompressStream`, plus the one-shot and `std::io::Read` decoders |
 | `decode_valid` | arbitrary data and parameters (level -7 to 22, checksum, content size, window log, long distance matching, dictionary, flush points) compressed by libzstd | every zstd-native decoding API returns the data exactly, with input and output pieces of arbitrary sizes |
-| `compress` | arbitrary data and parameters (level, window log, long distance matching, workers, job size, overlap, checksum, content size and dictionary ID flags, loaded or prepared dictionaries or a prefix from arbitrary bytes), one-shot with a reused context or a streaming script of input pieces, flushes, frame ends and output sizes | byte-identical with libzstd for the same calls; both libraries decode it back |
+| `compress` | arbitrary data and parameters (level, window log, long distance matching and its parameters, workers, job size, overlap, rsyncable jobs, checksum, content size and dictionary ID flags, frames without a magic number, loaded or prepared dictionaries or a prefix from arbitrary bytes), one-shot with a reused context or a streaming script of input pieces, flushes, frame ends and output sizes | byte-identical with libzstd for the same calls; both libraries decode it back |
+| `decode_options` | arbitrary bytes, or frames compressed by libzstd, intact or damaged; no magic numbers, ignored checksums, up to three dictionaries chosen by ID | as `decode` and `stream_decode` with the same options on both sides; intact frames decode |
+| `seekable` | arbitrary data, frame sizes and frame ends; changes to the seek table's entries and to the file; positions to read | the file is libzstd's (`contrib/seekable_format`); whatever `SeekTable` and `SeekableDecoder` accept, libzstd reads with the same frames and content; reads from any position give that content |
 | `train` | arbitrary samples and training parameters (dictionary, segment and dmer size, steps, counters, acceleration, split, level, ID), or content to finalize | the dictionary is libzstd's, or both fail; both libraries accept it |
 
 The Huffman `asm!` loops are forced on and off per input
