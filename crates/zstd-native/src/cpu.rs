@@ -30,12 +30,13 @@ pub(crate) struct Features {
     /// measured on Intel, which keeps the libzstd-shaped loops.
     pub huf_x1_short: bool,
     /// The `asm!` sequence loop (`seq_asm`): x86-64 with BMI2 on AMD, for
-    /// the blocks of dictionary frames with a short history (see
-    /// `block::use_seq_asm`), or for every block when forced with
+    /// the blocks with a short history that belong to a dictionary frame or
+    /// have many long matches (see `block::use_seq_asm` and
+    /// `block::use_wide_copy`), or for every block when forced with
     /// [`set_seq_asm`]. Not enabled on Intel until measured there.
     pub seq_asm: bool,
     /// [`set_seq_asm`] forced the asm sequence loop on: every block takes
-    /// it, not only the dictionary blocks.
+    /// it.
     pub seq_asm_all: bool,
     /// The sequence loop that copies 32 bytes of a match up front: x86-64
     /// with BMI2 on AMD, for the blocks with enough long matches (see
@@ -187,8 +188,8 @@ static SEQ_ASM: AtomicU8 = AtomicU8::new(ASM_AUTO);
 
 /// Forces the `asm!` sequence loop on (`Some(true)`: every block, on any
 /// CPU with BMI2) or off (`Some(false)`), or back to the default (`None`:
-/// on AMD, for dictionary blocks with a short history). For tests and
-/// benchmarks; results are identical either way.
+/// on AMD, for blocks with a short history and a dictionary or many long
+/// matches). For tests and benchmarks; results are identical either way.
 #[doc(hidden)]
 pub fn set_seq_asm(mode: Option<bool>) {
     let v = match mode {

@@ -522,34 +522,34 @@ impl BlockDecoder {
     }
 }
 
-/// History (dictionary plus the frame's output so far) up to which a
-/// dictionary block takes the asm sequence loop by default: the
-/// cache-resident case where it measured faster.
+/// History (dictionary plus the frame's output so far) up to which a block
+/// takes the asm sequence loop by default: the cache-resident case where it
+/// measured faster.
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
 const SEQ_ASM_HISTORY: usize = 512 << 10;
 
 /// Whether a block takes the asm sequence loop ([`crate::seq_asm`]): every
-/// block when forced on ([`crate::cpu::set_seq_asm`]), else, where
-/// enabled (AMD), the blocks of a frame with a dictionary while the
-/// history is at most [`SEQ_ASM_HISTORY`]. EPYC 7543, against the Rust
+/// block when forced on ([`crate::cpu::set_seq_asm`]), else, where enabled
+/// (AMD), the blocks of a frame with a dictionary while the history is at
+/// most [`SEQ_ASM_HISTORY`]. (Without a dictionary, blocks with many long
+/// matches take it too: see [`use_wide_copy`].) EPYC 7543, against the Rust
 /// loop: 4 KiB dictionary frames 4.5% to 20% faster at L1 to L19; large
 /// frames without a dictionary mixed (sao, nci, xml up to 3% faster,
-/// dickens L3 5% and short-period data 2% to 8% slower: with match
-/// sources missing L1, the asm loop runs out of integer physical
-/// registers where the Rust loop fills its reorder buffer, and overlaps
-/// fewer misses).
+/// dickens L3 5% and short-period data 2% to 8% slower: with match sources
+/// missing L1, the asm loop runs out of integer physical registers where
+/// the Rust loop fills its reorder buffer, and overlaps fewer misses).
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
 #[inline]
 fn use_seq_asm(cpu: Features, out: &Output, prefix: usize, dict: &[u8]) -> bool {
-    cpu.seq_asm
-        && (cpu.seq_asm_all
-            || (!dict.is_empty() && dict.len() + (out.pos - prefix) <= SEQ_ASM_HISTORY))
+    cpu.seq_asm && (cpu.seq_asm_all || (!dict.is_empty() && short_history(out, prefix, dict)))
 }
 
-/// Sequences from which a block's match length table is worth counting in
-/// [`use_wide_copy`] (up to 512 cells).
+/// Whether the history is at most [`SEQ_ASM_HISTORY`].
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
-const WIDE_COPY_MIN_SEQS: usize = 256;
+#[inline]
+fn short_history(out: &Output, prefix: usize, dict: &[u8]) -> bool {
+    dict.len() + (out.pos - prefix) <= SEQ_ASM_HISTORY
+}
 
 /// Whether a block takes the sequence loop that copies 32 bytes of a match
 /// up front instead of 16 ([`sequences_bmi2_wide`]): every block when
@@ -562,18 +562,27 @@ const WIDE_COPY_MIN_SEQS: usize = 256;
 /// copy only adds work. EPYC 7543, the wide loop for every block: files
 /// with over 17% long matches up to 5% faster (xml, osdb, samba, log
 /// data), those under 10% up to 6% slower (dickens, mr, x-ray, sao).
+///
+/// Of these blocks, the ones with a short history take the asm loop
+/// instead, which copies 32 bytes up front too: 4 KiB frames of nci and
+/// mozilla 2% to 4% faster. With a long history it is up to 5% slower
+/// (reymont, webster, osdb).
+///
+/// Counting the table's cells pays from about one sequence per cell: with
+/// half as many, 1 KiB frames of sao were 3% slower.
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
 #[inline]
 fn use_wide_copy(cpu: Features, t: &SeqTables, nb_seq: usize) -> bool {
     if !cpu.wide_copy || cpu.wide_copy_all {
         return cpu.wide_copy_all;
     }
-    if nb_seq < WIDE_COPY_MIN_SEQS {
+    let n = 1 << t.log[ML_KIND.index];
+    if nb_seq < n {
         return false;
     }
     // A cell of the table is one state, and the states are about equally
     // likely.
-    let cells = &t.cells[ML_KIND.region..ML_KIND.region + (1 << t.log[ML_KIND.index])];
+    let cells = &t.cells[ML_KIND.region..ML_KIND.region + n];
     let long: u32 = cells.iter().map(|c| u32::from(c.base > 16)).sum();
     long as usize * 6 >= cells.len()
 }
@@ -599,7 +608,11 @@ fn run_sequences(
             if use_seq_asm(cpu, out, prefix, dict) {
                 sequences_bmi2_asm(t, rep, src, nb_seq, lits, out, prefix, dict)
             } else if use_wide_copy(cpu, t, nb_seq) {
-                sequences_bmi2_wide(t, rep, src, nb_seq, lits, out, prefix, dict)
+                if cpu.seq_asm && !cpu.wide_copy_all && short_history(out, prefix, dict) {
+                    sequences_bmi2_asm(t, rep, src, nb_seq, lits, out, prefix, dict)
+                } else {
+                    sequences_bmi2_wide(t, rep, src, nb_seq, lits, out, prefix, dict)
+                }
             } else if cpu.amd {
                 sequences_bmi2_amd(t, rep, src, nb_seq, lits, out, prefix, dict)
             } else {

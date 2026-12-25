@@ -16,6 +16,12 @@ section.
 - README, Versioning: what following a new libzstd release can change, before
   and after 1.0.
 
+### Performance
+- Decompression on AMD: blocks with many long matches take the asm sequence
+  loop while the frame's history is short, and the check for them also covers
+  small blocks. EPYC 7543: 1.01x as fast on 4 KiB frames without a
+  dictionary (up to 1.04x on mozilla and nci), 1.04x on xml at level 1.
+
 ## [0.4.1+zstd.1.6.0]
 
 Documentation only; the code is that of 0.4.0.

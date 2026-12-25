@@ -41,7 +41,7 @@ crates/zstd-native/   the library (no_std + alloc; `std` for CPU detection)
   src/huf.rs          Huffman: X1 and X2 tables, 4-stream fast loops
   src/huf_asm.rs      x86-64 asm! Huffman loops
   src/block.rs        literals, sequences header, fused decode+execute loop
-  src/seq_asm.rs      x86-64 asm! sequence loop (dictionary frames, AMD)
+  src/seq_asm.rs      x86-64 asm! sequence loop (dictionary frames and long matches, AMD)
   src/frame.rs        frame headers
   src/dict.rs         zstd-format and raw content dictionaries
   src/enc/           the encoder (enc/mod.rs lists its modules;
