@@ -7,6 +7,7 @@ use crate::block::{BLOCK_SIZE_MAX, BlockDecoder, Output, WILDCOPY_OVERLENGTH};
 use crate::dict::Dictionary;
 use crate::error::{Error, Result};
 use crate::frame::{self, FrameHeader};
+use crate::inspect;
 use crate::xxhash::Xxh64;
 
 /// A reusable decompressor (libzstd's `ZSTD_DCtx`).
@@ -630,12 +631,26 @@ fn with_cached<T>(f: impl FnOnce(&mut Decompressor) -> T) -> T {
 }
 
 /// The decompressed size stored in the header of the first frame, or
-/// `None` when the header doesn't store it. For all the frames of an input,
-/// see [`decompressed_size`](crate::decompressed_size).
+/// `None` when the header doesn't store it (libzstd's
+/// `ZSTD_getFrameContentSize`). A skippable frame decompresses to nothing:
+/// its size is 0. For all the frames of an input, see
+/// [`decompressed_size`](crate::decompressed_size).
+///
+/// Only the header is read, so `src` can be just the start of the frame.
+///
+/// ```
+/// let frame = zstd_native::compress(&[1; 1000], 3)?;
+/// assert_eq!(zstd_native::content_size(&frame)?, Some(1000));
+/// # Ok::<(), zstd_native::Error>(())
+/// ```
 ///
 /// # Errors
 ///
-/// As [`FrameHeader::parse`].
+/// As [`FrameHeader::parse`], but skippable frames are no error, unless
+/// their 8-byte header is incomplete ([`Error::Truncated`]).
 pub fn content_size(src: &[u8]) -> Result<Option<u64>> {
+    if inspect::skippable_header(src)?.is_some() {
+        return Ok(Some(0));
+    }
     Ok(FrameHeader::parse(src)?.content_size)
 }
