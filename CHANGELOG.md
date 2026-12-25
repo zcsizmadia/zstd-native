@@ -9,6 +9,11 @@ section.
 
 ## [Unreleased]
 
+### Performance
+- Decompression of small frames: the four-stream Huffman loops run closer to
+  the end of the literals. EPYC 7543: 1.01-1.04x as fast on 1 and 4 KiB
+  frames, with or without a dictionary; large files are unchanged.
+
 ## [0.5.0+zstd.1.6.0]
 
 A minor release because `content_size` returns something else for skippable
