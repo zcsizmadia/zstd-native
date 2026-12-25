@@ -15,7 +15,9 @@ use arbitrary::Arbitrary;
 use zstd::zstd_safe::zstd_sys::{
     self, ZSTD_CCtx, ZSTD_CDict, ZSTD_EndDirective, ZSTD_inBuffer, ZSTD_outBuffer,
 };
-use zstd::zstd_safe::{CDict, CParameter, DCtx, DDict, DParameter, InBuffer, OutBuffer};
+use zstd::zstd_safe::{
+    CDict, CParameter, DCtx, DDict, DParameter, FrameFormat, InBuffer, OutBuffer,
+};
 use zstd_native::EndOp;
 
 /// Output cap when decoding arbitrary bytes: an RLE block expands 3 bytes
@@ -164,11 +166,31 @@ pub fn c_error(code: usize) -> &'static str {
     zstd::zstd_safe::get_error_name(code)
 }
 
+/// A libzstd decompression context for frames with or without magic
+/// numbers (`ZSTD_d_format`).
+pub fn c_dctx(magicless: bool) -> DCtx<'static> {
+    let mut d = DCtx::create();
+    if magicless {
+        d.set_parameter(DParameter::Format(FrameFormat::Magicless))
+            .expect("ZSTD_d_format");
+    }
+    d
+}
+
 /// One-shot libzstd decompression (`ZSTD_decompressDCtx`) into at most
 /// `cap` bytes, with an optional dictionary: `Ok(bytes)`, or the error
 /// name.
 pub fn c_decompress(src: &[u8], cap: usize, dict: Option<&[u8]>) -> Result<Vec<u8>, &'static str> {
-    let mut d = DCtx::create();
+    c_decompress_with(c_dctx(false), src, cap, dict)
+}
+
+/// As [`c_decompress`], with the parameters of `d`.
+pub fn c_decompress_with(
+    mut d: DCtx,
+    src: &[u8],
+    cap: usize,
+    dict: Option<&[u8]>,
+) -> Result<Vec<u8>, &'static str> {
     if let Some(dict) = dict {
         d.load_dictionary(dict).map_err(c_error)?;
     }
@@ -177,10 +199,16 @@ pub fn c_decompress(src: &[u8], cap: usize, dict: Option<&[u8]>) -> Result<Vec<u
     Ok(out)
 }
 
-/// As [`c_decompress`], with `prefix` as raw content for every frame
+/// As [`c_decompress_with`], with `prefix` as raw content for every frame
 /// (`ZSTD_DCtx_refPrefix`).
-pub fn c_decompress_prefix(src: &[u8], cap: usize, prefix: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let mut d = DCtx::create();
+pub fn c_decompress_prefix(
+    d: DCtx<'static>,
+    src: &[u8],
+    cap: usize,
+    prefix: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    // (a shorter lifetime, for the prefix)
+    let mut d: DCtx<'_> = d;
     d.ref_prefix(prefix).map_err(c_error)?;
     let mut out = Vec::with_capacity(cap);
     d.decompress(&mut out, src).map_err(c_error)?;
@@ -210,12 +238,6 @@ pub fn c_stream_decode(
     window_log_max: u32,
     cap: usize,
 ) -> StreamResult {
-    let mut res = StreamResult {
-        output: Vec::new(),
-        complete: false,
-        error: None,
-        capped: false,
-    };
     let mut d = DCtx::create();
     if window_log_max != 0 {
         d.set_parameter(DParameter::WindowLogMax(window_log_max))
@@ -224,9 +246,30 @@ pub fn c_stream_decode(
     if let Some(dict) = dict
         && let Err(e) = d.load_dictionary(dict)
     {
-        res.error = Some(format!("load_dictionary: {}", c_error(e)));
-        return res;
+        return StreamResult {
+            output: Vec::new(),
+            complete: false,
+            error: Some(format!("load_dictionary: {}", c_error(e))),
+            capped: false,
+        };
     }
+    c_stream_decode_with(d, input, in_sizes, out_sizes, cap)
+}
+
+/// As [`c_stream_decode`], with the parameters and dictionaries of `d`.
+pub fn c_stream_decode_with(
+    mut d: DCtx,
+    input: &[u8],
+    in_sizes: &[usize],
+    out_sizes: &[usize],
+    cap: usize,
+) -> StreamResult {
+    let mut res = StreamResult {
+        output: Vec::new(),
+        complete: false,
+        error: None,
+        capped: false,
+    };
     let mut buf = vec![0u8; *out_sizes.iter().max().unwrap()];
     let mut pos = 0;
     let mut i = 0;
@@ -314,6 +357,217 @@ pub struct EncParams {
     /// `ZSTD_c_literalCompressionMode`), after the dictionary so that older
     /// corpus entries keep their meaning.
     pub cparams: CParamsN,
+    pub extra: ExtraN,
+}
+
+/// Raw bytes for [`EncParams::extra`]: the frame format, `ZSTD_c_rsyncable`
+/// and the long distance matching parameters.
+#[derive(Arbitrary, Debug, Clone, Default)]
+pub struct ExtraN {
+    /// Bit 0 `ZSTD_c_rsyncable`, bit 1 no magic number.
+    pub flags_n: u8,
+    pub ldm_hash_log_n: u8,
+    pub ldm_min_match_n: u16,
+    pub ldm_bucket_size_log_n: u8,
+    pub ldm_hash_rate_log_n: u8,
+}
+
+impl ExtraN {
+    /// `ZSTD_c_rsyncable`
+    pub fn rsyncable(&self) -> bool {
+        self.flags_n & 1 != 0
+    }
+    /// `ZSTD_c_format`: `ZSTD_f_zstd1_magicless`
+    pub fn magicless(&self) -> bool {
+        self.flags_n & 2 != 0
+    }
+    /// `ZSTD_c_ldmHashLog`, up to 20 (bigger tables only cost time).
+    pub fn ldm_hash_log(&self) -> u32 {
+        param_from(self.ldm_hash_log_n.into(), 6, 20)
+    }
+    /// `ZSTD_c_ldmMinMatch`: mostly short, or up to its maximum.
+    pub fn ldm_min_match(&self) -> u32 {
+        let n = u32::from(self.ldm_min_match_n);
+        param_from(n >> 1, 4, if n & 1 == 0 { 100 } else { 4096 })
+    }
+    /// `ZSTD_c_ldmBucketSizeLog`
+    pub fn ldm_bucket_size_log(&self) -> u32 {
+        param_from(self.ldm_bucket_size_log_n.into(), 1, 8)
+    }
+    /// `ZSTD_c_ldmHashRateLog`: mostly low (higher ones rarely look for a
+    /// match), or up to its maximum on 64-bit targets.
+    pub fn ldm_hash_rate_log(&self) -> u32 {
+        let n = u32::from(self.ldm_hash_rate_log_n);
+        param_from(n >> 1, 1, if n & 1 == 0 { 7 } else { 25 })
+    }
+
+    /// Sets the parameters on a stream encoder (before its first frame).
+    pub fn apply_stream(&self, e: &mut zstd_native::StreamEncoder) {
+        e.set_rsyncable(self.rsyncable()).unwrap();
+        e.set_magicless(self.magicless()).unwrap();
+        e.set_ldm_hash_log(self.ldm_hash_log()).unwrap();
+        e.set_ldm_min_match(self.ldm_min_match()).unwrap();
+        e.set_ldm_bucket_size_log(self.ldm_bucket_size_log())
+            .unwrap();
+        e.set_ldm_hash_rate_log(self.ldm_hash_rate_log()).unwrap();
+    }
+
+    /// Sets the parameters on a one-shot compressor.
+    pub fn apply(&self, c: &mut zstd_native::Compressor) {
+        c.set_rsyncable(self.rsyncable());
+        c.set_magicless(self.magicless());
+        c.set_ldm_hash_log(self.ldm_hash_log()).unwrap();
+        c.set_ldm_min_match(self.ldm_min_match()).unwrap();
+        c.set_ldm_bucket_size_log(self.ldm_bucket_size_log())
+            .unwrap();
+        c.set_ldm_hash_rate_log(self.ldm_hash_rate_log()).unwrap();
+    }
+}
+
+/// Bytes after which `ZSTD_c_rsyncable` ends a job of up to 1 MiB
+/// (`RSYNC_LENGTH` of them; the hash of `zstd_compress_internal.h` has the
+/// low 20 bits set). In other data that happens about once per MiB, so
+/// fuzzing alone doesn't get there.
+pub fn sync_window() -> &'static [u8; 32] {
+    static WINDOW: LazyLock<[u8; 32]> = LazyLock::new(|| {
+        const MASK: u64 = (1 << 20) - 1;
+        let mut r = Rng::new(178);
+        loop {
+            let mut w = [0u8; 32];
+            for b in w.as_chunks_mut::<8>().0 {
+                *b = r.next_u64().to_le_bytes();
+            }
+            let hash = w.iter().fold(0u64, |h, &b| {
+                h.wrapping_mul(0xCF1B_BCDC_B7A5_6463)
+                    .wrapping_add(u64::from(b) + 10)
+            });
+            if hash & MASK == MASK {
+                return w;
+            }
+        }
+    });
+    &WINDOW
+}
+
+/// What to compress. (`arbitrary` gives zeros and `false` once an input
+/// has no bytes left, so those must be useful values.)
+#[derive(Arbitrary, Debug, Clone)]
+pub enum Content {
+    /// The input's data.
+    Data,
+    /// At least 140 KiB with [`sync_window`]s: `ZSTD_c_rsyncable` ends
+    /// jobs of at least 128 KiB there.
+    Synced {
+        /// Repeats this noise, or the input's data if 0 and there is any.
+        noise: u8,
+        /// Distance from the window before, mostly around 128 KiB.
+        windows: Vec<u16>,
+        /// Doesn't end pieces of input at the windows' ends, and may tell
+        /// the encoder the size. Then 530 KiB at least, slower: libzstd
+        /// doesn't use workers for a known size up to 512 KiB.
+        whole: bool,
+    },
+    /// The data, some noise, and copies of what came before (position,
+    /// length, literals after it): long distance matches.
+    Copies {
+        noise: u8,
+        copies: Vec<(u16, u16, u8)>,
+    },
+}
+
+impl Content {
+    /// `p` with what the content is for turned on, and no slow parser (it
+    /// would get too little data).
+    pub fn params(&self, p: &EncParams) -> EncParams {
+        let mut p = p.clone();
+        match self {
+            Content::Data => return p,
+            Content::Synced { .. } => {
+                p.extra.flags_n |= 1;
+                p.workers_n |= 1;
+            }
+            Content::Copies { .. } => p.ldm = true,
+        }
+        p.level_n %= 16;
+        if p.cparams.strategy() >= 6 {
+            p.cparams.strategy_n = 0;
+        }
+        p
+    }
+
+    /// The content, and where its sync windows end.
+    pub fn build(&self, data: &[u8], cap: usize) -> (Vec<u8>, Vec<usize>) {
+        const MIN_JOB: usize = 128 << 10;
+        let mut ends = Vec::new();
+        let noise = |n: u8, len: usize| {
+            let mut r = Rng::new(n.into());
+            (0..len).map(move |_| r.next_u64() as u8)
+        };
+        let mut v: Vec<u8> = data.to_vec();
+        match self {
+            Content::Data => {}
+            Content::Synced {
+                noise: n,
+                windows,
+                whole,
+            } => {
+                let least = if *whole { 530 << 10 } else { 140 << 10 };
+                if *n != 0 || data.is_empty() {
+                    v = noise(*n, cap.min(1000 * (1 + usize::from(*n)))).collect();
+                }
+                v = v.iter().copied().cycle().take(cap.min(800 << 10)).collect();
+                let mut end = 0;
+                for &w in windows.iter().take(6) {
+                    let w = usize::from(w);
+                    end += match w % 4 {
+                        // the least that ends a job, one byte off, more
+                        0 => MIN_JOB - 1 + (w >> 2) % 4,
+                        1 => MIN_JOB - 40 + (w >> 2) % 80,
+                        _ => 32 + w * 4,
+                    };
+                    if let Some(at) = v.get_mut(end - 32..end) {
+                        at.copy_from_slice(sync_window());
+                        ends.push(end);
+                    }
+                }
+                v.truncate(ends.last().map_or(0, |e| e + 9000).max(least));
+            }
+            Content::Copies { noise: n, copies } => {
+                v.extend(noise(*n, 100 * usize::from(*n)));
+                for &(at, len, literals) in copies.iter().take(32) {
+                    if !v.is_empty() {
+                        let at = usize::from(at) * 4 % v.len();
+                        let end = v.len().min(at + usize::from(len));
+                        v.extend_from_within(at..end);
+                    }
+                    v.extend(noise(literals, usize::from(literals % 32)));
+                    if v.len() > cap.min(200 << 10) {
+                        break;
+                    }
+                }
+            }
+        }
+        v.truncate(cap.max(data.len()));
+        ends.retain(|&e| e <= v.len());
+        (v, ends)
+    }
+}
+
+/// `ops` (see [`script_from`]) with its first pieces ending at `ends`.
+pub fn cut_at(ops: &mut Vec<(usize, EndOp, usize)>, ends: &[usize]) {
+    let total: usize = ops.iter().map(|o| o.0).sum();
+    let (_, last_op, out) = *ops.last().expect("an op");
+    let mut v = Vec::new();
+    let mut at = 0;
+    for (i, &end) in ends.iter().enumerate() {
+        // most pieces without a flush, which would end the job
+        let (_, op, out) = ops[i % ops.len()];
+        let op = if i % 4 == 3 { op } else { EndOp::Continue };
+        v.push((end - at, op, out));
+        at = end;
+    }
+    v.push((total - at, last_op, out));
+    *ops = v;
 }
 
 /// Raw bytes for [`EncParams::cparams`]: each parameter is the level's a
@@ -599,6 +853,27 @@ impl RawCCtx {
         Ok(())
     }
 
+    /// `ZSTD_CCtx_setParameter` for [`ExtraN`].
+    pub fn set_extra(&mut self, x: &ExtraN) -> Result<(), usize> {
+        use zstd_sys::ZSTD_cParameter::*;
+        for (param, value) in [
+            // ZSTD_c_rsyncable
+            (ZSTD_c_experimentalParam1, x.rsyncable().into()),
+            // ZSTD_c_format
+            (ZSTD_c_experimentalParam2, x.magicless().into()),
+            (ZSTD_c_ldmHashLog, x.ldm_hash_log()),
+            (ZSTD_c_ldmMinMatch, x.ldm_min_match()),
+            (ZSTD_c_ldmBucketSizeLog, x.ldm_bucket_size_log()),
+            (ZSTD_c_ldmHashRateLog, x.ldm_hash_rate_log()),
+        ] {
+            // SAFETY: a valid context.
+            c_result(unsafe {
+                zstd_sys::ZSTD_CCtx_setParameter(self.cctx.as_ptr(), param, value as i32)
+            })?;
+        }
+        Ok(())
+    }
+
     /// `ZSTD_CCtx_loadDictionary` (libzstd copies `dict`).
     pub fn load_dictionary(&mut self, dict: &[u8]) -> Result<(), usize> {
         // SAFETY: a valid context; `dict` is only read during the call.
@@ -707,6 +982,7 @@ pub fn c_context(p: &EncParams) -> RawCCtx {
     c.set_parameter(CParameter::DictIdFlag(p.dict_id()))
         .unwrap();
     c.set_cparams(&p.cparams).unwrap();
+    c.set_extra(&p.extra).unwrap();
     match &p.dict {
         EncDict::None => {}
         EncDict::Loaded(s) => {
@@ -799,6 +1075,7 @@ pub fn native_encoder(p: &EncParams) -> Option<zstd_native::StreamEncoder> {
     e.set_content_size_flag(p.content_size()).unwrap();
     e.set_dict_id_flag(p.dict_id()).unwrap();
     p.cparams.apply_stream(&mut e);
+    p.extra.apply_stream(&mut e);
     Some(e)
 }
 
@@ -869,12 +1146,6 @@ pub fn native_stream_decode(
     window_log_max: u32,
     cap: usize,
 ) -> StreamResult {
-    let mut res = StreamResult {
-        output: Vec::new(),
-        complete: false,
-        error: None,
-        capped: false,
-    };
     let mut d = match dict {
         Some(d) => zstd_native::StreamDecoder::with_dictionary(d),
         None => zstd_native::StreamDecoder::new(),
@@ -882,6 +1153,23 @@ pub fn native_stream_decode(
     if window_log_max != 0 {
         d.set_window_log_max(window_log_max);
     }
+    native_stream_decode_with(d, input, in_sizes, out_sizes, cap)
+}
+
+/// As [`native_stream_decode`], with the settings of `d`.
+pub fn native_stream_decode_with(
+    mut d: zstd_native::StreamDecoder,
+    input: &[u8],
+    in_sizes: &[usize],
+    out_sizes: &[usize],
+    cap: usize,
+) -> StreamResult {
+    let mut res = StreamResult {
+        output: Vec::new(),
+        complete: false,
+        error: None,
+        capped: false,
+    };
     let mut buf = vec![0u8; *out_sizes.iter().max().unwrap()];
     let mut pos = 0;
     let mut i = 0;

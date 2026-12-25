@@ -48,6 +48,8 @@ jobs:
           - { target: stream_decode, max_len: "65536", seeds: true }
           - { target: decode_valid, max_len: "131072", seeds: false }
           - { target: compress, max_len: "131072", pr_max_len: "16384", seeds: false }
+          - { target: decode_options, max_len: "65536", pr_max_len: "16384", seeds: false }
+          - { target: seekable, max_len: "65536", pr_max_len: "16384", seeds: false }
           - { target: train, max_len: "65536", pr_max_len: "8192", seeds: false }
     env:
       # Short runs on pushes and PRs, long runs nightly or on demand.
@@ -57,6 +59,10 @@ jobs:
       # the long runs) are truncated to it when run, not dropped or
       # rewritten.
       FUZZ_MAX_LEN: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.pr_max_len || matrix.max_len }}
+      # Pushes and PRs start from a sample of the corpus: libFuzzer runs all
+      # of it first, which alone took compress longer than its three
+      # minutes. The long runs use and minimize all of it.
+      SHORT_RUN: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -82,12 +88,27 @@ jobs:
         run: cargo run --release --bin seeds -- corpus
       - name: Fuzz
         working-directory: fuzz
-        run: >
-          cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} --
-          -max_total_time=${{ env.SECONDS_PER_TARGET }}
-          -rss_limit_mb=4096 -timeout=60 -max_len=${{ env.FUZZ_MAX_LEN }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          corpus=corpus/$TARGET
+          mkdir -p "$corpus"
+          if [ "$SHORT_RUN" = true ]; then
+            mkdir sample
+            find "$corpus" -type f | shuf -n 1000 | xargs -r -d '\n' cp -t sample
+            corpus=sample
+          fi
+          status=0
+          cargo fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "$corpus" -- \
+            -max_total_time="$SECONDS_PER_TARGET" \
+            -rss_limit_mb=4096 -timeout=60 -max_len="$FUZZ_MAX_LEN" || status=$?
+          if [ "$SHORT_RUN" = true ]; then
+            # what it found, for the next runs
+            find sample -type f -exec cp -t "corpus/$TARGET" {} +
+          fi
+          exit $status
       - name: Minimize corpus
-        if: always()
+        if: always() && env.SHORT_RUN != 'true'
         working-directory: fuzz
         # With the fuzzing's limits (else libFuzzer's 1 MiB default
         # max_len, and compress grew past 1.5 GB), and always the full
@@ -99,7 +120,8 @@ jobs:
           -rss_limit_mb=4096 -timeout=60 -max_len=${{ matrix.max_len }}
           || true
       - name: Save corpus
-        if: always()
+        # (a PR's cache is out of reach for every other branch)
+        if: always() && github.event_name != 'pull_request'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus/${{ matrix.target }}

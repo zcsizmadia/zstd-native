@@ -1,8 +1,9 @@
 //! Compresses arbitrary data with arbitrary parameters (level -7 to 22,
 //! window log, the advanced compression parameters (strategy, hash, chain
 //! and search log, minimum match, target length, literal compression
-//! mode), long distance matching, workers, job size and overlap,
-//! checksum, content size and dictionary ID flags,
+//! mode), long distance matching and its parameters, workers, job size and
+//! overlap, rsyncable jobs, checksum, content size and dictionary ID flags,
+//! frames without a magic number,
 //! loaded or prepared dictionaries and prefixes from arbitrary bytes), one-shot with a
 //! reused context or streaming with arbitrary input pieces, flushes,
 //! frame ends and output sizes: the output must be byte-identical with
@@ -15,13 +16,15 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use zstd_native::Dictionary;
 use zstd_native_fuzz::{
-    EncDict, EncParams, OUT_CAP, c_accepts_dict, c_context, c_decompress, c_decompress_prefix,
-    c_stream_compress, first_diff, first_frame_len, head, native_encoder, native_stream_compress,
-    script_from,
+    Content, EncDict, EncParams, OUT_CAP, c_accepts_dict, c_context, c_dctx, c_decompress_prefix,
+    c_decompress_with, c_stream_compress, cut_at, first_diff, first_frame_len, head,
+    native_encoder, native_stream_compress, script_from,
 };
 
 #[derive(Arbitrary, Debug)]
 struct Input {
+    /// (first, so that short inputs have it)
+    source: Content,
     p: EncParams,
     one_shot: bool,
     pledge: bool,
@@ -35,8 +38,17 @@ struct Input {
 }
 
 fuzz_target!(|input: Input| {
-    let p = &input.p;
+    let p = &input.source.params(&input.p);
     let data = &input.data[..input.data.len().min(p.data_cap())];
+    // (the slow parsers only get 48 KiB)
+    let cap = match p.data_cap() {
+        n if n > 48 << 10 => 800 << 10,
+        n => n,
+    };
+    let (data, ends) = input.source.build(data, cap);
+    let data = &data[..];
+    // Pieces of input that end at the sync windows, of an unknown size.
+    let cut = matches!(input.source, Content::Synced { whole: false, .. });
     let mut e = match (c_accepts_dict(p), native_encoder(p)) {
         (true, Some(e)) => e,
         (false, None) => return,
@@ -56,7 +68,7 @@ fuzz_target!(|input: Input| {
 
     // The content of the frames, and the output of each library.
     let (content, want, got): (Vec<u8>, Vec<u8>, Vec<u8>);
-    if input.one_shot {
+    if input.one_shot && !cut {
         // ZSTD_compress2 against Compressor, twice on the same contexts (the
         // second frame reuses the tables).
         let mut nc = native_compressor(p);
@@ -77,9 +89,12 @@ fuzz_target!(|input: Input| {
         }
         (content, want, got) = (content_v, want_v, got_v);
     } else {
-        let ops = script_from(&input.ops, input.final_out, data.len());
+        let mut ops = script_from(&input.ops, input.final_out, data.len());
+        if cut {
+            cut_at(&mut ops, &ends);
+        }
         let consumed: usize = ops.iter().map(|o| o.0).sum();
-        let pledged = input.pledge.then(|| first_frame_len(&ops));
+        let pledged = (input.pledge && !cut).then(|| first_frame_len(&ops));
         want = c_stream_compress(&mut c, data, &ops, pledged);
         got = native_stream_compress(&mut e, data, &ops, pledged);
         content = data[..consumed].to_vec();
@@ -102,6 +117,8 @@ fuzz_target!(|input: Input| {
         }
         _ => zstd_native::Decompressor::new(),
     };
+    let magicless = p.extra.magicless();
+    dec.set_magicless(magicless);
     let back = match &dict_bytes {
         Some(d) if prefix => dec.decompress_with_prefix(&got, d),
         _ => dec.decompress(&got),
@@ -115,8 +132,8 @@ fuzz_target!(|input: Input| {
     );
     let cap = OUT_CAP.max(content.len());
     let c_back = match &dict_bytes {
-        Some(d) if prefix => c_decompress_prefix(&got, cap, d),
-        d => c_decompress(&got, cap, d.as_deref()),
+        Some(d) if prefix => c_decompress_prefix(c_dctx(magicless), &got, cap, d),
+        d => c_decompress_with(c_dctx(magicless), &got, cap, d.as_deref()),
     }
     .unwrap_or_else(|e| panic!("libzstd can't decode the output: {e}"));
     assert!(
@@ -159,5 +176,6 @@ fn native_compressor(p: &EncParams) -> zstd_native::Compressor {
     c.set_dict_id_flag(p.dict_id());
     c.set_window_log(p.window_log()).unwrap();
     p.cparams.apply(&mut c);
+    p.extra.apply(&mut c);
     c
 }

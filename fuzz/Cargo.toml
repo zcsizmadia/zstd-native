@@ -19,6 +19,8 @@ arbitrary = { version = "1", features = ["derive"] }
 zstd-native = { path = "../crates/zstd-native" }
 # C libzstd 1.6.0: the oracle. Never a dependency of zstd-native.
 zstd = { version = "0.14", default-features = false, features = ["zstdmt", "experimental", "zdict_builder"] }
+# (the `zstd` crate has no feature for libzstd's seekable format)
+zstd-safe = { version = "8.4", default-features = false, features = ["seekable"] }
 
 [[bin]]
 name = "decode"
@@ -51,6 +53,20 @@ bench = false
 [[bin]]
 name = "stream_decode"
 path = "fuzz_targets/stream_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_options"
+path = "fuzz_targets/decode_options.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seekable"
+path = "fuzz_targets/seekable.rs"
 test = false
 doc = false
 bench = false
