@@ -88,7 +88,7 @@ const LITERAL_HEAVY_MAX_ENTROPY_FP8: u64 = 6 * 256 + 24;
 
 /// log2(`x`) in 8.8 fixed point, linear between powers of two (exact at
 /// them, at most 0.09 low in between).
-fn log2_fp8(x: u32) -> u64 {
+pub(super) fn log2_fp8(x: u32) -> u64 {
     if x <= 1 {
         return 0;
     }

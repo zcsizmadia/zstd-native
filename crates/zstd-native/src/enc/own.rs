@@ -26,7 +26,8 @@
 //! ([`OwnFinder::rebase`]); 0 is an empty entry.
 #![allow(unsafe_code)]
 
-use super::params::{CParams, Strategy};
+use super::fast::log2_fp8;
+use super::params::{BLOCKSIZE_MAX, CParams, Strategy};
 use super::seq_store::{REP_NUM, SeqStore, count, read_le64, read32};
 use super::table::Table;
 use crate::cpu::prefetch_l1;
@@ -113,6 +114,35 @@ fn shape(cp: &CParams) -> (u8, u8, usize) {
     }
 }
 
+/// The bytes of the short key for a frame of content `src`: 4 in windows up
+/// to 16 KiB and 5 over 128 KiB, where a match of four bytes far back seldom
+/// saves anything. In between, 5 when four literals take fewer bits than
+/// such a match: the literals' bits are the order-0 entropy of a sample of
+/// the first block, without the bytes that repeat the one before (they are
+/// seldom literals), and the limit is 5.2 bits per byte in a 64 KiB window,
+/// 1/4 more or less for one twice or half as large (measured on Silesia and
+/// on other files: #195).
+fn short_key_len(window_log: u32, src: &[u8]) -> u32 {
+    match window_log {
+        ..=14 => return 4,
+        18.. => return 5,
+        _ => {}
+    }
+    const PIECE: usize = 64;
+    let src = &src[..src.len().min(BLOCKSIZE_MAX)];
+    let mut count = [0u32; 256];
+    for piece in src.chunks(PIECE).step_by((src.len() / PIECE / 32).max(1)) {
+        for w in piece.windows(2) {
+            count[w[1] as usize] += u32::from(w[0] != w[1]);
+        }
+    }
+    let n: u32 = count.iter().sum();
+    let saved: u64 = count.iter().map(|&c| u64::from(c) * log2_fp8(c)).sum();
+    let bits = u64::from(n) * log2_fp8(n) - saved;
+    let limit = 1331 + 64 * u64::from(window_log) - 64 * 16;
+    if bits < limit * u64::from(n) { 5 } else { 4 }
+}
+
 impl OwnFinder {
     /// Whether the finder serves frames with these parameters.
     pub(crate) fn serves(cp: &CParams) -> bool {
@@ -122,8 +152,8 @@ impl OwnFinder {
         ) && cp.window_log <= MAX_WINDOW_LOG
     }
 
-    /// Starts a frame whose first byte is at `start` of the buffer.
-    pub(crate) fn start(&mut self, cp: &CParams, start: usize) {
+    /// Starts a frame whose first byte is at `start` of `buf`.
+    pub(crate) fn start(&mut self, cp: &CParams, buf: &[u8], start: usize) {
         debug_assert!(Self::serves(cp));
         let (s, l, step) = shape(cp);
         self.ways = (s, l);
@@ -142,8 +172,7 @@ impl OwnFinder {
                 t.reset_zeroed(n);
             }
         }
-        // a 5-byte key in windows over 128 KiB, else 4 bytes
-        self.short_shift = if cp.window_log > 17 { 24 } else { 32 };
+        self.short_shift = 64 - 8 * short_key_len(cp.window_log, &buf[start..]);
         self.window = 1 << cp.window_log;
         self.first = self.end_num.max(1);
         self.origin = start.wrapping_sub(self.first as usize);

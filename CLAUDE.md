@@ -46,7 +46,8 @@ On this Windows machine, cargo is in `~/.cargo/bin` (not on PATH in Bash).
   and `enc/block_asm.rs` (asm! noDict block loops of `fast` and `dfast`,
   the extDict loop of `dfast`), `enc/seq_asm.rs` (asm! sequence
   bitstream loop, `ZSTD_encodeSequences`, and its call in
-  `enc/sequences.rs`), the
+  `enc/sequences.rs`), `enc/own.rs` (own mode's match finder: raw-pointer
+  row tables and window reads, SSE2/AVX2 row checks), the
   encoder's bit writers (`enc/bitwriter.rs`, `enc/huf_enc.rs`: 8-byte
   flushes) and its run-time dispatch to `#[target_feature]` loops
   (`enc/seq_store.rs`, the BMI2 lazy parsers and searches in

@@ -1224,7 +1224,7 @@ impl FrameCompressor {
             && !self.ldm_on
             && OwnFinder::serves(&self.ms.cparams)
         {
-            self.ms.own.start(&self.ms.cparams, 0);
+            self.ms.own.start(&self.ms.cparams, src, 0);
         }
         self.compress_end(dst, src, 0, src.len())
     }
