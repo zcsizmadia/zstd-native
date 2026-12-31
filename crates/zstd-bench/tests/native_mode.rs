@@ -3,7 +3,7 @@
 //! libraries: one-shot frames on a reused context, streaming with small
 //! windows and flushes (blocks searched against the earlier ones of the
 //! frame), multithreading (jobs after the first start from a prefix), and
-//! every input kind. Where the mode doesn't apply (levels 1-4 and 13 up for
+//! every input kind. Where the mode doesn't apply (levels 1-4 and 16 up for
 //! large inputs, Huffman literals at negative levels, dictionaries), the
 //! output must stay libzstd's.
 
@@ -81,7 +81,7 @@ fn one_shot() {
     );
 }
 
-/// The own match finder (`greedy` to `btlazy2`: levels 5 to 12, 4 to 10 for
+/// The own match finder (`greedy` to `btlazy2`: levels 5 to 15, 4 to 10 for
 /// small inputs): round trips, and a compressor reused across levels and
 /// sizes gives a new one's bytes.
 #[test]
@@ -90,7 +90,7 @@ fn own_finder() {
     reused.set_libzstd_identical(false);
     let mut differs = 0;
     for (name, data) in inputs() {
-        for level in 4..=12 {
+        for level in 4..=15 {
             for &n in SIZES.iter().chain([data.len()].iter()) {
                 let d = &data[data.len().saturating_sub(n)..];
                 let what = format!("{name} L{level} {}", d.len());
@@ -307,7 +307,7 @@ fn own_finder_streaming() {
     let mut differs = 0;
     for (name, data) in inputs() {
         for i in 0..12 {
-            let level = 5 + r.below(8) as i32;
+            let level = 5 + r.below(11) as i32;
             let wlog = [10, 11, 13, 14, 15, 17, 19, 0][r.below(8) as usize];
             let chunk = [100, 3000, 70_000, 200_000][r.below(4) as usize];
             let flush = [0, 0, 1, 7][r.below(4) as usize];
@@ -359,7 +359,7 @@ fn own_finder_streaming() {
     );
     // A frame in one call is the one-shot frame.
     let data = &inputs()[0].1;
-    for level in 5..=12 {
+    for level in 5..=15 {
         let mut c = Compressor::new(level);
         c.set_libzstd_identical(false);
         let mut e = StreamEncoder::new(level);

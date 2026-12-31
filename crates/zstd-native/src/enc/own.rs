@@ -1,5 +1,5 @@
 //! The match finder of zstd-native's own mode for the strategies `greedy`
-//! to `btlazy2` (levels 5 to 12 for large inputs), not a port of libzstd's:
+//! to `btlazy2` (levels 5 to 15 for large inputs), not a port of libzstd's:
 //! see [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical).
 //!
 //! The design (two tagged row tables, a parse by estimated gain) follows

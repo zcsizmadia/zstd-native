@@ -74,7 +74,7 @@
 //! [`set_libzstd_identical(false)`](Compressor::set_libzstd_identical)
 //! lets zstd-native make its own choices where they compress faster
 //! (today the `fast` strategy of the negative levels, and the
-//! strategies `greedy` to `btlazy2`, levels 5-12, on one thread): the frames are
+//! strategies `greedy` to `btlazy2`, levels 5-15, on one thread): the frames are
 //! valid zstd, which any decoder reads, but not libzstd's bytes.
 //!
 //! ```
