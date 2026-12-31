@@ -24,6 +24,12 @@
 //! frame starts from it like a one-shot frame (see the `cdict` module), its
 //! content staying in its own buffer.
 //!
+//! With zstd-native's own match finder (`enc/own.rs`, only with
+//! [`set_libzstd_identical(false)`](StreamEncoder::set_libzstd_identical)),
+//! the buffer is no ring: it is half a window larger, and a block that would
+//! not fit moves the last window back to the start instead, since the finder
+//! searches one contiguous window.
+//!
 //! # Parameters
 //!
 //! They are chosen when the first call of a frame starts it
@@ -174,6 +180,9 @@ pub struct StreamEncoder {
     out_content: usize,
     out_flushed: usize,
     frame_ended: bool,
+    /// The current frame uses zstd-native's own match finder: its window
+    /// is kept in one piece in `in_buff`, which is then no ring.
+    own: bool,
     /// The dictionary of the next frames.
     dict: DictSlot,
     /// Multithreading parameters of the next frames.
@@ -217,6 +226,7 @@ impl StreamEncoder {
             out_content: 0,
             out_flushed: 0,
             frame_ended: false,
+            own: false,
             dict: DictSlot::None,
             #[cfg(feature = "std")]
             mt_params: super::mt::MtParams::default(),
@@ -508,6 +518,8 @@ impl StreamEncoder {
     /// Sets whether the next frames are byte-identical to libzstd 1.6.0's
     /// (see
     /// [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical)).
+    /// Where the own mode has its own match finder, the input buffer of a
+    /// frame larger than its window is half a window larger.
     ///
     /// ```
     /// use zstd_native::{EndOp, StreamEncoder};
@@ -809,10 +821,17 @@ impl StreamEncoder {
         }
         let fc = FrameCompressor::start_frame(&mut self.fc, cp, cd.as_ref(), self.pledged, ldm);
         fc.set_frame_params(fp);
+        self.own = fc.use_own_finder();
         let bsm = fc.block_size_max;
         let pledged = self.pledged.unwrap_or(CONTENTSIZE_UNKNOWN);
         let window_size = (1u64 << cp.window_log).min(pledged).max(1) as usize;
         self.in_buff_size = window_size + bsm;
+        if self.own && window_size as u64 != pledged {
+            // Room to move the window back less often (half a window is as
+            // fast as more: #195). A frame within one window never comes to
+            // the buffer's end.
+            self.in_buff_size += window_size / 2;
+        }
         self.in_to_compress = 0;
         self.in_buff_pos = 0;
         // for small input: avoid automatic flush on reaching end of block,
@@ -912,7 +931,16 @@ impl StreamEncoder {
                 self.frame_ended = last;
                 // prepare next block
                 self.in_buff_target = self.in_buff_pos + bsm;
-                if self.in_buff_target > self.in_buff_size {
+                if self.own && self.in_buff_target > self.in_buff_size {
+                    // zstd-native's own match finder needs its window in one
+                    // piece: back to the start of the buffer
+                    let keep = (1usize << fc.cp.window_log).min(self.in_buff_pos);
+                    let by = self.in_buff_pos - keep;
+                    self.in_buff.copy_within(by..self.in_buff_pos, 0);
+                    fc.ms.own.slide(by);
+                    self.in_buff_pos = keep;
+                    self.in_buff_target = keep + bsm;
+                } else if self.in_buff_target > self.in_buff_size {
                     self.in_buff_pos = 0;
                     self.in_buff_target = bsm;
                 }
@@ -967,6 +995,7 @@ impl StreamEncoder {
     /// so that both are in one buffer.
     fn compress_end_direct(&mut self, dst: &mut [u8], src: &[u8]) -> Result<usize> {
         let fc = self.fc.as_deref_mut().expect("frame started");
+        debug_assert!(!self.own || fc.stage == FrameStage::Init, "no wrap");
         if fc.stage == FrameStage::Init {
             // nothing compressed in this frame yet: the window is empty
             return fc.compress_end(dst, src, 0, src.len());

@@ -1,5 +1,5 @@
 //! The match finder of zstd-native's own mode for the strategies `greedy`
-//! to `btlazy2` (levels 5 to 12 for large inputs), not a port of libzstd's:
+//! to `btlazy2` (levels 5 to 15 for large inputs), not a port of libzstd's:
 //! see [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical).
 //!
 //! The design (two tagged row tables, a parse by estimated gain) follows
@@ -80,7 +80,8 @@ pub(crate) struct OwnFinder {
     /// Bits the short key's 8 bytes are shifted left by.
     short_shift: u32,
     window: u32,
-    /// The number of the frame's first byte (at least 1).
+    /// The lowest number a match may have (at least 1): the frame's first
+    /// byte, or the first one still in the buffer.
     first: u32,
     /// The buffer position of number 0 (wrapping).
     origin: usize,
@@ -88,6 +89,8 @@ pub(crate) struct OwnFinder {
     next: usize,
     /// The number after the frame's last block.
     end_num: u32,
+    /// The bytes of the frame before the next block.
+    done: u64,
     /// Whether the next span uses the long table.
     use_long: bool,
 }
@@ -152,8 +155,9 @@ impl OwnFinder {
         ) && cp.window_log <= MAX_WINDOW_LOG
     }
 
-    /// Starts a frame whose first byte is at `start` of `buf`.
-    pub(crate) fn start(&mut self, cp: &CParams, buf: &[u8], start: usize) {
+    /// Starts a frame whose first byte is at `start` of the buffer; `src`
+    /// is its content, or the first part of it.
+    pub(crate) fn start(&mut self, cp: &CParams, src: &[u8], start: usize) {
         debug_assert!(Self::serves(cp));
         let (s, l, step) = shape(cp);
         self.ways = (s, l);
@@ -172,13 +176,24 @@ impl OwnFinder {
                 t.reset_zeroed(n);
             }
         }
-        self.short_shift = 64 - 8 * short_key_len(cp.window_log, &buf[start..]);
+        self.short_shift = 64 - 8 * short_key_len(cp.window_log, src);
         self.window = 1 << cp.window_log;
         self.first = self.end_num.max(1);
         self.origin = start.wrapping_sub(self.first as usize);
         self.next = start;
+        self.done = 0;
         self.use_long = true;
         self.on = true;
+    }
+
+    /// The buffer's content from `by` on was moved to its start: the frame
+    /// goes on there, and nothing before it is used any more. At least the
+    /// window's bytes before the next block must be left.
+    pub(crate) fn slide(&mut self, by: usize) {
+        let num = by.wrapping_sub(self.origin) as u32;
+        self.first = self.first.max(num);
+        self.origin = self.origin.wrapping_sub(by);
+        self.next = self.next.saturating_sub(by);
     }
 
     /// Lowers every number so that the block starting at `start` gets the
@@ -218,7 +233,7 @@ pub(crate) fn compress_block(
     }
     f.end_num = end.wrapping_sub(f.origin) as u32;
     let wide = crate::cpu::avx2();
-    match f.ways {
+    let trailing = match f.ways {
         (1, 2) => block::<1, 2>(f, ss, rep, buf, start, end, wide),
         (2, 2) => block::<2, 2>(f, ss, rep, buf, start, end, wide),
         (2, 4) => block::<2, 4>(f, ss, rep, buf, start, end, wide),
@@ -226,7 +241,9 @@ pub(crate) fn compress_block(
         (4, 16) => block::<4, 16>(f, ss, rep, buf, start, end, wide),
         (4, 32) => block::<4, 32>(f, ss, rep, buf, start, end, wide),
         w => unreachable!("no search of {w:?} ways"),
-    }
+    };
+    f.done += (end - start) as u64;
+    trailing
 }
 
 fn block<const S: usize, const L: usize>(
@@ -300,7 +317,11 @@ fn block<const S: usize, const L: usize>(
         }
         // The long table pays when its matches cover enough of the span,
         // or are most of what was found.
-        let early = if from - first < 1 << 17 { 2 } else { 1 };
+        let early = if f.done + ((from - num(start)) as u64) < 1 << 17 {
+            2
+        } else {
+            1
+        };
         let cheap = if L > 2 { 1 } else { 2 };
         f.use_long =
             4 * early * cheap * at.long >= at.anchor - from || 3 * at.long >= 2 * at.covered;
@@ -917,7 +938,7 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
 /// inputs are in `zstd-bench`'s `native_mode` tests).
 #[cfg(test)]
 mod tests {
-    use crate::Compressor;
+    use crate::{Compressor, EndOp, StreamEncoder};
     use alloc::vec::Vec;
 
     /// Words, runs, copies from far back and noise.
@@ -982,6 +1003,44 @@ mod tests {
             .map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8)
             .collect();
         assert_eq!(super::short_key_len(16, &noise), 4);
+    }
+
+    fn stream(e: &mut StreamEncoder, d: &[u8], piece: usize, flush: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 700];
+        let ops = d.chunks(piece).enumerate().map(|(i, p)| {
+            let f = flush != 0 && i % flush == 0;
+            (p, if f { EndOp::Flush } else { EndOp::Continue })
+        });
+        for (mut p, op) in ops.chain([(&[][..], EndOp::End)]) {
+            loop {
+                let r = e.compress(p, &mut buf, op).unwrap();
+                p = &p[r.read..];
+                out.extend_from_slice(&buf[..r.written]);
+                if p.is_empty() && (op == EndOp::Continue || r.remaining == 0) {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Streams of several windows: the buffer's end is reached, and the
+    /// window moves back, many times. The pieces of the input don't matter.
+    #[test]
+    fn streams() {
+        let d = data(9000);
+        let mut e = StreamEncoder::new(5);
+        e.set_libzstd_identical(false).unwrap();
+        for (level, flush) in [(5, 0), (9, 0), (6, 3)] {
+            e.set_level(level);
+            e.set_window_log(10).unwrap();
+            let a = stream(&mut e, &d, 700, flush);
+            assert!(crate::decompress(&a).unwrap() == d);
+            if flush == 0 {
+                assert!(stream(&mut e, &d, 5000, 0) == a, "other pieces");
+            }
+        }
     }
 
     /// A frame that would pass the 24-bit numbers lowers them first.
