@@ -912,3 +912,87 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
     p.long = long;
     more && anchor <= last
 }
+
+/// Small inputs, for Miri (the round trips through libzstd and the large
+/// inputs are in `zstd-bench`'s `native_mode` tests).
+#[cfg(test)]
+mod tests {
+    use crate::Compressor;
+    use alloc::vec::Vec;
+
+    /// Words, runs, copies from far back and noise.
+    fn data(n: usize) -> Vec<u8> {
+        let mut x = 0x1234_5678u32;
+        let mut d: Vec<u8> = b"match finder, own mode; ".to_vec();
+        while d.len() < n {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let len = 4 + (x >> 8) as usize % 40;
+            match x % 4 {
+                0 | 1 => {
+                    let at = (x >> 16) as usize % d.len();
+                    for i in 0..len {
+                        d.push(d[at + i]);
+                    }
+                }
+                2 => d.resize(d.len() + len, (x >> 24) as u8),
+                _ => d.extend_from_slice(&x.to_le_bytes()),
+            }
+        }
+        d.truncate(n);
+        d
+    }
+
+    fn own(level: i32) -> Compressor {
+        let mut c = Compressor::new(level);
+        c.set_libzstd_identical(false);
+        c
+    }
+
+    #[track_caller]
+    fn check(c: &mut Compressor, level: i32, d: &[u8]) {
+        c.set_level(level);
+        let got = c.compress(d).unwrap();
+        assert!(c.inner.as_ref().unwrap().ms.own.on);
+        assert!(crate::decompress(&got).unwrap() == d);
+        assert!(own(level).compress(d).unwrap() == got, "a new context");
+    }
+
+    #[test]
+    fn round_trips() {
+        let d = data(3000);
+        let mut c = own(5);
+        // (1, 2), (2, 2), (2, 4) and (4, 8) ways for small windows
+        for level in [5, 6, 7, 9] {
+            for n in [7, 8, 9, 40, 3000] {
+                check(&mut c, level, &d[..n]);
+            }
+        }
+        check(&mut c, 5, &[0; 1500]);
+    }
+
+    /// Over 16 KiB: the key by the data, both ways.
+    #[test]
+    fn short_key() {
+        let d = data(17_000);
+        check(&mut own(5), 5, &d);
+        assert_eq!(super::short_key_len(16, &b"abcd".repeat(5000)), 5);
+        let noise: Vec<u8> = (0..20_000u32)
+            .map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8)
+            .collect();
+        assert_eq!(super::short_key_len(16, &noise), 4);
+    }
+
+    /// A frame that would pass the 24-bit numbers lowers them first.
+    #[test]
+    fn rebase() {
+        let d = data(2000);
+        let mut c = own(7);
+        check(&mut c, 7, &d);
+        let f = &mut c.inner.as_mut().unwrap().ms.own;
+        f.end_num = (1 << super::NUM_BITS) - 1000;
+        check(&mut c, 7, &d);
+        assert!(c.inner.as_ref().unwrap().ms.own.end_num < 10_000);
+    }
+}
