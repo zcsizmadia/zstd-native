@@ -13,6 +13,7 @@ use super::huf_enc::HufRepeat;
 use super::ldm::{LdmState, RawSeq, RawSeqStore, build_seq_store_ext, build_seq_store_ldm};
 use super::literals::{HufCTables, compress_literals, min_gain};
 use super::opt::DictCosts;
+use super::own::OwnFinder;
 use super::params::{
     CONTENTSIZE_UNKNOWN, CParamMode, CParamOverrides, CParams, LdmTuning, LiteralCompression,
     ParamSwitch, Strategy, adjust_cparams_internal, block_size_max, block_splitter_enabled,
@@ -715,6 +716,7 @@ impl FrameCompressor {
         self.ext.pos_in_sequence = 0;
         self.fparams = FrameParams::default();
         self.ms.native_fast = false;
+        self.ms.own.on = false;
         self.dict_frame = false;
         self.xxh = Xxh64::new();
     }
@@ -1215,6 +1217,15 @@ impl FrameCompressor {
     /// Compresses `src` as one frame into `dst`; returns the frame size.
     pub(crate) fn compress(&mut self, dst: &mut [u8], src: &[u8]) -> Result<usize> {
         debug_assert_eq!(self.pledged, Some(src.len() as u64));
+        // zstd-native's own match finder: whole frames without a dictionary
+        // or long distance matching.
+        if self.fparams.native
+            && !self.dict_frame
+            && !self.ldm_on
+            && OwnFinder::serves(&self.ms.cparams)
+        {
+            self.ms.own.start(&self.ms.cparams, src, 0);
+        }
         self.compress_end(dst, src, 0, src.len())
     }
 }

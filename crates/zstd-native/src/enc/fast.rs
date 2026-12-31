@@ -88,7 +88,7 @@ const LITERAL_HEAVY_MAX_ENTROPY_FP8: u64 = 6 * 256 + 24;
 
 /// log2(`x`) in 8.8 fixed point, linear between powers of two (exact at
 /// them, at most 0.09 low in between).
-fn log2_fp8(x: u32) -> u64 {
+pub(super) fn log2_fp8(x: u32) -> u64 {
     if x <= 1 {
         return 0;
     }
@@ -466,6 +466,9 @@ pub(crate) struct MatchState {
     /// compress with Huffman (see [`literal_heavy`]). Set by
     /// [`build_seq_store`].
     pub(crate) huf_block: bool,
+    /// zstd-native's own match finder, for the frames that use it
+    /// ([`OwnFinder::on`](super::own::OwnFinder::on)).
+    pub(crate) own: super::own::OwnFinder,
     /// `hashLog3`: `min(ZSTD_HASHLOG3_MAX, windowLog)` for the optimal
     /// parser with `minMatch == 3`, else 0 (no table).
     pub(crate) hash_log3: u32,
@@ -520,6 +523,7 @@ impl MatchState {
             lazy_skipping: false,
             native_fast: false,
             huf_block: false,
+            own: super::own::OwnFinder::default(),
             hash_log3: 0,
             hash_table3: super::table::Table::new(),
             opt: None,
@@ -908,7 +912,9 @@ pub(crate) fn build_seq_store(
         ms.next_to_update = curr - 192u32.min(curr - ms.next_to_update - 384);
     }
     // ZSTD_selectBlockCompressor with ZSTD_matchState_dictMode()
-    let last_ll_size = if ms.window.has_ext_dict() {
+    let last_ll_size = if ms.own.on {
+        super::own::compress_block(&mut ms.own, ss, rep, buf, start, end)
+    } else if ms.window.has_ext_dict() {
         match ms.cparams.strategy {
             Strategy::Fast => compress_block_fast_ext_dict(ms, ss, rep, buf, start, end),
             Strategy::DFast => {
