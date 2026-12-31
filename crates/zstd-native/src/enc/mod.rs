@@ -23,6 +23,7 @@
 //! - `opt`: compress/zstd_opt.c (btopt, btultra, btultra2: price model,
 //!   binary tree match finder, optimal parser, dictionary statistics;
 //!   noDict, extDict and dictMatchState)
+//! - `own`: the match finder of zstd-native's own mode (not a port)
 //! - `presplit`: compress/zstd_preSplit.c
 //! - `split`: the post-block splitter from compress/zstd_compress.c
 //!   (`ZSTD_compressBlock_splitBlock`)
@@ -67,6 +68,7 @@ pub(crate) mod literals;
 #[cfg(feature = "std")]
 pub(crate) mod mt;
 pub(crate) mod opt;
+pub(crate) mod own;
 pub(crate) mod params;
 pub(crate) mod presplit;
 pub(crate) mod row;
@@ -509,9 +511,18 @@ impl Compressor {
     /// reads, but differs from libzstd's, and from one zstd-native version
     /// to the next.
     ///
-    /// Today the choices are those of the `fast` strategy with raw literals
-    /// (negative levels, or [`LiteralCompression::Disabled`]) and no
-    /// dictionary: matches of 8 bytes or more only, a search that steps
+    /// Today there are two sets of choices, both without a dictionary.
+    ///
+    /// The first is a match finder of zstd-native's own for the strategies
+    /// `greedy` to `btlazy2` (levels 5 to 12 for inputs over 256 KiB, 4 to 10
+    /// up to 16 KiB), for whole frames ([`Compressor`] with one thread, no
+    /// long distance matching and a window of at most 8 MiB): it gives the
+    /// same or a slightly smaller size in less time at most levels. Streaming
+    /// and multithreading keep libzstd's finders at these levels.
+    ///
+    /// The second is for the `fast` strategy with raw literals
+    /// (negative levels, or [`LiteralCompression::Disabled`]):
+    /// matches of 8 bytes or more only, a search that steps
     /// over unmatched data faster, the predefined sequence tables, a raw
     /// block when the matches cover little, and Huffman-coded literals in
     /// blocks over 32 KiB that are almost all literals and compressible

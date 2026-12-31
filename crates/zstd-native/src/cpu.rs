@@ -123,6 +123,27 @@ fn bmi2() -> bool {
     false
 }
 
+/// x86-64 AVX2 with BMI1, BMI2 and LZCNT, for the encoder's own match
+/// finder (`enc::own`).
+#[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+#[inline]
+pub(crate) fn avx2() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::is_x86_feature_detected!("avx2") && bmi2()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(target_feature = "avx2") && bmi2()
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(feature = "portable"))))]
+#[inline]
+pub(crate) fn avx2() -> bool {
+    false
+}
+
 /// Names of the specialized paths the running CPU selects, for tests that
 /// must prove they don't only exercise the generic code
 /// (`ZSTD_NATIVE_REQUIRE_SIMD`).

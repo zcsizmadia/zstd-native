@@ -3,8 +3,9 @@
 //! libraries: one-shot frames on a reused context, streaming with small
 //! windows and flushes (blocks searched against the earlier ones of the
 //! frame), multithreading (jobs after the first start from a prefix), and
-//! every input kind. Where the mode doesn't apply (positive levels, Huffman
-//! literals, dictionaries), the output must stay libzstd's.
+//! every input kind. Where the mode doesn't apply (levels 1-4 and 13 up for
+//! large inputs, Huffman literals at negative levels, dictionaries), the
+//! output must stay libzstd's.
 
 use zstd_bench::{
     Rng, c_compress, int_column_corpus, log_corpus, numeric_corpus, random_corpus,
@@ -80,6 +81,69 @@ fn one_shot() {
     );
 }
 
+/// The own match finder (`greedy` to `btlazy2`: levels 5 to 12, 4 to 10 for
+/// small inputs): round trips, and a compressor reused across levels and
+/// sizes gives a new one's bytes.
+#[test]
+fn own_finder() {
+    let mut reused = Compressor::new(5);
+    reused.set_libzstd_identical(false);
+    let mut differs = 0;
+    for (name, data) in inputs() {
+        for level in 4..=12 {
+            for &n in SIZES.iter().chain([data.len()].iter()) {
+                let d = &data[data.len().saturating_sub(n)..];
+                let what = format!("{name} L{level} {}", d.len());
+                let mut c = Compressor::new(level);
+                c.set_libzstd_identical(false);
+                let got = c.compress(d).unwrap();
+                round_trip(&what, &got, d);
+                reused.set_level(level);
+                assert!(reused.compress(d).unwrap() == got, "{what}: reused");
+                differs += usize::from(got != c_compress(d, level));
+            }
+        }
+    }
+    assert!(
+        differs > 200,
+        "the mode changes the output ({differs} differ)"
+    );
+}
+
+/// Frames over 16 MiB lower the finder's 24-bit position numbers, with
+/// windows below and at the frame's distances; a window over 8 MiB keeps
+/// libzstd's finders.
+#[test]
+fn own_finder_long_frames() {
+    let mut data = Vec::new();
+    let mut r = Rng::new(3);
+    let src = source_corpus();
+    let log = log_corpus(3_000_000);
+    while data.len() < 21 << 20 {
+        let from = if r.below(2) == 0 { &src } else { &log };
+        let len = (1000 + r.below(400_000) as usize).min(from.len());
+        let at = r.below((from.len() - len + 1) as u64) as usize;
+        data.extend_from_slice(&from[at..at + len]);
+        data.extend_from_slice(&random_corpus(100 + r.below(3000) as usize));
+    }
+    for (level, window_log) in [(5, 0), (5, 23), (7, 10), (6, 17), (9, 0)] {
+        let mut c = Compressor::new(level);
+        c.set_libzstd_identical(false);
+        c.set_window_log(window_log).unwrap();
+        // the second frame starts from the numbers of the first
+        let got = c.compress(&data).unwrap();
+        round_trip(&format!("long L{level} W{window_log}"), &got, &data);
+        assert!(c.compress(&data).unwrap() == got, "L{level} W{window_log}");
+    }
+    let data = &data[..9 << 20];
+    let mut own = Compressor::new(5);
+    own.set_libzstd_identical(false);
+    own.set_window_log(24).unwrap();
+    let mut default = Compressor::new(5);
+    default.set_window_log(24).unwrap();
+    assert!(own.compress(data).unwrap() == default.compress(data).unwrap());
+}
+
 /// Large blocks of almost only literals take Huffman literals: random
 /// letters from a 16-letter alphabet (4 bits per byte, no 8-byte matches)
 /// compress to about half, where libzstd's raw literals store them raw.
@@ -116,7 +180,7 @@ fn literal_heavy_blocks() {
 #[test]
 fn identical_where_unchanged() {
     let data = &inputs()[0].1[..200_000];
-    for level in [1, 3, 9, 19] {
+    for level in [1, 3, 19] {
         let mut c = Compressor::new(level);
         c.set_libzstd_identical(false);
         assert!(
