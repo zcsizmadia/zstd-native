@@ -9,6 +9,11 @@ section.
 
 ## [Unreleased]
 
+## [0.5.2+zstd.1.6.0]
+
+Faster compression at levels 5 to 15 in zstd-native's own mode. The API and
+the default compressed output are those of 0.5.1.
+
 ### Changed
 - **zstd-native's own mode** (`set_libzstd_identical(false)`) has its own match
   finder for the strategies `greedy` to `btlazy2` (levels 5 to 15 for large
@@ -18,7 +23,8 @@ section.
   Levels 13 to 15 take 0.22-0.40x the time of the same default level for
   output of 0.999-1.019x the size. In this mode those
   levels are no longer byte-identical to libzstd's; the default output is
-  unchanged.
+  unchanged. In streams of more than one window, the input buffer is half a
+  window larger (1 to 2 MiB at the default windows).
 
 ### Documentation
 - BENCHMARK.md, README.md and the crate documentation: the figures are now
@@ -517,7 +523,8 @@ compressed input.
   - MSRV 1.89
   - fuzzing, Miri, cargo-deny and OpenSSF Scorecard
 
-[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.5.2...HEAD
+[0.5.2+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.2
 [0.5.1+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.1
 [0.5.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.0
 [0.4.1+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.4.1

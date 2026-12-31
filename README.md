@@ -239,17 +239,24 @@ c.set_window_log(20)?; // 1 MiB: less memory for the decoder
 let compressed = c.compress(&data)?;
 ```
 
-zstd-native's own mode trades byte identity for speed: a negative level
-compresses 2.2 to 4.8 times as fast as the same level in the default
-mode, with output 4 to 30% larger, measured on the Silesia corpus (so
-compare at equal ratio, as with a different level). Other data can differ
-more: some repetitive integer data comes out several times larger
-([#65](https://github.com/zcsizmadia/zstd-native/issues/65)).
-The frames are valid zstd that any decoder reads, but they differ from libzstd's,
+zstd-native's own mode trades byte identity for speed. Measured on the
+Silesia corpus against the same level in the default mode, on average:
+- **Levels 5 to 12** compress to about the same size or up to 3% smaller,
+  in 0.5 to 1.06 times the time for files of 8 MiB (the higher the level,
+  the larger the gain).
+- **Levels 13 to 15**, for inputs over 256 KiB, take 0.2 to 0.4 times the
+  time, with output up to 2% larger.
+- **Negative levels** compress 2.2 to 4.8 times as fast, with output 4 to 30%
+  larger (so compare at equal ratio, as with a different level). Other data
+  can differ more: some repetitive integer data comes out several times
+  larger ([#65](https://github.com/zcsizmadia/zstd-native/issues/65)).
+
+Levels 5 to 15 gain on one thread without a dictionary, one-shot and
+streaming. The frames are valid zstd that any decoder reads, but they differ from libzstd's,
 and can change between zstd-native versions:
 
 ```rust
-let mut c = zstd_native::Compressor::new(-3);
+let mut c = zstd_native::Compressor::new(9);
 c.set_libzstd_identical(false);
 let compressed = c.compress(&data)?;
 ```
@@ -379,12 +386,12 @@ pinned by SHA and tokens are read-only.
 ## Versioning
 
 The crate follows SemVer for its own API. The build metadata names the
-libzstd release whose output and behaviour it matches: `0.5.1+zstd.1.6.0`
-is release 0.5.1, compatible with libzstd 1.6.0. Depend on it as
+libzstd release whose output and behaviour it matches: `0.5.2+zstd.1.6.0`
+is release 0.5.2, compatible with libzstd 1.6.0. Depend on it as
 `zstd-native = "0.5"`; Cargo ignores the metadata.
 
 Before 1.0, a minor release (0.6) may break code, and a patch release
-(0.5.2) adds API or fixes bugs. The minimum Rust version (1.89) is raised
+(0.5.3) adds API or fixes bugs. The minimum Rust version (1.89) is raised
 only in minor releases. Git tags are `vX.Y.Z`.
 
 Following a new libzstd release is at least a minor release, never a
