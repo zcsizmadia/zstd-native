@@ -134,6 +134,11 @@ fn own_finder_long_frames() {
         let got = c.compress(&data).unwrap();
         round_trip(&format!("long L{level} W{window_log}"), &got, &data);
         assert!(c.compress(&data).unwrap() == got, "L{level} W{window_log}");
+        let mut e = StreamEncoder::new(level);
+        e.set_libzstd_identical(false).unwrap();
+        e.set_window_log(window_log).unwrap();
+        let got = stream(&mut e, &data, 300_000, 0, 1 << 18);
+        round_trip(&format!("long stream L{level} W{window_log}"), &got, &data);
     }
     let data = &data[..9 << 20];
     let mut own = Compressor::new(5);
@@ -260,6 +265,108 @@ fn streaming() {
             }
             round_trip(&what, &out, data);
         }
+    }
+}
+
+/// Streams `data` in pieces of `chunk` bytes, with a flush after every
+/// `flush_every` of them (0: none), through output buffers of `room` bytes.
+fn stream(
+    e: &mut StreamEncoder,
+    data: &[u8],
+    chunk: usize,
+    flush_every: usize,
+    room: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; room];
+    let ops = data.chunks(chunk).enumerate().map(|(k, p)| {
+        let flush = flush_every != 0 && (k + 1) % flush_every == 0;
+        (p, if flush { EndOp::Flush } else { EndOp::Continue })
+    });
+    for (mut piece, op) in ops.chain([(&[][..], EndOp::End)]) {
+        loop {
+            let p = e.compress(piece, &mut buf, op).unwrap();
+            piece = &piece[p.read..];
+            out.extend_from_slice(&buf[..p.written]);
+            if piece.is_empty() && (op == EndOp::Continue || p.remaining == 0) {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The own match finder in streams, with windows from much smaller than the
+/// frame (the window moves back in the buffer often) to larger, with and
+/// without a pledged size, on a reused encoder that also makes frames with
+/// libzstd's finders in between.
+#[test]
+fn own_finder_streaming() {
+    let mut r = Rng::new(21);
+    let mut reused = StreamEncoder::new(5);
+    let mut differs = 0;
+    for (name, data) in inputs() {
+        for i in 0..12 {
+            let level = 5 + r.below(8) as i32;
+            let wlog = [10, 11, 13, 14, 15, 17, 19, 0][r.below(8) as usize];
+            let chunk = [100, 3000, 70_000, 200_000][r.below(4) as usize];
+            let flush = [0, 0, 1, 7][r.below(4) as usize];
+            let room = [500, 5000, 1 << 18][r.below(3) as usize];
+            let pledge = r.below(2) == 0;
+            let n = data.len() - r.below(data.len() as u64 / 2) as usize;
+            let d = &data[..n];
+            let what = format!(
+                "{name} L{level} wlog {wlog} chunk {chunk} flush {flush} room {room} pledge {pledge} {n}"
+            );
+            let set = |e: &mut StreamEncoder, identical: bool| {
+                e.set_level(level);
+                e.set_libzstd_identical(identical).unwrap();
+                e.set_window_log(wlog).unwrap();
+                e.set_pledged_src_size(pledge.then_some(n as u64)).unwrap();
+            };
+            set(&mut reused, false);
+            let got = stream(&mut reused, d, chunk, flush, room);
+            round_trip(&what, &got, d);
+            let mut fresh = StreamEncoder::new(1);
+            set(&mut fresh, false);
+            assert!(
+                stream(&mut fresh, d, chunk, flush, room) == got,
+                "{what}: a new encoder"
+            );
+            if flush == 0 {
+                set(&mut fresh, false);
+                assert!(
+                    stream(&mut fresh, d, 12_345, 0, 1000) == got,
+                    "{what}: other pieces"
+                );
+            }
+            let mut default = StreamEncoder::new(1);
+            set(&mut default, true);
+            let want = stream(&mut default, d, chunk, flush, room);
+            differs += usize::from(want != got);
+            if i % 3 == 0 {
+                set(&mut reused, true);
+                assert!(
+                    stream(&mut reused, d, chunk, flush, room) == want,
+                    "{what}: libzstd's after an own frame"
+                );
+            }
+        }
+    }
+    assert!(
+        differs > 60,
+        "the mode changes the output ({differs} differ)"
+    );
+    // A frame in one call is the one-shot frame.
+    let data = &inputs()[0].1;
+    for level in 5..=12 {
+        let mut c = Compressor::new(level);
+        c.set_libzstd_identical(false);
+        let mut e = StreamEncoder::new(level);
+        e.set_libzstd_identical(false).unwrap();
+        let mut out = vec![0u8; zstd_native::compress_bound(data.len())];
+        let p = e.compress(data, &mut out, EndOp::End).unwrap();
+        assert!(c.compress(data).unwrap() == out[..p.written], "L{level}");
     }
 }
 

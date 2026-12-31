@@ -12,8 +12,8 @@ section.
 ### Changed
 - **zstd-native's own mode** (`set_libzstd_identical(false)`) has its own match
   finder for the strategies `greedy` to `btlazy2` (levels 5 to 12 for large
-  inputs, #195), in one-shot frames on one thread without a dictionary or long
-  distance matching: 0.47-0.93x the time of the default levels at equal size
+  inputs, #195), one-shot and streaming, on one thread without a dictionary or
+  long distance matching: 0.47-0.93x the time of the default levels at equal size
   (Silesia geomean by level and frame size, EPYC 7543). In this mode those
   levels are no longer byte-identical to libzstd's; the default output is
   unchanged.

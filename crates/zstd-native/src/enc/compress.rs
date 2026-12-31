@@ -576,6 +576,9 @@ pub(crate) struct FrameCompressor {
     /// The frame started from a dictionary (its tables are libzstd's: see
     /// [`MatchState::native_fast`]).
     dict_frame: bool,
+    /// The frame uses zstd-native's own match finder, which starts with the
+    /// first content (see [`use_own_finder`](Self::use_own_finder)).
+    own_frame: bool,
     /// `stage`
     pub(super) stage: FrameStage,
     /// `pledgedSrcSizePlusOne - 1`: the frame's content size, if known.
@@ -626,6 +629,7 @@ impl FrameCompressor {
             split: block_splitter_enabled(&cp),
             block_size_max: bsm,
             dict_frame: false,
+            own_frame: false,
             stage: FrameStage::Init,
             pledged,
             consumed: 0,
@@ -718,6 +722,7 @@ impl FrameCompressor {
         self.ms.native_fast = false;
         self.ms.own.on = false;
         self.dict_frame = false;
+        self.own_frame = false;
         self.xxh = Xxh64::new();
     }
 
@@ -1129,6 +1134,9 @@ impl FrameCompressor {
         if self.fparams.checksum {
             self.xxh.update(&buf[start..end]);
         }
+        if self.own_frame && self.consumed == 0 {
+            self.ms.own.start(&self.ms.cparams, &buf[start..end], start);
+        }
         self.ms.update_window(start, end - start);
         if self.ldm_on {
             let l = self.ldm.as_deref_mut().expect("LDM state");
@@ -1214,18 +1222,24 @@ impl FrameCompressor {
         self.compress_block(dst, buf, start, end)
     }
 
+    /// Uses zstd-native's own match finder for the frame just started, if
+    /// it has the own mode (set before) and no dictionary, prefix or long
+    /// distance matching, and the finder serves its parameters. Returns
+    /// whether it does: then every byte the window reaches must stay in one
+    /// piece, right before the next content ([`OwnFinder::slide`]).
+    pub(super) fn use_own_finder(&mut self) -> bool {
+        debug_assert!(self.stage == FrameStage::Init && self.consumed == 0);
+        self.own_frame = self.fparams.native
+            && !self.dict_frame
+            && !self.ldm_on
+            && OwnFinder::serves(&self.ms.cparams);
+        self.own_frame
+    }
+
     /// Compresses `src` as one frame into `dst`; returns the frame size.
     pub(crate) fn compress(&mut self, dst: &mut [u8], src: &[u8]) -> Result<usize> {
         debug_assert_eq!(self.pledged, Some(src.len() as u64));
-        // zstd-native's own match finder: whole frames without a dictionary
-        // or long distance matching.
-        if self.fparams.native
-            && !self.dict_frame
-            && !self.ldm_on
-            && OwnFinder::serves(&self.ms.cparams)
-        {
-            self.ms.own.start(&self.ms.cparams, src, 0);
-        }
+        self.use_own_finder();
         self.compress_end(dst, src, 0, src.len())
     }
 }

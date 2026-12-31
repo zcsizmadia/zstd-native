@@ -515,10 +515,10 @@ impl Compressor {
     ///
     /// The first is a match finder of zstd-native's own for the strategies
     /// `greedy` to `btlazy2` (levels 5 to 12 for inputs over 256 KiB, 4 to 10
-    /// up to 16 KiB), for whole frames ([`Compressor`] with one thread, no
+    /// up to 16 KiB), for frames compressed on one thread (with no
     /// long distance matching and a window of at most 8 MiB): it gives the
-    /// same or a slightly smaller size in less time at most levels. Streaming
-    /// and multithreading keep libzstd's finders at these levels.
+    /// same or a slightly smaller size in less time at most levels.
+    /// Multithreading keeps libzstd's finders at these levels.
     ///
     /// The second is for the `fast` strategy with raw literals
     /// (negative levels, or [`LiteralCompression::Disabled`]):
