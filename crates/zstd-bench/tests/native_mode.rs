@@ -419,6 +419,56 @@ fn multithreaded() {
     }
 }
 
+/// The own match finder in the jobs of multithreaded frames: one-shot and
+/// streamed, whatever the overlap and the job size; the output depends on
+/// neither the number of workers nor what they did before. Jobs that start
+/// in runs and periods have no valid repeat offsets to continue them with.
+#[test]
+fn own_finder_multithreaded() {
+    let mut r = Rng::new(29);
+    let mut reused = Compressor::new(5);
+    reused.set_libzstd_identical(false);
+    let mut differs = 0;
+    for (name, data) in inputs() {
+        let data = data.repeat(2_600_000 / data.len() + 1);
+        for _ in 0..4 {
+            let level = 5 + r.below(11) as i32;
+            let job = [0, 512 << 10, 700_001, 1 << 20][r.below(4) as usize];
+            let overlap = r.below(10) as u32;
+            let wlog = [0, 0, 10, 17, 23][r.below(5) as usize];
+            let what = format!("{name} L{level} job {job} overlap {overlap} wlog {wlog}");
+            let set = |c: &mut Compressor, workers: u32| {
+                c.set_level(level);
+                c.set_workers(workers);
+                c.set_job_size(job);
+                c.set_overlap_log(overlap);
+                c.set_window_log(wlog).unwrap();
+                c.set_checksum(true);
+            };
+            set(&mut reused, 3);
+            let got = reused.compress(&data).unwrap();
+            round_trip(&what, &got, &data);
+            let mut one = Compressor::new(1);
+            one.set_libzstd_identical(false);
+            set(&mut one, 1);
+            assert!(one.compress(&data).unwrap() == got, "{what}: 1 worker");
+            one.set_libzstd_identical(true);
+            differs += usize::from(one.compress(&data).unwrap() != got);
+
+            let mut e = StreamEncoder::new(level);
+            e.set_libzstd_identical(false).unwrap();
+            e.set_workers(2).unwrap();
+            e.set_job_size(job).unwrap();
+            e.set_overlap_log(overlap).unwrap();
+            e.set_window_log(wlog).unwrap();
+            let flush = [0, 0, 5][r.below(3) as usize];
+            let got = stream(&mut e, &data, 150_000, flush, 1 << 17);
+            round_trip(&format!("{what} streamed, flush {flush}"), &got, &data);
+        }
+    }
+    assert!(differs > 20, "{differs} differ");
+}
+
 /// A multithreaded frame with a dictionary keeps libzstd's choices in
 /// every job, not only in the first (the later ones start from a prefix,
 /// without the dictionary's tables).

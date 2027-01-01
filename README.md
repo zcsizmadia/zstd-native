@@ -251,8 +251,8 @@ Silesia corpus against the same level in the default mode, on average:
   can differ more: some repetitive integer data comes out several times
   larger ([#65](https://github.com/zcsizmadia/zstd-native/issues/65)).
 
-Levels 5 to 15 gain on one thread without a dictionary, one-shot and
-streaming. The frames are valid zstd that any decoder reads, but they differ from libzstd's,
+Levels 5 to 15 gain without a dictionary only: one-shot, streaming and
+multithreaded. The frames are valid zstd that any decoder reads, but they differ from libzstd's,
 and can change between zstd-native versions:
 
 ```rust
