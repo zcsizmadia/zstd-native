@@ -635,7 +635,7 @@ fn compressed_size(
         // ZSTD_compress_usingCDict
         let cp = using_cdict_cparams(&cd, src.len() as u64);
         let pledged = Some(src.len() as u64);
-        let f = FrameCompressor::start_frame(fc, cp, Some(&cd), pledged, ldm_auto(&cp));
+        let f = FrameCompressor::start_frame(fc, cp, Some(&cd), pledged, ldm_auto(&cp), false);
         f.set_frame_params(FrameParams::default());
         total += f.compress(&mut dst, src)?;
     }
@@ -665,7 +665,7 @@ impl Stats {
     ) {
         // ZSTD_compressBegin_usingCDict, ZSTD_compressBlock
         let cp = using_cdict_cparams(cd, CONTENTSIZE_UNKNOWN);
-        let f = FrameCompressor::start_frame(fc, cp, Some(cd), None, ldm_auto(&cp));
+        let f = FrameCompressor::start_frame(fc, cp, Some(cd), None, ldm_auto(&cp), false);
         f.set_frame_params(FrameParams::default());
         // A sample larger than the window, or that doesn't compress, isn't
         // counted.

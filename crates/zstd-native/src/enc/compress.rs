@@ -577,8 +577,8 @@ pub(crate) struct FrameCompressor {
     /// [`MatchState::native_fast`]).
     dict_frame: bool,
     /// The frame uses zstd-native's own match finder, which starts with the
-    /// first content (see [`use_own_finder`](Self::use_own_finder)).
-    own_frame: bool,
+    /// first content (see [`start_frame`](Self::start_frame)).
+    pub(super) own_frame: bool,
     /// `stage`
     pub(super) stage: FrameStage,
     /// `pledgedSrcSizePlusOne - 1`: the frame's content size, if known.
@@ -607,20 +607,38 @@ pub(crate) struct FrameCompressor {
 }
 
 impl FrameCompressor {
-    pub(crate) fn new(level: i32, src_size: usize) -> Self {
+    pub(crate) fn new(level: i32, src_size: usize, native: bool) -> Self {
         let cp = one_shot_cparams(level, src_size as u64);
-        Self::with_params(cp, Some(src_size as u64), ldm_auto(&cp))
+        Self::with_params(cp, Some(src_size as u64), ldm_auto(&cp), native)
+    }
+
+    /// Whether a frame with the parameters `cp` uses zstd-native's own match
+    /// finder: in the own mode (`native`, never set with a dictionary), without
+    /// long distance matching, if the finder serves the parameters.
+    fn own_finder_serves(native: bool, ldm: bool, cp: &CParams) -> bool {
+        native && !ldm && OwnFinder::serves(cp)
     }
 
     /// A compressor for a frame of `pledged` bytes (`None`: unknown) with
-    /// the resolved parameters `cp`, with long distance matching if `ldm`.
-    pub(crate) fn with_params(cp: CParams, pledged: Option<u64>, ldm: Option<LdmTuning>) -> Self {
+    /// the resolved parameters `cp`, with long distance matching if `ldm`;
+    /// `native` as in [`start_frame`](Self::start_frame).
+    pub(crate) fn with_params(
+        cp: CParams,
+        pledged: Option<u64>,
+        ldm: Option<LdmTuning>,
+        native: bool,
+    ) -> Self {
+        let own = Self::own_finder_serves(native, ldm.is_some(), &cp);
         let bsm = block_size_max(&cp, pledged.unwrap_or(CONTENTSIZE_UNKNOWN));
         FrameCompressor {
             ldm: ldm.map(|t| Box::new(LdmState::new(&cp, t, bsm))),
             ldm_on: ldm.is_some(),
             cp,
-            ms: MatchState::new(cp),
+            ms: if own {
+                MatchState::new_for_own(cp)
+            } else {
+                MatchState::new(cp)
+            },
             ss: SeqStore::new(bsm, cp.min_match),
             entropy: BlockEntropy::new(),
             rep: REP_START_VALUE,
@@ -629,7 +647,7 @@ impl FrameCompressor {
             split: block_splitter_enabled(&cp),
             block_size_max: bsm,
             dict_frame: false,
-            own_frame: false,
+            own_frame: own,
             stage: FrameStage::Init,
             pledged,
             consumed: 0,
@@ -645,35 +663,40 @@ impl FrameCompressor {
     /// Prepares for a new frame of `src_size` bytes at `level`, reusing the
     /// buffers (libzstd's `ZSTD_resetCCtx_internal` with a clean match state
     /// and `ZSTD_reset_compressedBlockState`).
-    pub(crate) fn reset(&mut self, level: i32, src_size: usize) {
+    pub(crate) fn reset(&mut self, level: i32, src_size: usize, native: bool) {
         let cp = one_shot_cparams(level, src_size as u64);
-        self.reset_with_params(cp, Some(src_size as u64), ldm_auto(&cp), true);
+        self.reset_with_params(cp, Some(src_size as u64), ldm_auto(&cp), true, native);
     }
 
     /// As [`reset`](Self::reset), with resolved parameters, a frame of
     /// `pledged` bytes (`None`: unknown) and long distance matching if
     /// `ldm`. With `keep_indices` (no dictionary follows), the match state
     /// continues its indices when it can
-    /// ([`MatchState::reset_keep_indices`]).
+    /// ([`MatchState::reset_keep_indices`]). `native` as in
+    /// [`start_frame`](Self::start_frame) (and false before a dictionary).
     pub(crate) fn reset_with_params(
         &mut self,
         cp: CParams,
         pledged: Option<u64>,
         ldm: Option<LdmTuning>,
         keep_indices: bool,
+        native: bool,
     ) {
+        let own = Self::own_finder_serves(native, ldm.is_some(), &cp);
         let use_row = row_match_finder_used(
             cp.strategy,
             resolve_row_match_finder_mode(ParamSwitch::Auto, &cp),
         );
-        self.reset_full(cp, pledged, use_row, &cp, ldm, keep_indices);
+        self.reset_full(cp, pledged, use_row, &cp, ldm, keep_indices, own);
     }
 
     /// `ZSTD_resetCCtx_internal`: [`reset_with_params`](Self::reset_with_params)
     /// with the row match finder use given and the post-block splitter
     /// resolved from the frame's parameters `frame_cp` (with a CDict, `cp`
     /// holds the CDict's table parameters instead, from which the LDM
-    /// parameters are derived too).
+    /// parameters are derived too). `own`: zstd-native's own match finder
+    /// searches the frame.
+    #[allow(clippy::too_many_arguments)]
     fn reset_full(
         &mut self,
         cp: CParams,
@@ -682,6 +705,7 @@ impl FrameCompressor {
         frame_cp: &CParams,
         ldm: Option<LdmTuning>,
         keep_indices: bool,
+        own: bool,
     ) {
         let bsm = block_size_max(&cp, pledged.unwrap_or(CONTENTSIZE_UNKNOWN));
         self.ldm_on = ldm.is_some();
@@ -692,7 +716,9 @@ impl FrameCompressor {
             }
         }
         self.cp = cp;
-        if keep_indices {
+        if own {
+            self.ms.reset_for_own(cp, use_row);
+        } else if keep_indices {
             self.ms.reset_keep_indices(cp, use_row);
         } else {
             self.ms.reset_with(cp, use_row, false);
@@ -722,7 +748,7 @@ impl FrameCompressor {
         self.ms.native_fast = false;
         self.ms.own.on = false;
         self.dict_frame = false;
-        self.own_frame = false;
+        self.own_frame = own;
         self.xxh = Xxh64::new();
     }
 
@@ -731,6 +757,7 @@ impl FrameCompressor {
     /// header is written.
     pub(crate) fn set_frame_params(&mut self, fp: FrameParams) {
         debug_assert!(self.stage == FrameStage::Init && self.consumed == 0);
+        debug_assert!(fp.native || !self.own_frame);
         self.fparams = fp;
         let dict = self.dict_frame;
         self.set_job_params(fp.literals, fp.native, dict);
@@ -768,15 +795,20 @@ impl FrameCompressor {
     /// `cdict` module) or loads its content into tables with the frame's
     /// parameters. Reuses `slot`'s compressor, or makes one. With `ldm`,
     /// long distance matching is enabled; a raw-content dictionary loaded
-    /// into the tables is loaded into the LDM table too.
+    /// into the tables is loaded into the LDM table too. `native`: the
+    /// frame may use zstd-native's own match finder. Then, if
+    /// [`own_frame`](Self::own_frame) says it does, every byte the window
+    /// reaches must stay in one piece, right before the next content
+    /// ([`OwnFinder::slide`]).
     pub(crate) fn start_frame<'a>(
         slot: &'a mut Option<Box<FrameCompressor>>,
         frame_cp: CParams,
         cdict: Option<&Arc<CDict>>,
         pledged: Option<u64>,
         ldm: Option<LdmTuning>,
+        native: bool,
     ) -> &'a mut FrameCompressor {
-        Self::start_frame_impl(slot, frame_cp, cdict, pledged, ldm, true)
+        Self::start_frame_impl(slot, frame_cp, cdict, pledged, ldm, true, native)
     }
 
     /// As [`start_frame`](Self::start_frame) without a dictionary, for a
@@ -789,7 +821,7 @@ impl FrameCompressor {
         pledged: Option<u64>,
         ldm: Option<LdmTuning>,
     ) -> &mut FrameCompressor {
-        Self::start_frame_impl(slot, frame_cp, None, pledged, ldm, false)
+        Self::start_frame_impl(slot, frame_cp, None, pledged, ldm, false, false)
     }
 
     fn start_frame_impl<'a>(
@@ -799,13 +831,15 @@ impl FrameCompressor {
         pledged: Option<u64>,
         ldm: Option<LdmTuning>,
         keep_indices: bool,
+        native: bool,
     ) -> &'a mut FrameCompressor {
+        let native = native && cdict.is_none();
         let fc = match slot {
             Some(f) => f,
             None => {
                 // (no LDM tables yet: the reset below makes them)
                 let f = slot.insert(Box::new(FrameCompressor::with_params(
-                    frame_cp, pledged, None,
+                    frame_cp, pledged, None, native,
                 )));
                 // a new context: its one reset below must advance the hash
                 // salt from 0
@@ -823,7 +857,13 @@ impl FrameCompressor {
                 }
             }
             _ => {
-                fc.reset_with_params(frame_cp, pledged, ldm, keep_indices && cdict.is_none());
+                fc.reset_with_params(
+                    frame_cp,
+                    pledged,
+                    ldm,
+                    keep_indices && cdict.is_none(),
+                    native,
+                );
                 if let Some(cd) = cdict {
                     // ZSTD_compress_insertDictionary
                     cd.load_into(&mut fc.ms);
@@ -865,7 +905,7 @@ impl FrameCompressor {
         // ZSTDcrp_makeClean with ZSTDirp_continue (no loaded dictionary
         // size): the context's indices continue, its tables aren't zeroed
         // again when their size is unchanged.
-        self.reset_full(cp, pledged, cd.use_row, &frame_cp, ldm, true);
+        self.reset_full(cp, pledged, cd.use_row, &frame_cp, ldm, true, false);
         debug_assert!(self.cp.strategy == cd.cparams.strategy);
         // don't even attach dictionaries with no contents
         if cd.has_window_content() {
@@ -912,7 +952,7 @@ impl FrameCompressor {
     ) {
         let mut cp = cd.cparams;
         cp.window_log = frame_cp.window_log;
-        self.reset_full(cp, pledged, cd.use_row, &frame_cp, ldm, false);
+        self.reset_full(cp, pledged, cd.use_row, &frame_cp, ldm, false, false);
         let ms = &mut self.ms;
         let src = &cd.ms;
         // copy tables, removing the tags of a fast or dfast CDict's
@@ -1206,7 +1246,7 @@ impl FrameCompressor {
         start: usize,
         end: usize,
     ) -> Result<usize> {
-        debug_assert!(self.first_block);
+        debug_assert!(self.first_block && !self.own_frame);
         if end - start > self.block_size_max {
             return Err(Error::SrcSizeWrong);
         }
@@ -1222,24 +1262,9 @@ impl FrameCompressor {
         self.compress_block(dst, buf, start, end)
     }
 
-    /// Uses zstd-native's own match finder for the frame just started, if
-    /// it has the own mode (set before) and no dictionary, prefix or long
-    /// distance matching, and the finder serves its parameters. Returns
-    /// whether it does: then every byte the window reaches must stay in one
-    /// piece, right before the next content ([`OwnFinder::slide`]).
-    pub(super) fn use_own_finder(&mut self) -> bool {
-        debug_assert!(self.stage == FrameStage::Init && self.consumed == 0);
-        self.own_frame = self.fparams.native
-            && !self.dict_frame
-            && !self.ldm_on
-            && OwnFinder::serves(&self.ms.cparams);
-        self.own_frame
-    }
-
     /// Compresses `src` as one frame into `dst`; returns the frame size.
     pub(crate) fn compress(&mut self, dst: &mut [u8], src: &[u8]) -> Result<usize> {
         debug_assert_eq!(self.pledged, Some(src.len() as u64));
-        self.use_own_finder();
         self.compress_end(dst, src, 0, src.len())
     }
 }
@@ -1342,10 +1367,10 @@ pub(crate) fn compress_to_slice_with(
             if fresh {
                 f.ms.clear_hash_salt();
             }
-            f.reset(level, src.len());
+            f.reset(level, src.len(), fp.native);
             f
         }
-        None => fc.insert(Box::new(FrameCompressor::new(level, src.len()))),
+        None => fc.insert(Box::new(FrameCompressor::new(level, src.len(), fp.native))),
     };
     fc.set_frame_params(fp);
     fc.compress(dst, src)
@@ -1389,7 +1414,7 @@ pub(crate) fn compress_dict_to_slice_with(
         f.ms.clear_hash_salt();
     }
     let ldm = ov.ldm_enabled(&frame_cp);
-    let fc = FrameCompressor::start_frame(fc, frame_cp, cd.as_ref(), pledged, ldm);
+    let fc = FrameCompressor::start_frame(fc, frame_cp, cd.as_ref(), pledged, ldm, fp.native);
     fc.set_frame_params(fp);
     fc.compress(dst, src)
 }

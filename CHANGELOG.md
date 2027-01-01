@@ -9,6 +9,14 @@ section.
 
 ## [Unreleased]
 
+### Performance
+- zstd-native's own mode (`set_libzstd_identical(false)`) no longer allocates
+  libzstd's match finder tables for the frames its own finder searches. A new
+  `Compressor` per frame is about 2% faster on 4 and 64 KiB frames at levels 5
+  to 9, and 7% at level 12 on 8 MiB (EPYC 7543). It reserves less address
+  space (level 12: 15 instead of 60 MB); on Linux, the memory actually used
+  hardly changes, since the tables were never touched.
+
 ## [0.5.2+zstd.1.6.0]
 
 Faster compression at levels 5 to 15 in zstd-native's own mode. The API and

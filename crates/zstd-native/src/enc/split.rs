@@ -762,7 +762,7 @@ mod tests {
         const SRC_SIZE: usize = 128_000;
         const NB_SEQ: usize = 38_400;
         let src = alloc::vec![0u8; SRC_SIZE];
-        let mut fc = FrameCompressor::new(19, SRC_SIZE);
+        let mut fc = FrameCompressor::new(19, SRC_SIZE, false);
         let mut next_rep = fc.rep;
         let mut pos = 0;
         for i in 0..NB_SEQ {
@@ -778,7 +778,7 @@ mod tests {
 
         // The splits alone, on a copy (the estimates update the entropy
         // tables).
-        let mut probe = FrameCompressor::new(19, SRC_SIZE);
+        let mut probe = FrameCompressor::new(19, SRC_SIZE, false);
         core::mem::swap(&mut probe.ss, &mut fc.ss);
         let mut partitions = [0u32; MAX_NB_BLOCK_SPLITS + 1];
         assert_eq!(

@@ -819,9 +819,16 @@ impl StreamEncoder {
                 return Ok(());
             }
         }
-        let fc = FrameCompressor::start_frame(&mut self.fc, cp, cd.as_ref(), self.pledged, ldm);
+        let fc = FrameCompressor::start_frame(
+            &mut self.fc,
+            cp,
+            cd.as_ref(),
+            self.pledged,
+            ldm,
+            fp.native,
+        );
         fc.set_frame_params(fp);
-        self.own = fc.use_own_finder();
+        self.own = fc.own_frame;
         let bsm = fc.block_size_max;
         let pledged = self.pledged.unwrap_or(CONTENTSIZE_UNKNOWN);
         let window_size = (1u64 << cp.window_log).min(pledged).max(1) as usize;

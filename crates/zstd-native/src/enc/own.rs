@@ -1043,6 +1043,38 @@ mod tests {
         }
     }
 
+    /// Own frames make none of libzstd's tables, free those that don't fit
+    /// the parameters, and keep those that do; frames with libzstd's finders
+    /// in between come out as from a new context.
+    #[test]
+    fn libzstd_tables() {
+        let d = data(2500);
+        let mut c = own(5);
+        let len = |c: &Compressor| {
+            let ms = &c.inner.as_ref().unwrap().ms;
+            [
+                ms.hash_table.len(),
+                ms.chain_table.len() + ms.tag_table.len(),
+            ]
+        };
+        check(&mut c, 5, &d);
+        assert_eq!(len(&c), [0, 0]);
+        for (level, freed) in [(6, false), (7, true), (9, false)] {
+            c.set_level(level);
+            c.set_libzstd_identical(true);
+            assert!(c.compress(&d).unwrap() == crate::compress(&d, level).unwrap());
+            let made = len(&c);
+            assert!(made[0] > 0 && made[1] > 0);
+            c.set_libzstd_identical(false);
+            check(&mut c, if freed { 5 } else { level }, &d);
+            assert_eq!(len(&c), if freed { [0, 0] } else { made });
+            c.set_level(level);
+            c.set_libzstd_identical(true);
+            assert!(c.compress(&d).unwrap() == crate::compress(&d, level).unwrap());
+            c.set_libzstd_identical(false);
+        }
+    }
+
     /// A frame that would pass the 24-bit numbers lowers them first.
     #[test]
     fn rebase() {
