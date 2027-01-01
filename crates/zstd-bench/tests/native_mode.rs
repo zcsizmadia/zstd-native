@@ -12,7 +12,8 @@ use zstd_bench::{
     short_period_corpus, source_corpus,
 };
 use zstd_native::{
-    Compressor, Dictionary, EndOp, LiteralCompression, LongDistanceMatching, StreamEncoder,
+    Compressor, Dictionary, EncoderDictionary, EndOp, LiteralCompression, LongDistanceMatching,
+    StreamEncoder,
 };
 
 /// Inputs from incompressible to highly repetitive, and mixes of them.
@@ -491,6 +492,91 @@ fn multithreaded_dictionary() {
         got == cc.compress(&data).unwrap(),
         "L-2 mt with a dictionary"
     );
+}
+
+/// The own match finder with a dictionary, one-shot: raw content and trained
+/// ones from 8 bytes up, at every level it serves, for frames smaller and
+/// larger than the dictionary and the window; contexts and dictionaries that
+/// were used before give the bytes of new ones.
+#[test]
+fn own_finder_dictionary() {
+    let mut r = Rng::new(31);
+    let mut reused = Compressor::new(5);
+    reused.set_libzstd_identical(false);
+    let (mut differs, mut same) = (0, 0);
+    for (name, data) in inputs() {
+        let samples: Vec<&[u8]> = data.chunks(1000).take(300).collect();
+        let trained = zstd_native::train_dictionary(&samples, 20_000).ok();
+        for case in 0..24 {
+            let dict = match &trained {
+                Some(t) if case % 3 == 0 => &t[..],
+                _ => {
+                    let at = r.below(data.len() as u64 / 2) as usize;
+                    let bits = 3 + r.below(15);
+                    let len = 8 + r.below(1 << bits) as usize;
+                    &data[at..data.len().min(at + len)]
+                }
+            };
+            let level = 5 + r.below(8) as i32;
+            let wlog = [0, 0, 0, 10, 14, 17][r.below(6) as usize];
+            let prepared = EncoderDictionary::new(dict, level).unwrap();
+            if case % 2 == 0 {
+                reused.set_prepared_dictionary(&prepared);
+            } else {
+                reused.set_level(level);
+                reused.set_dictionary(dict).unwrap();
+            }
+            reused.set_window_log(wlog).unwrap();
+            for _ in 0..4 {
+                let at = r.below(data.len() as u64) as usize;
+                let bits = 3 + r.below(18);
+                let len = r.below(1 << bits) as usize;
+                let src = &data[at..data.len().min(at + len)];
+                let what = format!(
+                    "{name} L{level} dict {} wlog {wlog} at {at} len {}",
+                    dict.len(),
+                    src.len()
+                );
+                let got = reused.compress(src).unwrap();
+                let back = zstd::bulk::Decompressor::with_dictionary(dict)
+                    .unwrap()
+                    .decompress(&got, src.len().max(1));
+                assert!(back.as_deref().ok() == Some(src), "{what}: libzstd");
+                let d = Dictionary::new(dict).unwrap();
+                let back = zstd_native::Decompressor::with_dictionary(d).decompress(&got);
+                assert!(back.as_deref().ok() == Some(src), "{what}: zstd-native");
+                let new = |identical| {
+                    let mut c = if case % 2 == 0 {
+                        Compressor::with_prepared_dictionary(
+                            &EncoderDictionary::new(dict, level).unwrap(),
+                        )
+                    } else {
+                        Compressor::with_dictionary(level, dict).unwrap()
+                    };
+                    c.set_window_log(wlog).unwrap();
+                    c.set_libzstd_identical(identical);
+                    c.compress(src).unwrap()
+                };
+                assert!(new(false) == got, "{what}: new context");
+                let c = new(true);
+                if c == got {
+                    same += 1;
+                } else {
+                    differs += 1;
+                }
+                // too small a buffer is an error, and the next frame is right
+                if got.len() > 20 {
+                    let mut small = vec![0; got.len() - 1];
+                    assert!(reused.compress_to_slice(src, &mut small).is_err(), "{what}");
+                    assert!(
+                        reused.compress(src).unwrap() == got,
+                        "{what}: after an error"
+                    );
+                }
+            }
+        }
+    }
+    assert!(differs > 300, "{differs} differ, {same} are the same");
 }
 
 /// A frame with long distance matching after one whose last block had

@@ -24,6 +24,14 @@
 //! cleared between frames, and a reused context finds the same matches as
 //! a new one. Before a block could reach 2^24, all numbers are lowered
 //! ([`OwnFinder::rebase`]); 0 is an empty entry.
+//!
+//! # Dictionaries
+//!
+//! The dictionary's content comes right before the frame's in the buffer.
+//! For frames that aren't much larger, its positions are in tables of its
+//! own ([`DictTables`]), made once, which are searched after the frame's;
+//! for others they are put into the frame's tables
+//! ([`OwnFinder::load_prefix`]).
 #![allow(unsafe_code)]
 
 use super::fast::log2_fp8;
@@ -31,6 +39,7 @@ use super::params::{BLOCKSIZE_MAX, CParams, Strategy};
 use super::seq_store::{REP_NUM, SeqStore, count, read_le64, read32};
 use super::table::Table;
 use crate::cpu::prefetch_l1;
+use alloc::sync::Arc;
 use core::hint::select_unpredictable;
 
 /// Bits of an entry's position number, and of its tag.
@@ -38,6 +47,7 @@ const NUM_BITS: u32 = 24;
 const TAG_BITS: u32 = 8;
 /// The largest window the 24-bit numbers serve.
 const MAX_WINDOW_LOG: u32 = 23;
+pub(crate) const MAX_WINDOW: usize = 1 << MAX_WINDOW_LOG;
 /// Bytes between two decisions on using the long table.
 const SPAN: usize = 8 << 10;
 /// The distance, in positions, of the table prefetch.
@@ -45,6 +55,9 @@ const PREFETCH_AHEAD: usize = 16;
 /// Tables of together at least this many entries are prefetched (1 MiB: they
 /// exceed the L2 cache).
 const PREFETCH_MIN_ENTRIES: usize = 1 << 18;
+/// Dictionaries of at least this many bytes have their rows prefetched: 2-4%
+/// faster at 110 KiB, no gain at 16 KiB (#195).
+const DICT_PREFETCH_MIN: usize = 64 << 10;
 /// How far past the positions a window limit was computed for the search may
 /// go with it.
 const MARGIN: usize = 32;
@@ -64,6 +77,50 @@ const INDEX_TAIL: usize = 32;
 const PRIME8: u64 = 0xCF1B_BCDC_B7A5_6463;
 const PRIME_SHORT: u64 = 0x9E37_79B1_85EB_CA87;
 
+/// The tables of a dictionary's content, in which a position's number is
+/// the position in the content plus 1.
+#[derive(Debug)]
+pub(crate) struct DictTables {
+    short: Table<u32>,
+    long: Table<u32>,
+    short_log: u32,
+    long_log: u32,
+    ways: (u8, u8),
+    step: usize,
+    short_shift: u32,
+    /// The bytes of the content.
+    len: usize,
+}
+
+impl DictTables {
+    /// The tables of `content`, for frames with the search of `cp` (the
+    /// dictionary's parameters).
+    pub(crate) fn new(cp: &CParams, content: &[u8]) -> Self {
+        let mut f = OwnFinder::default();
+        // Half the rows of a frame of this size: 2-9% faster (fewer cache
+        // misses), for at most 0.4% in size (#195).
+        f.start_sized(cp, content, 0, 1);
+        debug_assert!(f.first == 1);
+        f.load_prefix(content, 0, content.len());
+        DictTables {
+            short: f.short,
+            long: f.long,
+            short_log: f.short_log,
+            long_log: f.long_log,
+            ways: f.ways,
+            step: f.step,
+            short_shift: f.short_shift,
+            len: content.len(),
+        }
+    }
+
+    /// The size of the tables in bytes.
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        4 * (self.short.len() + self.long.len())
+    }
+}
+
 /// See the module docs.
 #[derive(Debug, Default)]
 pub(crate) struct OwnFinder {
@@ -81,8 +138,13 @@ pub(crate) struct OwnFinder {
     short_shift: u32,
     window: u32,
     /// The lowest number a match may have (at least 1): the frame's first
-    /// byte, or the first one still in the buffer.
+    /// byte (or its dictionary's), or the first one still in the buffer.
     first: u32,
+    /// The lowest number of the frame's in the tables: above `first` with
+    /// `dict`.
+    first_in: u32,
+    /// The tables of the frame's dictionary, while they are of use.
+    dict: Option<Arc<DictTables>>,
     /// The buffer position of number 0 (wrapping).
     origin: usize,
     /// The first position not yet in the tables.
@@ -158,14 +220,81 @@ impl OwnFinder {
     /// Starts a frame whose first byte is at `start` of the buffer; `src`
     /// is its content, or the first part of it.
     pub(crate) fn start(&mut self, cp: &CParams, src: &[u8], start: usize) {
+        self.start_sized(cp, src, start, 0);
+    }
+
+    /// [`start`](Self::start) with `1 / 2^less` of the rows.
+    fn start_sized(&mut self, cp: &CParams, src: &[u8], start: usize, less: u32) {
         debug_assert!(Self::serves(cp));
         let (s, l, step) = shape(cp);
         self.ways = (s, l);
         self.step = step;
+        self.size_tables(cp.window_log, less);
+        self.short_shift = 64 - 8 * short_key_len(cp.window_log, src);
+        self.window = 1 << cp.window_log;
+        self.dict = None;
+        self.first = self.end_num.max(1);
+        self.first_in = self.first;
+        self.origin = start.wrapping_sub(self.first as usize);
+        self.next = start;
+        self.done = 0;
+        self.use_long = true;
+        self.on = true;
+    }
+
+    /// Starts a frame of `size` bytes whose dictionary is the first `len`
+    /// bytes of the buffer, followed by the frame's content. With `dict`,
+    /// the dictionary's tables are searched too; else the dictionary is to
+    /// be loaded with [`load_prefix`](Self::load_prefix), and `cp` and the
+    /// content `src` are as for [`start`](Self::start).
+    pub(crate) fn start_with_dict(
+        &mut self,
+        cp: &CParams,
+        src: &[u8],
+        len: usize,
+        size: usize,
+        dict: Option<Arc<DictTables>>,
+    ) {
+        if let Some(d) = dict {
+            debug_assert!(d.len == len && len >= 8);
+            (self.ways, self.step) = (d.ways, d.step);
+            self.short_shift = d.short_shift;
+            self.size_tables(
+                (usize::BITS - size.leading_zeros()).clamp(6, cp.window_log.max(6)),
+                0,
+            );
+            // The dictionary's numbers may be those of earlier frames: only
+            // the frame's own positions go into its tables.
+            self.first_in = self.end_num.max(len as u32 + 1);
+            self.first = self.first_in - len as u32;
+            self.origin = 0usize.wrapping_sub(self.first as usize);
+            // (the last positions of the dictionary have no 8 bytes in it)
+            self.next = len - 7;
+            self.done = 0;
+            self.use_long = true;
+            self.on = true;
+            self.dict = Some(d);
+        } else {
+            self.start(cp, src, 0);
+        }
+        // All of the dictionary is in reach as long as the frame is within
+        // the window, whatever the distance.
+        self.window = if size <= 1 << cp.window_log {
+            (len + size).max(1 << 10) as u32
+        } else {
+            1 << cp.window_log
+        };
+        debug_assert!(self.window <= 1 << MAX_WINDOW_LOG);
+    }
+
+    /// Sizes the tables for a window of `2^window_log` bytes, with
+    /// `1 / 2^less` of the rows.
+    fn size_tables(&mut self, window_log: u32, less: u32) {
+        let (s, l) = self.ways;
         // Up to 2^17 rows (2^18 of the short key for windows over 512 KiB),
         // in tables of at most twice as many entries as window positions.
-        let log = |ways: u8, max: u32| (cp.window_log + 1 - ways.trailing_zeros()).min(max);
-        self.short_log = log(s, if cp.window_log > 19 { 18 } else { 17 });
+        let log = |ways: u8, max: u32| (window_log + 1 - ways.trailing_zeros()).min(max) - less;
+        self.short_log = log(s, if window_log > 19 { 18 } else { 17 });
         self.long_log = log(l, 17);
         for (t, rows, ways) in [
             (&mut self.short, self.short_log, s),
@@ -176,19 +305,12 @@ impl OwnFinder {
                 t.reset_zeroed(n);
             }
         }
-        self.short_shift = 64 - 8 * short_key_len(cp.window_log, src);
-        self.window = 1 << cp.window_log;
-        self.first = self.end_num.max(1);
-        self.origin = start.wrapping_sub(self.first as usize);
-        self.next = start;
-        self.done = 0;
-        self.use_long = true;
-        self.on = true;
     }
 
     /// Puts the positions of the prefix `buf[start..end]` into the tables,
     /// where `start` is that of [`start`](Self::start): the end of a
-    /// multithreaded frame's previous job, which the frame's content follows.
+    /// multithreaded frame's previous job, or a dictionary, which the
+    /// frame's content follows.
     pub(crate) fn load_prefix(&mut self, buf: &[u8], start: usize, end: usize) {
         assert!(self.on && start <= end && end <= buf.len());
         debug_assert!(self.next == start && self.done == 0);
@@ -216,10 +338,14 @@ impl OwnFinder {
 
     /// The buffer's content from `by` on was moved to its start: the frame
     /// goes on there, and nothing before it is used any more. At least the
-    /// window's bytes before the next block must be left.
+    /// window's bytes before the next block must be left. (A dictionary is
+    /// then out of reach.)
     pub(crate) fn slide(&mut self, by: usize) {
-        let num = by.wrapping_sub(self.origin) as u32;
+        // (below 0 when the numbers were lowered past it)
+        let num = (by.wrapping_sub(self.origin) as isize).max(0) as u32;
         self.first = self.first.max(num);
+        self.first_in = self.first_in.max(num);
+        self.dict = None;
         self.origin = self.origin.wrapping_sub(by);
         self.next = self.next.saturating_sub(by);
     }
@@ -238,6 +364,7 @@ impl OwnFinder {
             }
         }
         self.first = self.first.saturating_sub(delta).max(1);
+        self.first_in = self.first_in.saturating_sub(delta).max(1);
         self.origin = self.origin.wrapping_add(delta as usize);
     }
 }
@@ -328,6 +455,7 @@ fn block<const S: usize, const L: usize>(
     assert!(end.wrapping_sub(f.origin) < 1 << NUM_BITS);
     ss.reserve(end - start);
     let t = tables::<S, L>(f, buf);
+    let d = dict_rows::<S, L>(f, start);
     let (first, window) = (f.first as usize, f.window as usize);
     let num = |pos: usize| pos.wrapping_sub(f.origin);
     // The last positions of the previous block had no 8 bytes to hash.
@@ -337,12 +465,16 @@ fn block<const S: usize, const L: usize>(
     }
     let mut at = Parse {
         anchor: num(start),
-        rep: rep.map(|r| if r == 0 { NO_REP } else { r }),
+        // (one of a dictionary may reach back further than the window)
+        rep: rep.map(|r| if r == 0 || r > f.window { NO_REP } else { r }),
         covered: 0,
         long: 0,
     };
+    let with_dict = d.end != 0;
     let lim = Limits {
+        dict: d,
         first,
+        first_in: f.first_in as usize,
         window,
         end: num(end),
         origin: f.origin,
@@ -356,11 +488,23 @@ fn block<const S: usize, const L: usize>(
         let more = unsafe {
             match (wide, f.use_long) {
                 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
-                (true, true) => span_avx2::<S, L, true>(&t, &lim, &mut at, ss, buf),
+                (true, true) if with_dict => {
+                    span_avx2::<S, L, true, true>(&t, &lim, &mut at, ss, buf)
+                }
                 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
-                (true, false) => span_avx2::<S, L, false>(&t, &lim, &mut at, ss, buf),
-                (_, true) => span_any::<S, L, true>(&t, &lim, &mut at, ss, buf),
-                (_, false) => span_any::<S, L, false>(&t, &lim, &mut at, ss, buf),
+                (true, false) if with_dict => {
+                    span_avx2::<S, L, false, true>(&t, &lim, &mut at, ss, buf)
+                }
+                (_, true) if with_dict => span_any::<S, L, true, true>(&t, &lim, &mut at, ss, buf),
+                (_, false) if with_dict => {
+                    span_any::<S, L, false, true>(&t, &lim, &mut at, ss, buf)
+                }
+                #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+                (true, true) => span_avx2::<S, L, true, false>(&t, &lim, &mut at, ss, buf),
+                #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+                (true, false) => span_avx2::<S, L, false, false>(&t, &lim, &mut at, ss, buf),
+                (_, true) => span_any::<S, L, true, false>(&t, &lim, &mut at, ss, buf),
+                (_, false) => span_any::<S, L, false, false>(&t, &lim, &mut at, ss, buf),
             }
         };
         if !more {
@@ -398,8 +542,11 @@ struct Parse {
 }
 
 /// What stays the same in a block (positions as numbers).
-struct Limits {
+struct Limits<const S: usize, const L: usize> {
+    dict: DictRows<S, L>,
     first: usize,
+    /// The lowest number in the tables.
+    first_in: usize,
     window: usize,
     end: usize,
     origin: usize,
@@ -476,6 +623,129 @@ impl<const S: usize, const L: usize> Tables<S, L> {
                 }
             }
         }
+    }
+}
+
+/// The dictionary's tables ([`DictTables`]) for one block: an entry's
+/// number in the block is its number in them plus `shift`.
+struct DictRows<const S: usize, const L: usize> {
+    short: *const [u32; S],
+    long: *const [u32; L],
+    short_shr: u32,
+    long_shr: u32,
+    short_mul: u64,
+    shift: isize,
+    /// The number after the dictionary's last; 0 without one.
+    end: usize,
+    /// Prefetch the rows of positions ahead.
+    prefetch: bool,
+}
+
+/// What the dictionary's rows hold for a position: its rows, and which
+/// entries have the right tag, as bit masks.
+#[derive(Clone, Copy)]
+struct DictHits {
+    short: *const u32,
+    long: *const u32,
+    smask: u32,
+    lmask: u32,
+}
+
+/// The rows of the dictionary of `f` for a block at `start`, if any of it
+/// is in reach.
+fn dict_rows<const S: usize, const L: usize>(f: &OwnFinder, start: usize) -> DictRows<S, L> {
+    let none = DictRows {
+        short: core::ptr::null(),
+        long: core::ptr::null(),
+        short_shr: 0,
+        long_shr: 0,
+        short_mul: 0,
+        shift: 0,
+        end: 0,
+        prefetch: false,
+    };
+    let Some(d) = f
+        .dict
+        .as_deref()
+        .filter(|d| start < d.len + f.window as usize)
+    else {
+        return none;
+    };
+    // These make the raw-pointer accesses of `DictRows` sound.
+    assert!(d.ways == (S as u8, L as u8) && d.short_shift == f.short_shift);
+    assert!(d.short.len() >= S << d.short_log && d.long.len() >= L << d.long_log);
+    assert!((1..=31).contains(&d.short_log) && (1..=31).contains(&d.long_log));
+    assert!(d.len <= start);
+    DictRows {
+        short: d.short.as_ptr().cast(),
+        long: d.long.as_ptr().cast(),
+        short_shr: 64 - d.short_log - TAG_BITS,
+        long_shr: 64 - d.long_log - TAG_BITS,
+        short_mul: PRIME_SHORT << d.short_shift,
+        // The position `e - 1` has the number `e - 1 - origin`.
+        shift: 0usize.wrapping_sub(f.origin).wrapping_sub(1) as isize,
+        end: d.len + 1,
+        prefetch: d.len >= DICT_PREFETCH_MIN,
+    }
+}
+
+impl<const S: usize, const L: usize> DictRows<S, L> {
+    /// The hashes of the keys at the start of `word`, as in [`Look`].
+    #[inline(always)]
+    fn hashes(&self, word: u64) -> (usize, usize) {
+        (
+            (word.wrapping_mul(self.short_mul) >> self.short_shr) as usize,
+            (word.wrapping_mul(PRIME8) >> self.long_shr) as usize,
+        )
+    }
+
+    /// Searches the rows of `word` for entries of numbers from `low` on.
+    ///
+    /// # Safety
+    /// There is a dictionary (`end != 0`), and with `WIDE` the CPU has AVX2.
+    #[inline(always)]
+    unsafe fn search<const BOTH: bool, const WIDE: bool>(&self, word: u64, low: usize) -> DictHits {
+        let (s, l) = self.hashes(word);
+        let from = ((low as isize - self.shift).max(1) as usize).min(self.end);
+        let reach = (self.end - from) as u32;
+        // SAFETY: a hash's bits over the tag are a row's number.
+        unsafe {
+            let short = self.short.add(s >> TAG_BITS);
+            let long = self.long.add(l >> TAG_BITS);
+            DictHits {
+                short: short.cast(),
+                long: long.cast(),
+                smask: hits::<S, WIDE>(short, key(s, from), reach),
+                lmask: if BOTH {
+                    hits::<L, WIDE>(long, key(l, from), reach)
+                } else {
+                    0
+                },
+            }
+        }
+    }
+
+    /// Prefetches the rows of a position some way after `at`.
+    ///
+    /// # Safety
+    /// 8 bytes at number `last >= at` of `base` must be readable.
+    #[inline(always)]
+    unsafe fn ahead<const BOTH: bool>(&self, base: *const u8, at: usize, last: usize) {
+        if self.prefetch {
+            // SAFETY: per the caller.
+            let word = unsafe { read_le64(base.wrapping_add((at + PREFETCH_AHEAD).min(last))) };
+            let (s, l) = self.hashes(word);
+            prefetch_l1(self.short.wrapping_add(s >> TAG_BITS).cast());
+            if BOTH {
+                prefetch_l1(self.long.wrapping_add(l >> TAG_BITS).cast());
+            }
+        }
+    }
+
+    /// The number of the block that `entry` is.
+    #[inline(always)]
+    fn number(&self, entry: u32) -> usize {
+        ((entry & ((1 << NUM_BITS) - 1)) as isize + self.shift) as usize
     }
 }
 
@@ -618,15 +888,15 @@ const PAST: usize = 8;
 /// # Safety
 /// As [`span`].
 #[inline(never)]
-unsafe fn span_any<const S: usize, const L: usize, const BOTH: bool>(
+unsafe fn span_any<const S: usize, const L: usize, const BOTH: bool, const DICT: bool>(
     t: &Tables<S, L>,
-    lim: &Limits,
+    lim: &Limits<S, L>,
     p: &mut Parse,
     ss: &mut SeqStore,
     buf: &[u8],
 ) -> bool {
     // SAFETY: per the caller.
-    unsafe { span::<S, L, BOTH, false>(t, lim, p, ss, buf) }
+    unsafe { span::<S, L, BOTH, false, DICT>(t, lim, p, ss, buf) }
 }
 
 /// [`span`] with AVX2, BMI1, BMI2 and LZCNT.
@@ -636,42 +906,52 @@ unsafe fn span_any<const S: usize, const L: usize, const BOTH: bool>(
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
 #[inline(never)]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-unsafe fn span_avx2<const S: usize, const L: usize, const BOTH: bool>(
+unsafe fn span_avx2<const S: usize, const L: usize, const BOTH: bool, const DICT: bool>(
     t: &Tables<S, L>,
-    lim: &Limits,
+    lim: &Limits<S, L>,
     p: &mut Parse,
     ss: &mut SeqStore,
     buf: &[u8],
 ) -> bool {
     // SAFETY: per the caller.
-    unsafe { span::<S, L, BOTH, true>(t, lim, p, ss, buf) }
+    unsafe { span::<S, L, BOTH, true, DICT>(t, lim, p, ss, buf) }
 }
 
 /// Parses [`SPAN`] bytes or a little more; without `BOTH`, with the short
-/// table only. Returns whether the block goes on.
+/// table only; with `DICT`, also searches the dictionary's rows. Returns
+/// whether the block goes on.
 ///
 /// # Safety
-/// `t` is as its docs say, with entries only of numbers below `lim.first`
-/// (never used) or of bytes of the frame before `p.anchor`; the frame's
+/// `t` and, with `DICT`, `lim.dict` are as their docs say, `t` with entries only of
+/// numbers below `lim.first_in >= lim.first` (never used) or of bytes of the frame before `p.anchor`; the frame's
 /// bytes from `lim.first` to `lim.end` are in `buf`, `p.anchor` is one of
 /// them, `lim.end - lim.first >= 8`, the repeat offsets reach no byte before
 /// `lim.first` from `p.anchor` (but for the frame's initial ones), and `ss`
 /// has room for the rest of the block.
 #[inline(always)]
-unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: bool>(
+unsafe fn span<
+    const S: usize,
+    const L: usize,
+    const BOTH: bool,
+    const WIDE: bool,
+    const DICT: bool,
+>(
     t: &Tables<S, L>,
-    lim: &Limits,
+    lim: &Limits<S, L>,
     p: &mut Parse,
     ss: &mut SeqStore,
     buf: &[u8],
 ) -> bool {
     let t = *t;
+    let d = &lim.dict;
     let Limits {
         first,
+        first_in,
         window,
         end,
         origin,
         step,
+        ..
     } = *lim;
     let base = t.base;
     let later = if !BOTH {
@@ -695,6 +975,8 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
     let (mut at_past, mut kept) = (0usize, 0usize);
     // The lowest number for matches of positions up to `n + MARGIN`.
     let low_for = |n: usize| (n + MARGIN).saturating_sub(window).max(first);
+    // The same for the frame's tables.
+    let own_low = |low: usize| if DICT { low.max(first_in) } else { low };
     // SAFETY (whole block): 8 bytes are read only at numbers up to `last`
     // and at lower ones from `first` on: a match's is at least
     // `low >= first`, a repeat offset is checked against `first` or was
@@ -729,6 +1011,9 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
                         break;
                     }
                     t.prefetch::<BOTH>(at, last);
+                    if DICT {
+                        d.ahead::<BOTH>(base, at, last);
+                    }
                     t.look(at)
                 } else {
                     // Most positions have nothing: a small loop for them.
@@ -745,13 +1030,22 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
                         let limit = limit.min(last + 1);
                         while at < limit {
                             t.prefetch::<BOTH>(at, last);
+                            if DICT {
+                                d.ahead::<BOTH>(base, at, last);
+                            }
                             let look = t.look(at);
+                            let dict_low = low;
+                            let low = own_low(low);
                             let reach = (at - low) as u32;
                             let srow = t.short.add(look.short >> TAG_BITS);
                             let lrow = t.long.add(look.long >> TAG_BITS);
                             let mut hit = hits::<S, WIDE>(srow, key(look.short, low), reach);
                             if BOTH {
                                 hit |= hits::<L, WIDE>(lrow, key(look.long, low), reach);
+                            }
+                            if DICT {
+                                let h = d.search::<BOTH, WIDE>(look.word, dict_low);
+                                hit |= h.smask | h.lmask;
                             }
                             let again = read4(at - scan_rep) == look.word as u32;
                             if (hit != 0) | again {
@@ -765,6 +1059,8 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
                 let ip = base.wrapping_add(at);
                 // (a block can start below `low` of the window's limit only
                 // when `at == first`)
+                let dict_low = low;
+                let low = own_low(low);
                 let reach = (at - low) as u32;
                 let srow = t.short.add(look.short >> TAG_BITS);
                 let lrow = t.long.add(look.long >> TAG_BITS);
@@ -830,6 +1126,41 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
                         }
                     }
                 }
+                // The dictionary's: the same again, a farther match only when
+                // it is longer.
+                let mut dict = (0, 0);
+                if DICT {
+                    let h = d.search::<BOTH, WIDE>(look.word, dict_low);
+                    let mut m = h.lmask;
+                    while m != 0 {
+                        let c = d.number(*h.long.add(m.trailing_zeros() as usize));
+                        m &= m - 1;
+                        if read_le64(base.wrapping_add(c)) == look.word {
+                            let n = 8 + count(ip.add(8), base.wrapping_add(c + 8), iend);
+                            if n > len {
+                                (len, from) = (n, c);
+                            }
+                        }
+                    }
+                    let mut m = if (len == 0) & (best.len < 10) {
+                        h.smask
+                    } else {
+                        0
+                    };
+                    while m != 0 {
+                        let c = d.number(*h.short.add(m.trailing_zeros() as usize));
+                        m &= m - 1;
+                        let diff = read_le64(base.wrapping_add(c)) ^ look.word;
+                        let n = if diff == 0 {
+                            8 + count(ip.add(8), base.wrapping_add(c + 8), iend)
+                        } else {
+                            (diff.trailing_zeros() >> 3) as usize
+                        };
+                        if n > dict.0 {
+                            dict = (n, c);
+                        }
+                    }
+                }
                 if (len == 0) & (best.len < 10) & (smask != 0) {
                     // every way, as above
                     for i in 0..S {
@@ -842,6 +1173,9 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
                     if len == 8 {
                         len += count(ip.add(8), base.wrapping_add(from + 8), iend);
                     }
+                }
+                if DICT && dict.0 > len {
+                    (len, from) = dict;
                 }
                 t.insert::<BOTH>(look, at);
                 if len >= 4 {
@@ -999,7 +1333,7 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
 #[cfg(test)]
 mod tests {
     use crate::enc::compress::{FrameCompressor, FrameParams, compress_bound};
-    use crate::enc::params::{CParamOverrides, LiteralCompression};
+    use crate::enc::params::{CParamOverrides, CParams, LiteralCompression};
     use crate::{Compressor, EndOp, StreamEncoder};
     use alloc::vec::Vec;
 
@@ -1188,6 +1522,64 @@ mod tests {
                 out.extend_from_slice(&dst[..n.unwrap()]);
             }
             assert!(crate::decompress(&out).unwrap() == d, "L{level}");
+        }
+    }
+
+    /// Frames with a dictionary, which is searched in its own tables or
+    /// loaded into the frame's, also past the window and past the 24-bit
+    /// numbers.
+    #[test]
+    fn dictionaries() {
+        let d = data(9000);
+        for (level, len, window_log) in [(5, 8, 0), (6, 2500, 0), (9, 2500, 10)] {
+            let dict = &d[1000..1000 + len];
+            let mut c = own(level);
+            c.set_dictionary(dict).unwrap();
+            c.set_window_log(window_log).unwrap();
+            let prepared = crate::Dictionary::new(dict).unwrap();
+            let mut back = crate::Decompressor::with_dictionary(prepared);
+            for (round, size) in [0, 5, 700, 2500, 6000, 700].into_iter().enumerate() {
+                if round == 5 {
+                    let f = c.inner.as_mut().unwrap();
+                    f.ms.own.end_num = (1 << super::NUM_BITS) - 300;
+                }
+                let src = &d[3000..3000 + size];
+                let out = c.compress(src).unwrap();
+                assert!(back.decompress(&out).unwrap() == src, "L{level} {size}");
+                assert!(c.inner.as_ref().unwrap().own_frame, "L{level} {size}");
+            }
+        }
+    }
+
+    /// A dictionary can be dropped after the numbers were lowered past it.
+    #[test]
+    fn slide_after_rebase() {
+        let cp = CParams {
+            window_log: 10,
+            ..crate::enc::params::one_shot_cparams(5, 1 << 20)
+        };
+        let mut f = super::OwnFinder::default();
+        f.start(&cp, &[0; 100], 0);
+        f.rebase(50_000);
+        f.slide(180);
+        assert_eq!(f.origin.wrapping_add(f.first as usize), 50_000 - 180 - 1024);
+    }
+
+    /// The size of a dictionary's tables, as documented.
+    #[cfg(not(miri))]
+    #[test]
+    fn dictionary_memory() {
+        for len in [2000, 16 << 10, 110 << 10, 1 << 20, 4 << 20] {
+            let d = data(len);
+            for level in 4..=13 {
+                let cd = crate::enc::cdict::CDict::new(&d, level, false).unwrap();
+                if super::OwnFinder::serves(&cd.cparams) {
+                    let n = cd.own_tables().bytes();
+                    // (the parameters allow for a small frame)
+                    let max = 16 * (len + 513);
+                    assert!(n <= max.min(10 << 20), "L{level} {len}: {n}");
+                }
+            }
         }
     }
 
