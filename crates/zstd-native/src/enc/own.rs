@@ -1,5 +1,6 @@
 //! The match finder of zstd-native's own mode for the strategies `greedy`
-//! to `btlazy2` (levels 5 to 15 for large inputs), not a port of libzstd's:
+//! to `btlazy2` (levels 5 to 15 for large inputs), and for level 11 of
+//! inputs up to 16 KiB, not a port of libzstd's:
 //! see [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical).
 //!
 //! The design (two tagged row tables, a parse by estimated gain) follows
@@ -211,10 +212,16 @@ fn short_key_len(window_log: u32, src: &[u8]) -> u32 {
 impl OwnFinder {
     /// Whether the finder serves frames with these parameters.
     pub(crate) fn serves(cp: &CParams) -> bool {
-        matches!(
-            cp.strategy,
-            Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 | Strategy::BtLazy2
-        ) && cp.window_log <= MAX_WINDOW_LOG
+        match cp.strategy {
+            Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 | Strategy::BtLazy2 => {
+                cp.window_log <= MAX_WINDOW_LOG
+            }
+            // In small windows the optimal parser with a search this weak
+            // (level 11) finds no more than this finder. It does with
+            // matches of 3 bytes (level 12 on) or a deeper search.
+            Strategy::BtOpt => cp.window_log <= 14 && cp.min_match >= 4 && cp.search_log <= 3,
+            _ => false,
+        }
     }
 
     /// Starts a frame whose first byte is at `start` of the buffer; `src`
@@ -1384,12 +1391,30 @@ mod tests {
         let d = data(3000);
         let mut c = own(5);
         // (1, 2), (2, 2), (2, 4) and (4, 8) ways for small windows
-        for level in [5, 6, 7, 9] {
+        for level in [5, 6, 7, 9, 11] {
             for n in [7, 8, 9, 40, 3000] {
                 check(&mut c, level, &d[..n]);
             }
         }
         check(&mut c, 5, &[0; 1500]);
+    }
+
+    /// Of the optimal parser's levels, only 11 for small inputs.
+    #[test]
+    fn serves_optimal() {
+        let cp = crate::enc::params::one_shot_cparams;
+        for (level, size, served) in [
+            (11, 1000, true),
+            (11, 16 << 10, true),
+            (12, 1000, false),
+            (12, 16 << 10, false),
+            (13, 16 << 10, false),
+            (16, 1 << 20, false),
+        ] {
+            let cp = cp(level, size);
+            assert!(cp.strategy >= crate::Strategy::BtOpt, "L{level} {size}");
+            assert_eq!(super::OwnFinder::serves(&cp), served, "L{level} {size}");
+        }
     }
 
     /// Over 16 KiB: the key by the data, both ways.
@@ -1552,6 +1577,23 @@ mod tests {
                 assert!(c.inner.as_ref().unwrap().own_frame, "L{level} {size}");
             }
         }
+    }
+
+    /// A small frame's window doesn't make the finder serve a dictionary
+    /// whose own parameters it doesn't (level 13: btopt, for over 16 KiB).
+    #[test]
+    fn dictionary_not_served() {
+        let d = data(32_000);
+        let dict = &d[..30_000];
+        let cd = crate::enc::cdict::CDict::new(dict, 13, false).unwrap();
+        assert!(!super::OwnFinder::serves(&cd.cparams));
+        let mut c = Compressor::with_dictionary(13, dict).unwrap();
+        c.set_libzstd_identical(false);
+        let out = c.compress(&d[30_000..]).unwrap();
+        assert!(!c.inner.as_ref().unwrap().own_frame);
+        let dict = crate::Dictionary::new(dict).unwrap();
+        let mut back = crate::Decompressor::with_dictionary(dict);
+        assert!(back.decompress(&out).unwrap() == d[30_000..]);
     }
 
     /// A dictionary can be dropped after the numbers were lowered past it.

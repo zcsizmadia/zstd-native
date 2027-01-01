@@ -1393,7 +1393,9 @@ fn own_dict_frame(cd: &CDict, frame_cp: CParams, size: usize) -> Option<(CParams
         frame_cp
     };
     let fits = !cd.prefix && len + size.min(1 << cp.window_log) <= MAX_WINDOW;
-    (fits && OwnFinder::serves(&cp)).then_some((cp, attach))
+    // (the dictionary's tables are made with its own window)
+    let served = OwnFinder::serves(&cp) && (!attach || OwnFinder::serves(&cd.cparams));
+    (fits && served).then_some((cp, attach))
 }
 
 /// libzstd's `ZSTD_writeFrameHeader`: with the content size when `pledged`

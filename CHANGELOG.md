@@ -22,6 +22,13 @@ section.
   equal size (Silesia geomeans for frames of 1 to 256 KiB with trained
   dictionaries of 16 and 110 KiB, EPYC 7543). The default output is unchanged.
 
+- zstd-native's own mode uses its own match finder at level 11 for inputs of up
+  to 16 KiB too, with or without a dictionary and in streams of known size
+  (#195). It takes 0.51x the time of the default level 11 at 512 bytes, 0.32x at
+  4 KiB and 0.24x at 16 KiB, for the same size or up to 0.5% less on average
+  (3.4% more on the worst file; Silesia, EPYC 7543). For such inputs, level 11
+  now gives about the output of level 10. The default output is unchanged.
+
 ### Performance
 - zstd-native's own mode (`set_libzstd_identical(false)`) no longer allocates
   libzstd's match finder tables for the frames its own finder searches. A new
