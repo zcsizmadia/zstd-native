@@ -47,6 +47,9 @@
 //! off by default), the `ZSTD_c_forceAttachDict` and `ZSTD_c_dictIDFlag`
 //! parameters (their defaults are what this does).
 //!
+//! zstd-native's own match finder, in its own mode, has the content in a
+//! buffer before the frame's, and searches tables of its own (see `own`).
+//!
 //! # Prefixes (`ZSTD_CCtx_refPrefix`)
 //!
 //! A prefix is raw content for one frame ([`DictSlot::Prefix`]), always
@@ -67,6 +70,7 @@ use super::fast::{
     WINDOW_START_INDEX,
 };
 use super::huf_enc::{HufRepeat, huf_read_ctable};
+use super::own::DictTables;
 use super::params::{
     CONTENTSIZE_UNKNOWN, CParamMode, CParamOverrides, CParams, ParamSwitch, Strategy,
     adjust_cparams_internal, get_cparams_internal, resolve_row_match_finder_mode,
@@ -127,6 +131,10 @@ pub(crate) struct CDict {
     load_start: Option<usize>,
     /// A prefix ([`prefix`](Self::prefix)), without tables.
     pub(crate) prefix: bool,
+    /// The tables of zstd-native's own match finder, made by the first frame
+    /// that searches them.
+    #[cfg(feature = "std")]
+    own: std::sync::OnceLock<Arc<DictTables>>,
 }
 
 impl core::fmt::Debug for CDict {
@@ -258,6 +266,8 @@ impl CDict {
             rep,
             load_start,
             prefix: false,
+            #[cfg(feature = "std")]
+            own: std::sync::OnceLock::new(),
         })
     }
 
@@ -278,6 +288,8 @@ impl CDict {
             entropy: EntropyTables::new(),
             rep: REP_START_VALUE,
             prefix: true,
+            #[cfg(feature = "std")]
+            own: std::sync::OnceLock::new(),
         }
     }
 
@@ -292,6 +304,25 @@ impl CDict {
             let end = self.content.len();
             load_dictionary_content(ms, &self.content, s, end, TableLoadMethod::Fast, false);
         }
+    }
+
+    /// The content for zstd-native's own match finder (without a zstd-format
+    /// dictionary's header), if there is any.
+    pub(crate) fn own_content(&self) -> Option<&[u8]> {
+        self.load_start.map(|s| &self.content[s..])
+    }
+
+    /// The tables of [`own_content`](Self::own_content): made once with
+    /// `std`, else by every caller (each compressor keeps its own).
+    pub(crate) fn own_tables(&self) -> Arc<DictTables> {
+        let make = || {
+            let content = self.own_content().unwrap_or_default();
+            Arc::new(DictTables::new(&self.cparams, content))
+        };
+        #[cfg(feature = "std")]
+        return self.own.get_or_init(make).clone();
+        #[cfg(not(feature = "std"))]
+        make()
     }
 
     /// A raw-content dictionary of at least 8 bytes (loaded with

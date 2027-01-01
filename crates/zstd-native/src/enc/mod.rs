@@ -511,7 +511,7 @@ impl Compressor {
     /// reads, but differs from libzstd's, and from one zstd-native version
     /// to the next.
     ///
-    /// Today there are two sets of choices, both without a dictionary.
+    /// Today there are two sets of choices.
     ///
     /// The first is a match finder of zstd-native's own for the strategies
     /// `greedy` to `btlazy2` (levels 5 to 15 for inputs over 256 KiB, 4 to 10
@@ -520,8 +520,13 @@ impl Compressor {
     /// same or a slightly smaller size in less time at most levels.
     /// Levels 13 to 15 for inputs over 256 KiB all give the same output, up
     /// to 2% larger than libzstd's level 15 in a quarter to a third of its time.
+    /// With a dictionary, it serves the frames of this type (not those of a
+    /// [`StreamEncoder`] or with workers, nor a prefix); the first one makes
+    /// the dictionary's tables for it, which take 8 to 16 times the
+    /// dictionary's size in memory (at most 10 MiB) and, with `std`, are shared
+    /// by all users of an [`EncoderDictionary`].
     ///
-    /// The second is for the `fast` strategy with raw literals
+    /// The second, without a dictionary, is for the `fast` strategy with raw literals
     /// (negative levels, or [`LiteralCompression::Disabled`]):
     /// matches of 8 bytes or more only, a search that steps
     /// over unmatched data faster, the predefined sequence tables, a raw

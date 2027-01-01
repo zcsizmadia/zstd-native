@@ -16,6 +16,12 @@ section.
   take 0.68-0.85x the time of the default levels at equal size (Silesia
   geomean, EPYC 7543). The default output is unchanged.
 
+- zstd-native's own mode uses its own match finder for one-shot frames with a
+  dictionary too (`Compressor`, on one thread), at the same strategies
+  (#195). Levels 5 to 12 take 0.44-0.83x the time of the default levels at
+  equal size (Silesia geomeans for frames of 1 to 256 KiB with trained
+  dictionaries of 16 and 110 KiB, EPYC 7543). The default output is unchanged.
+
 ### Performance
 - zstd-native's own mode (`set_libzstd_identical(false)`) no longer allocates
   libzstd's match finder tables for the frames its own finder searches. A new
