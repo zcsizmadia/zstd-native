@@ -548,7 +548,7 @@ fn run_job(fc: &mut Option<Box<FrameCompressor>>, job: &Job) -> Result<(Vec<u8>,
     let size = buf.len() - src_start;
     let fc = if job.id == 0 {
         // the frame's parameters and size, the dictionary
-        let fc = FrameCompressor::start_frame(fc, f.cp, f.cdict.as_ref(), f.pledged, None);
+        let fc = FrameCompressor::start_frame(fc, f.cp, f.cdict.as_ref(), f.pledged, None, false);
         fc.set_frame_params(f.fparams);
         fc
     } else {

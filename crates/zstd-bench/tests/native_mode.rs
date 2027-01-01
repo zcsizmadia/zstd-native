@@ -110,6 +110,35 @@ fn own_finder() {
     );
 }
 
+/// One compressor for frames of both modes, in any order of levels and
+/// sizes: each comes out as from a new one (own frames make none of
+/// libzstd's match finder tables, and free or keep the ones there).
+#[test]
+fn modes_in_turn() {
+    let mut r = Rng::new(17);
+    let inputs = inputs();
+    let mut c = Compressor::new(1);
+    for i in 0..400 {
+        let (name, data) = &inputs[r.below(inputs.len() as u64) as usize];
+        let n = [3000, 4096, 50_000, 140_000, 300_000][r.below(5) as usize].min(data.len());
+        let d = &data[..n];
+        let level = r.below(18) as i32 - 2;
+        let identical = r.below(2) == 0;
+        c.set_level(level);
+        c.set_libzstd_identical(identical);
+        let what = format!("{i}: {name} L{level} {n} identical {identical}");
+        let got = c.compress(d).unwrap();
+        if identical {
+            assert!(got == c_compress(d, level), "{what}");
+        } else {
+            let mut new = Compressor::new(level);
+            new.set_libzstd_identical(false);
+            assert!(got == new.compress(d).unwrap(), "{what}");
+            round_trip(&what, &got, d);
+        }
+    }
+}
+
 /// Frames over 16 MiB lower the finder's 24-bit position numbers, with
 /// windows below and at the frame's distances; a window over 8 MiB keeps
 /// libzstd's finders.

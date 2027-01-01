@@ -496,6 +496,14 @@ impl MatchState {
         ms
     }
 
+    /// A fresh match state without tables, see
+    /// [`reset_for_own`](Self::reset_for_own).
+    pub(crate) fn new_for_own(cparams: CParams) -> Self {
+        let mut ms = Self::empty(cparams);
+        ms.reset_for_own(cparams, false);
+        ms
+    }
+
     /// As [`new`](Self::new), with [`reset_with`](Self::reset_with)'s
     /// arguments.
     pub(crate) fn new_with(cparams: CParams, use_row: bool, for_cdict: bool) -> Self {
@@ -551,7 +559,7 @@ impl MatchState {
     /// (`ZSTD_resetTarget_CDict`: no `hashTable3`, no optimal parser state,
     /// a zeroed tag table and a hash salt of 0).
     pub(crate) fn reset_with(&mut self, cparams: CParams, use_row: bool, for_cdict: bool) {
-        self.reset_impl(cparams, use_row, for_cdict, false);
+        self.reset_impl(cparams, use_row, for_cdict, false, false);
     }
 
     /// [`reset_with`](Self::reset_with) for a CCtx that then compresses
@@ -570,7 +578,15 @@ impl MatchState {
     /// the match finder change, or after a frame with a copied or loaded
     /// dictionary.
     pub(crate) fn reset_keep_indices(&mut self, cparams: CParams, use_row: bool) {
-        self.reset_impl(cparams, use_row, false, true);
+        self.reset_impl(cparams, use_row, false, true, false);
+    }
+
+    /// [`reset_keep_indices`](Self::reset_keep_indices) for a frame that
+    /// zstd-native's own match finder searches: the tables aren't used.
+    /// They stay if a frame with libzstd's finders could go on with them;
+    /// otherwise they are freed, and the next such frame makes new ones.
+    pub(crate) fn reset_for_own(&mut self, cparams: CParams, use_row: bool) {
+        self.reset_impl(cparams, use_row, false, true, true);
     }
 
     /// Whether the tables of [`reset_with`](Self::reset_with) for
@@ -609,7 +625,14 @@ impl MatchState {
         }
     }
 
-    fn reset_impl(&mut self, cparams: CParams, use_row: bool, for_cdict: bool, keep: bool) {
+    fn reset_impl(
+        &mut self,
+        cparams: CParams,
+        use_row: bool,
+        for_cdict: bool,
+        keep: bool,
+        own: bool,
+    ) {
         let h_size = 1usize << cparams.hash_log;
         // ZSTD_allocateChainTable: none for `fast` and the row match finder.
         let c_size = if cparams.strategy == Strategy::Fast || use_row {
@@ -650,7 +673,16 @@ impl MatchState {
         }
         self.lazy_skipping = false;
         self.invalidate();
-        if !keep {
+        if own && !keep {
+            for t in [
+                &mut self.hash_table,
+                &mut self.chain_table,
+                &mut self.hash_table3,
+            ] {
+                *t = super::table::Table::new();
+            }
+            self.tag_table = super::table::Table::new();
+        } else if !keep {
             self.hash_table.reset_zeroed(h_size);
             self.chain_table.reset_zeroed(c_size);
             self.hash_table3.reset_zeroed(h3_size);
@@ -663,7 +695,9 @@ impl MatchState {
             } else {
                 // The tag table is "init once" (see its docs): new bytes are
                 // zeroed, existing ones are kept.
-                self.tag_table.resize(h_size);
+                if !own {
+                    self.tag_table.resize(h_size);
+                }
                 self.advance_hash_salt();
             }
             let row_log = cparams.search_log.clamp(4, 6);
