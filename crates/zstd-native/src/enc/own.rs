@@ -703,7 +703,10 @@ impl<const S: usize, const L: usize> DictRows<S, L> {
     ///
     /// # Safety
     /// There is a dictionary (`end != 0`), and with `WIDE` the CPU has AVX2.
-    #[inline(always)]
+    // (out of line on 32-bit x86: inlined, it makes rustc 1.100 and 1.101 crash
+    // for i686-pc-windows-msvc when optimizing with debug assertions)
+    #[cfg_attr(target_arch = "x86", inline(never))]
+    #[cfg_attr(not(target_arch = "x86"), inline(always))]
     unsafe fn search<const BOTH: bool, const WIDE: bool>(&self, word: u64, low: usize) -> DictHits {
         let (s, l) = self.hashes(word);
         let from = ((low as isize - self.shift).max(1) as usize).min(self.end);
