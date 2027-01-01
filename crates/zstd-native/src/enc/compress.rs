@@ -579,6 +579,9 @@ pub(crate) struct FrameCompressor {
     /// The frame uses zstd-native's own match finder, which starts with the
     /// first content (see [`start_frame`](Self::start_frame)).
     pub(super) own_frame: bool,
+    /// With the own finder: the bytes before the first content that matches
+    /// may reach (see [`set_own_prefix`](Self::set_own_prefix)).
+    own_prefix: usize,
     /// `stage`
     pub(super) stage: FrameStage,
     /// `pledgedSrcSizePlusOne - 1`: the frame's content size, if known.
@@ -648,6 +651,7 @@ impl FrameCompressor {
             block_size_max: bsm,
             dict_frame: false,
             own_frame: own,
+            own_prefix: 0,
             stage: FrameStage::Init,
             pledged,
             consumed: 0,
@@ -749,6 +753,7 @@ impl FrameCompressor {
         self.ms.own.on = false;
         self.dict_frame = false;
         self.own_frame = own;
+        self.own_prefix = 0;
         self.xxh = Xxh64::new();
     }
 
@@ -788,6 +793,14 @@ impl FrameCompressor {
             && !self.dict_frame;
     }
 
+    /// Gives the frame just started, which uses the own match finder
+    /// ([`own_frame`](Self::own_frame)), the `len` bytes before its content
+    /// in the buffer as a prefix.
+    pub(super) fn set_own_prefix(&mut self, len: usize) {
+        debug_assert!(self.own_frame && self.consumed == 0);
+        self.own_prefix = len;
+    }
+
     /// Starts a frame of `pledged` bytes (`None`: unknown) with the frame
     /// parameters `frame_cp` (see [`frame_cparams`](super::cdict::frame_cparams))
     /// and the dictionary `cdict`: libzstd's `ZSTD_compressBegin_internal`,
@@ -814,14 +827,17 @@ impl FrameCompressor {
     /// As [`start_frame`](Self::start_frame) without a dictionary, for a
     /// frame whose prefix is then loaded into the match state
     /// ([`load_prefix`](super::cdict::load_prefix)): the match state's
-    /// indices restart (no [`MatchState::reset_keep_indices`]).
+    /// indices restart (no [`MatchState::reset_keep_indices`]). `native` as
+    /// there; a frame with the own finder takes the prefix with
+    /// [`set_own_prefix`](Self::set_own_prefix) instead.
     pub(crate) fn start_frame_for_prefix(
         slot: &mut Option<Box<FrameCompressor>>,
         frame_cp: CParams,
         pledged: Option<u64>,
         ldm: Option<LdmTuning>,
+        native: bool,
     ) -> &mut FrameCompressor {
-        Self::start_frame_impl(slot, frame_cp, None, pledged, ldm, false, false)
+        Self::start_frame_impl(slot, frame_cp, None, pledged, ldm, false, native)
     }
 
     fn start_frame_impl<'a>(
@@ -1175,7 +1191,12 @@ impl FrameCompressor {
             self.xxh.update(&buf[start..end]);
         }
         if self.own_frame && self.consumed == 0 {
-            self.ms.own.start(&self.ms.cparams, &buf[start..end], start);
+            let prefix = start - self.own_prefix;
+            let own = &mut self.ms.own;
+            own.start(&self.ms.cparams, &buf[start..end], prefix);
+            if prefix < start {
+                own.load_prefix(buf, prefix, start);
+            }
         }
         self.ms.update_window(start, end - start);
         if self.ldm_on {

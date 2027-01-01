@@ -29,6 +29,13 @@
 //! step keeps its own copy of that buffer. The job then takes the long
 //! matches as external sequences (`ZSTD_referenceExternalSequences`).
 //!
+//! # zstd-native's own mode
+//!
+//! With [`set_libzstd_identical(false)`](crate::Compressor::set_libzstd_identical),
+//! the jobs of a frame without a dictionary or long distance matching may use
+//! zstd-native's own match finder (`enc/own.rs`), which indexes the overlap
+//! itself. The jobs and their independence of thread timing are the same.
+//!
 //! # Differences in timing only
 //!
 //! libzstd posts a job when a worker is free and its table of jobs has
@@ -546,16 +553,23 @@ fn run_job(fc: &mut Option<Box<FrameCompressor>>, job: &Job) -> Result<(Vec<u8>,
     let buf = &job.data[job.base..];
     let src_start = job.prefix - job.base;
     let size = buf.len() - src_start;
+    // zstd-native's own match finder: in every job or, with a dictionary or
+    // long distance matching, in none
+    let native = f.fparams.native && f.cdict.is_none() && f.serial.is_none();
     let fc = if job.id == 0 {
         // the frame's parameters and size, the dictionary
-        let fc = FrameCompressor::start_frame(fc, f.cp, f.cdict.as_ref(), f.pledged, None, false);
+        let fc = FrameCompressor::start_frame(fc, f.cp, f.cdict.as_ref(), f.pledged, None, native);
         fc.set_frame_params(f.fparams);
         fc
     } else {
         // the job's size, the previous job's end as a prefix
-        let fc = FrameCompressor::start_frame_for_prefix(fc, f.cp, Some(size as u64), None);
+        let fc = FrameCompressor::start_frame_for_prefix(fc, f.cp, Some(size as u64), None, native);
         fc.set_job_params(f.fparams.literals, f.fparams.native, f.cdict.is_some());
-        load_prefix(&mut fc.ms, buf, 0, src_start);
+        if fc.own_frame {
+            fc.set_own_prefix(src_start);
+        } else {
+            load_prefix(&mut fc.ms, buf, 0, src_start);
+        }
         fc
     };
     // External Sequences can only be applied after CCtx initialization

@@ -186,6 +186,34 @@ impl OwnFinder {
         self.on = true;
     }
 
+    /// Puts the positions of the prefix `buf[start..end]` into the tables,
+    /// where `start` is that of [`start`](Self::start): the end of a
+    /// multithreaded frame's previous job, which the frame's content follows.
+    pub(crate) fn load_prefix(&mut self, buf: &[u8], start: usize, end: usize) {
+        assert!(self.on && start <= end && end <= buf.len());
+        debug_assert!(self.next == start && self.done == 0);
+        self.make_room(start, end);
+        self.done = (end - start) as u64;
+        match self.ways {
+            (1, 2) => load::<1, 2>(self, buf, start, end),
+            (2, 2) => load::<2, 2>(self, buf, start, end),
+            (2, 4) => load::<2, 4>(self, buf, start, end),
+            (4, 8) => load::<4, 8>(self, buf, start, end),
+            (4, 16) => load::<4, 16>(self, buf, start, end),
+            (4, 32) => load::<4, 32>(self, buf, start, end),
+            w => unreachable!("no search of {w:?} ways"),
+        }
+    }
+
+    /// Makes the numbers of `start..end`, the frame's next bytes, fit, and
+    /// notes that they are used (so that the next frame's are above them).
+    fn make_room(&mut self, start: usize, end: usize) {
+        if start.wrapping_sub(self.origin) + (end - start) >= 1 << NUM_BITS {
+            self.rebase(start);
+        }
+        self.end_num = end.wrapping_sub(self.origin) as u32;
+    }
+
     /// The buffer's content from `by` on was moved to its start: the frame
     /// goes on there, and nothing before it is used any more. At least the
     /// window's bytes before the next block must be left.
@@ -228,10 +256,7 @@ pub(crate) fn compress_block(
 ) -> usize {
     assert!(f.on && start <= end && end <= buf.len());
     assert!(end - start <= super::params::BLOCKSIZE_MAX);
-    if start.wrapping_sub(f.origin) + (end - start) >= 1 << NUM_BITS {
-        f.rebase(start);
-    }
-    f.end_num = end.wrapping_sub(f.origin) as u32;
+    f.make_room(start, end);
     let wide = crate::cpu::avx2();
     let trailing = match f.ways {
         (1, 2) => block::<1, 2>(f, ss, rep, buf, start, end, wide),
@@ -246,6 +271,45 @@ pub(crate) fn compress_block(
     trailing
 }
 
+/// The tables of `f` for a block in `buf`.
+fn tables<const S: usize, const L: usize>(f: &mut OwnFinder, buf: &[u8]) -> Tables<S, L> {
+    // These make the raw-pointer accesses of `Tables` sound.
+    assert!(f.short.len() >= S << f.short_log && f.long.len() >= L << f.long_log);
+    assert!((1..=31).contains(&f.short_log) && (1..=31).contains(&f.long_log));
+    Tables {
+        base: buf.as_ptr().wrapping_add(f.origin),
+        short: f.short.as_mut_ptr().cast(),
+        long: f.long.as_mut_ptr().cast(),
+        short_shr: 64 - f.short_log - TAG_BITS,
+        long_shr: 64 - f.long_log - TAG_BITS,
+        short_mul: PRIME_SHORT << f.short_shift,
+        ahead: if (S << f.short_log) + (L << f.long_log) >= PREFETCH_MIN_ENTRIES {
+            PREFETCH_AHEAD
+        } else {
+            0
+        },
+    }
+}
+
+/// See [`OwnFinder::load_prefix`].
+fn load<const S: usize, const L: usize>(f: &mut OwnFinder, buf: &[u8], start: usize, end: usize) {
+    let Some(last) = end.checked_sub(8).filter(|&l| l >= start) else {
+        return; // (the first block indexes a few bytes before it)
+    };
+    assert!(end <= buf.len() && end.wrapping_sub(f.origin) < 1 << NUM_BITS);
+    let t = tables::<S, L>(f, buf);
+    let num = |pos: usize| pos.wrapping_sub(f.origin);
+    // (every position: with fewer, the time saved isn't worth the size, #195)
+    for p in num(start)..=num(last) {
+        // SAFETY: 8 bytes from `last` on, and so from `p` on, are in `buf`.
+        unsafe {
+            t.prefetch::<true>(p, num(last));
+            t.insert::<true>(t.look(p), p);
+        }
+    }
+    f.next = end - 7;
+}
+
 fn block<const S: usize, const L: usize>(
     f: &mut OwnFinder,
     ss: &mut SeqStore,
@@ -258,25 +322,12 @@ fn block<const S: usize, const L: usize>(
     if end - start < 8 {
         return end - start;
     }
-    // These make the raw-pointer accesses of `Tables` and `span` sound.
-    assert!(f.short.len() >= S << f.short_log && f.long.len() >= L << f.long_log);
-    assert!((1..=31).contains(&f.short_log) && (1..=31).contains(&f.long_log));
+    // This makes the raw-pointer accesses of `span` sound (with those of
+    // `tables`).
     assert!(f.first >= 1 && f.origin.wrapping_add(f.first as usize) <= start);
     assert!(end.wrapping_sub(f.origin) < 1 << NUM_BITS);
     ss.reserve(end - start);
-    let t = Tables::<S, L> {
-        base: buf.as_ptr().wrapping_add(f.origin),
-        short: f.short.as_mut_ptr().cast(),
-        long: f.long.as_mut_ptr().cast(),
-        short_shr: 64 - f.short_log - TAG_BITS,
-        long_shr: 64 - f.long_log - TAG_BITS,
-        short_mul: PRIME_SHORT << f.short_shift,
-        ahead: if (S << f.short_log) + (L << f.long_log) >= PREFETCH_MIN_ENTRIES {
-            PREFETCH_AHEAD
-        } else {
-            0
-        },
-    };
+    let t = tables::<S, L>(f, buf);
     let (first, window) = (f.first as usize, f.window as usize);
     let num = |pos: usize| pos.wrapping_sub(f.origin);
     // The last positions of the previous block had no 8 bytes to hash.
@@ -286,7 +337,7 @@ fn block<const S: usize, const L: usize>(
     }
     let mut at = Parse {
         anchor: num(start),
-        rep: *rep,
+        rep: rep.map(|r| if r == 0 { NO_REP } else { r }),
         covered: 0,
         long: 0,
     };
@@ -327,9 +378,15 @@ fn block<const S: usize, const L: usize>(
             4 * early * cheap * at.long >= at.anchor - from || 3 * at.long >= 2 * at.covered;
     }
     f.next = end - 7;
-    *rep = at.rep;
+    *rep = at.rep.map(|r| if r == NO_REP { 0 } else { r });
     lim.end - at.anchor
 }
+
+/// An invalid repeat offset (0 outside of this module): those of a
+/// multithreaded frame's jobs after the first, until matches replace them.
+/// Larger than any distance, so that the checks against the frame's start
+/// reject it.
+const NO_REP: u32 = u32::MAX;
 
 /// The parse between two spans (positions as numbers).
 struct Parse {
@@ -658,6 +715,9 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
                 off_base: 0,
             };
             let mut need = FIRST_GAIN;
+            // (the byte before is a harmless stand-in for the scan: the
+            // repeat offsets are checked again after it)
+            let scan_rep = if rep0 == NO_REP { 1 } else { rep0 as usize };
             let mut left = step;
             loop {
                 let look = if best.len != 0 || at == anchor {
@@ -693,7 +753,7 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
                             if BOTH {
                                 hit |= hits::<L, WIDE>(lrow, key(look.long, low), reach);
                             }
-                            let again = read4(at - rep0 as usize) == look.word as u32;
+                            let again = read4(at - scan_rep) == look.word as u32;
                             if (hit != 0) | again {
                                 break 'scan look;
                             }
@@ -719,7 +779,7 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
                 // and 2 are the second and the third.
                 let ll0 = at == anchor;
                 let reps = if ll0 {
-                    [rep1, rep2, u32::MAX]
+                    [rep1, rep2, NO_REP]
                 } else {
                     [rep0, rep1, rep2]
                 };
@@ -938,6 +998,8 @@ unsafe fn span<const S: usize, const L: usize, const BOTH: bool, const WIDE: boo
 /// inputs are in `zstd-bench`'s `native_mode` tests).
 #[cfg(test)]
 mod tests {
+    use crate::enc::compress::{FrameCompressor, FrameParams, compress_bound};
+    use crate::enc::params::{CParamOverrides, LiteralCompression};
     use crate::{Compressor, EndOp, StreamEncoder};
     use alloc::vec::Vec;
 
@@ -1072,6 +1134,60 @@ mod tests {
             c.set_libzstd_identical(true);
             assert!(c.compress(&d).unwrap() == crate::compress(&d, level).unwrap());
             c.set_libzstd_identical(false);
+        }
+    }
+
+    /// Jobs as the multithreaded compressor's (`mt::run_job`), but smaller:
+    /// each after the first has a prefix and no valid repeat offsets.
+    #[test]
+    fn jobs_with_prefixes() {
+        let mut slot = None;
+        let mut d = data(4000);
+        d.resize(6000, b'r'); // runs: a job starts in one
+        d.extend_from_within(..1000);
+        for (level, job, prefix) in [(5, 1500, 1000), (7, 2000, 5), (9, 2500, 2500)] {
+            let cp = crate::enc::cdict::frame_cparams(
+                level,
+                None,
+                Some(d.len() as u64),
+                &CParamOverrides::default(),
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            for start in (0..d.len()).step_by(job) {
+                let end = (start + job).min(d.len());
+                let from = start.saturating_sub(prefix);
+                let buf = &d[from..end];
+                let at = start - from;
+                let mut dst = alloc::vec![0u8; compress_bound(job) + 64];
+                let fc = if start == 0 {
+                    let total = Some(d.len() as u64);
+                    let fc = FrameCompressor::start_frame(&mut slot, cp, None, total, None, true);
+                    fc.set_frame_params(FrameParams {
+                        native: true,
+                        ..FrameParams::default()
+                    });
+                    fc
+                } else {
+                    let size = Some((end - start) as u64);
+                    let fc =
+                        FrameCompressor::start_frame_for_prefix(&mut slot, cp, size, None, true);
+                    fc.set_job_params(LiteralCompression::Auto, true, false);
+                    fc.set_own_prefix(at);
+                    fc.compress_continue(&mut dst, buf, at, at, false).unwrap();
+                    fc.rep = [0; 3];
+                    fc
+                };
+                assert!(fc.own_frame);
+                let last = end == d.len();
+                let n = if last {
+                    fc.compress_end(&mut dst, buf, at, buf.len())
+                } else {
+                    fc.compress_continue(&mut dst, buf, at, buf.len(), false)
+                };
+                out.extend_from_slice(&dst[..n.unwrap()]);
+            }
+            assert!(crate::decompress(&out).unwrap() == d, "L{level}");
         }
     }
 

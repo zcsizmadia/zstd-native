@@ -9,6 +9,13 @@ section.
 
 ## [Unreleased]
 
+### Changed
+- zstd-native's own mode (`set_libzstd_identical(false)`) uses its own match
+  finder in multithreaded frames too, at the strategies `greedy` to `btlazy2`
+  (levels 5 to 15 for large inputs; #195). With 4 workers, levels 5 to 12
+  take 0.68-0.85x the time of the default levels at equal size (Silesia
+  geomean, EPYC 7543). The default output is unchanged.
+
 ### Performance
 - zstd-native's own mode (`set_libzstd_identical(false)`) no longer allocates
   libzstd's match finder tables for the frames its own finder searches. A new
