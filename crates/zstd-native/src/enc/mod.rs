@@ -523,12 +523,12 @@ impl Compressor {
     /// and levels 13 to 15 all give the same output.
     /// Levels 13 to 15 for inputs over 256 KiB all give the same output, up
     /// to 2% larger than libzstd's level 15 in a quarter to a third of its time.
-    /// With a dictionary, it serves (but for levels 12 to 15 of small
-    /// inputs) the frames of this type (not those of a
-    /// [`StreamEncoder`] or with workers, nor a prefix); the first one makes
-    /// the dictionary's tables for it, which take 8 to 16 times the
-    /// dictionary's size in memory (at most 10 MiB) and, with `std`, are shared
-    /// by all users of an [`EncoderDictionary`].
+    /// It serves frames with a dictionary too (not a prefix), for inputs up
+    /// to 16 KiB at level 16 as well with a dictionary of 16 to 128 KiB.
+    /// The first frame that isn't much larger than the dictionary makes
+    /// the dictionary's tables, which take 8 to 16 times its size in memory
+    /// (up to 32 times from level 12 on for small inputs; at most 10 MiB) and,
+    /// with `std`, are shared by all users of an [`EncoderDictionary`].
     ///
     /// The second, without a dictionary, is for the `fast` strategy with raw literals
     /// (negative levels, or [`LiteralCompression::Disabled`]):

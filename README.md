@@ -249,15 +249,15 @@ Silesia corpus against the same level in the default mode, on average:
 - **Levels 11 to 15, for inputs of up to 16 KiB**, take 0.24 to 0.51 times the
   time at level 11 and 0.53 to 0.75 times at levels 12 to 15, with output from
   0.5% smaller to 1.1% larger. Number-heavy data can come out 5 to 10% larger
-  at level 11.
+  at level 11; level 12 then gives less output than the default level 11, in
+  0.6 to 0.8 times its time.
 - **Negative levels** compress 2.2 to 4.8 times as fast, with output 4 to 30%
   larger (so compare at equal ratio, as with a different level). Other data
   can differ more: some repetitive integer data comes out several times
   larger ([#65](https://github.com/zcsizmadia/zstd-native/issues/65)).
 
-Levels 5 to 15 gain in one-shot, streaming and multithreaded compression;
-with a dictionary, in one-shot compression on one thread only, and not at
-levels 12 to 15 for inputs of up to 16 KiB. The frames are valid zstd that any
+Levels 5 to 15 gain in one-shot, streaming and multithreaded compression,
+with and without a dictionary. The frames are valid zstd that any
 decoder reads, but they differ from libzstd's, and can change between
 zstd-native versions:
 

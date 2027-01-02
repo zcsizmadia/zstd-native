@@ -59,6 +59,8 @@ const PREFETCH_AHEAD: usize = 16;
 /// Tables of together at least this many entries are prefetched (1 MiB: they
 /// exceed the L2 cache).
 const PREFETCH_MIN_ENTRIES: usize = 1 << 18;
+/// The largest window of a dictionary's parameters for the optimal parser.
+const MAX_OPTIMAL_DICT_LOG: u32 = 17;
 /// Dictionaries of at least this many bytes have their rows prefetched: 2-4%
 /// faster at 110 KiB, no gain at 16 KiB (#195).
 const DICT_PREFETCH_MIN: usize = 64 << 10;
@@ -92,6 +94,9 @@ pub(crate) struct DictTables {
     ways: (u8, u8),
     step: usize,
     short_shift: u32,
+    /// As in [`OwnFinder`].
+    optimal: Option<bool>,
+    third: Table<u32>,
     /// The bytes of the content.
     len: usize,
 }
@@ -102,8 +107,10 @@ impl DictTables {
     pub(crate) fn new(cp: &CParams, content: &[u8]) -> Self {
         let mut f = OwnFinder::default();
         // Half the rows of a frame of this size: 2-9% faster (fewer cache
-        // misses), for at most 0.4% in size (#195).
-        f.start_sized(cp, content, 0, 1);
+        // misses), for at most 0.4% in size. Not for the optimal parser: 1%
+        // faster for 0.1-0.25% in size (#195).
+        f.start_sized(&OwnFinder::dict_cparams(cp), content, 0, 1);
+        f.size_tables(cp.window_log, u32::from(f.optimal.is_none()));
         debug_assert!(f.first == 1);
         f.load_prefix(content, 0, content.len());
         DictTables {
@@ -114,6 +121,8 @@ impl DictTables {
             ways: f.ways,
             step: f.step,
             short_shift: f.short_shift,
+            optimal: f.optimal,
+            third: f.third,
             len: content.len(),
         }
     }
@@ -121,7 +130,7 @@ impl DictTables {
     /// The size of the tables in bytes.
     #[cfg(test)]
     fn bytes(&self) -> usize {
-        4 * (self.short.len() + self.long.len())
+        4 * (self.short.len() + self.long.len() + self.third.len())
     }
 }
 
@@ -146,7 +155,7 @@ pub(crate) struct OwnFinder {
     pub(super) first: u32,
     /// The lowest number of the frame's in the tables: above `first` with
     /// `dict`.
-    first_in: u32,
+    pub(super) first_in: u32,
     /// The tables of the frame's dictionary, while they are of use.
     dict: Option<Arc<DictTables>>,
     /// The buffer position of number 0 (wrapping).
@@ -248,10 +257,23 @@ impl OwnFinder {
         (cp.window_log <= 14 && cp.min_match == 3 && cp.search_log <= 7).then_some(ultra)
     }
 
-    /// Whether the finder serves frames with a dictionary and these
-    /// parameters.
-    pub(crate) fn serves_dict(cp: &CParams) -> bool {
-        Self::serves(cp) && Self::optimal(cp).is_none()
+    /// The parameters for the tables of a dictionary with the parameters
+    /// `cp`, and (but for the window) for the frames that search them: the
+    /// optimal parser, which serves small frames only, does so with larger
+    /// dictionaries too, and always looks for matches of 3 bytes.
+    pub(crate) fn dict_cparams(cp: &CParams) -> CParams {
+        let optimal = matches!(cp.strategy, Strategy::BtOpt | Strategy::BtUltra)
+            && !Self::serves(cp)
+            && cp.window_log <= MAX_OPTIMAL_DICT_LOG;
+        CParams {
+            min_match: if optimal { 3 } else { cp.min_match },
+            window_log: if optimal {
+                cp.window_log.min(14)
+            } else {
+                cp.window_log
+            },
+            ..*cp
+        }
     }
 
     /// Starts a frame whose first byte is at `start` of the buffer; `src`
@@ -299,7 +321,10 @@ impl OwnFinder {
         if let Some(d) = dict {
             debug_assert!(d.len == len && len >= 8);
             (self.ways, self.step) = (d.ways, d.step);
-            self.optimal = None;
+            self.optimal = d.optimal;
+            if self.optimal.is_some() && self.third.is_empty() {
+                self.third.reset_zeroed(1 << own_opt::THIRD_LOG);
+            }
             self.short_shift = d.short_shift;
             self.size_tables(
                 (usize::BITS - size.leading_zeros()).clamp(6, cp.window_log.max(6)),
@@ -695,15 +720,17 @@ impl<const S: usize, const L: usize> Tables<S, L> {
 
 /// The dictionary's tables ([`DictTables`]) for one block: an entry's
 /// number in the block is its number in them plus `shift`.
-struct DictRows<const S: usize, const L: usize> {
+pub(super) struct DictRows<const S: usize, const L: usize> {
     short: *const [u32; S],
     long: *const [u32; L],
+    /// The table of 3-byte matches, if the search has one.
+    third: *const u32,
     short_shr: u32,
     long_shr: u32,
     short_mul: u64,
     shift: isize,
     /// The number after the dictionary's last; 0 without one.
-    end: usize,
+    pub(super) end: usize,
     /// Prefetch the rows of positions ahead.
     prefetch: bool,
 }
@@ -711,19 +738,23 @@ struct DictRows<const S: usize, const L: usize> {
 /// What the dictionary's rows hold for a position: its rows, and which
 /// entries have the right tag, as bit masks.
 #[derive(Clone, Copy)]
-struct DictHits {
-    short: *const u32,
-    long: *const u32,
-    smask: u32,
-    lmask: u32,
+pub(super) struct DictHits {
+    pub(super) short: *const u32,
+    pub(super) long: *const u32,
+    pub(super) smask: u32,
+    pub(super) lmask: u32,
 }
 
 /// The rows of the dictionary of `f` for a block at `start`, if any of it
 /// is in reach.
-fn dict_rows<const S: usize, const L: usize>(f: &OwnFinder, start: usize) -> DictRows<S, L> {
+pub(super) fn dict_rows<const S: usize, const L: usize>(
+    f: &OwnFinder,
+    start: usize,
+) -> DictRows<S, L> {
     let none = DictRows {
         short: core::ptr::null(),
         long: core::ptr::null(),
+        third: core::ptr::null(),
         short_shr: 0,
         long_shr: 0,
         short_mul: 0,
@@ -746,6 +777,12 @@ fn dict_rows<const S: usize, const L: usize>(f: &OwnFinder, start: usize) -> Dic
     DictRows {
         short: d.short.as_ptr().cast(),
         long: d.long.as_ptr().cast(),
+        third: if d.optimal.is_some() {
+            assert!(d.third.len() == 1 << own_opt::THIRD_LOG);
+            d.third.as_ptr()
+        } else {
+            core::ptr::null()
+        },
         short_shr: 64 - d.short_log - TAG_BITS,
         long_shr: 64 - d.long_log - TAG_BITS,
         short_mul: PRIME_SHORT << d.short_shift,
@@ -762,7 +799,7 @@ impl<const S: usize, const L: usize> DictRows<S, L> {
     fn hashes(&self, word: u64) -> (usize, usize) {
         (
             (word.wrapping_mul(self.short_mul) >> self.short_shr) as usize,
-            (word.wrapping_mul(PRIME8) >> self.long_shr) as usize,
+            (word.wrapping_mul(Tables::<S, L>::LONG_MUL) >> self.long_shr) as usize,
         )
     }
 
@@ -774,10 +811,13 @@ impl<const S: usize, const L: usize> DictRows<S, L> {
     // for i686-pc-windows-msvc when optimizing with debug assertions)
     #[cfg_attr(target_arch = "x86", inline(never))]
     #[cfg_attr(not(target_arch = "x86"), inline(always))]
-    unsafe fn search<const BOTH: bool, const WIDE: bool>(&self, word: u64, low: usize) -> DictHits {
+    pub(super) unsafe fn search<const BOTH: bool, const WIDE: bool>(
+        &self,
+        word: u64,
+        low: usize,
+    ) -> DictHits {
         let (s, l) = self.hashes(word);
-        let from = ((low as isize - self.shift).max(1) as usize).min(self.end);
-        let reach = (self.end - from) as u32;
+        let (from, reach) = self.range(low);
         // SAFETY: a hash's bits over the tag are a row's number.
         unsafe {
             let short = self.short.add(s >> TAG_BITS);
@@ -795,12 +835,34 @@ impl<const S: usize, const L: usize> DictRows<S, L> {
         }
     }
 
+    /// The dictionary's own numbers of those from `low` on: the lowest, and
+    /// how many.
+    #[inline(always)]
+    fn range(&self, low: usize) -> (usize, u32) {
+        let from = ((low as isize - self.shift).max(1) as usize).min(self.end);
+        (from, (self.end - from) as u32)
+    }
+
+    /// The position of the 3-byte table's entry `hash` with the tag `tag`, if
+    /// it is from number `low` on.
+    ///
+    /// # Safety
+    /// There is a dictionary of the optimal parser, and `hash` is below
+    /// `2^THIRD_LOG`.
+    #[inline(always)]
+    pub(super) unsafe fn third(&self, hash: usize, tag: u32, low: usize) -> Option<usize> {
+        let (from, reach) = self.range(low);
+        // SAFETY: per the caller.
+        let e = unsafe { *self.third.add(hash) };
+        (e.wrapping_sub(tag | from as u32) < reach).then(|| self.number(e))
+    }
+
     /// Prefetches the rows of a position some way after `at`.
     ///
     /// # Safety
     /// 8 bytes at number `last >= at` of `base` must be readable.
     #[inline(always)]
-    unsafe fn ahead<const BOTH: bool>(&self, base: *const u8, at: usize, last: usize) {
+    pub(super) unsafe fn ahead<const BOTH: bool>(&self, base: *const u8, at: usize, last: usize) {
         if self.prefetch {
             // SAFETY: per the caller.
             let word = unsafe { read_le64(base.wrapping_add((at + PREFETCH_AHEAD).min(last))) };
@@ -814,7 +876,7 @@ impl<const S: usize, const L: usize> DictRows<S, L> {
 
     /// The number of the block that `entry` is.
     #[inline(always)]
-    fn number(&self, entry: u32) -> usize {
+    pub(super) fn number(&self, entry: u32) -> usize {
         ((entry & ((1 << NUM_BITS) - 1)) as isize + self.shift) as usize
     }
 }
@@ -1654,7 +1716,13 @@ mod tests {
     #[test]
     fn dictionaries() {
         let d = data(9000);
-        for (level, len, window_log) in [(5, 8, 0), (6, 2500, 0), (9, 2500, 10)] {
+        for (level, len, window_log) in [
+            (5, 8, 0),
+            (6, 2500, 0),
+            (9, 2500, 10),
+            (12, 2500, 10),
+            (13, 2500, 0),
+        ] {
             let dict = &d[1000..1000 + len];
             let mut c = own(level);
             c.set_dictionary(dict).unwrap();
@@ -1674,21 +1742,50 @@ mod tests {
         }
     }
 
+    /// Streams with a dictionary: frames whose size isn't known, within the
+    /// window and past it (the dictionary is then left behind), on a reused
+    /// encoder and on new ones.
+    #[test]
+    fn dictionary_streams() {
+        let d = data(9000);
+        let dict = &d[..1500];
+        for (level, window_log) in [(6, 10), (13, 11)] {
+            let mut e = StreamEncoder::with_dictionary(level, dict).unwrap();
+            let new = |e: &mut StreamEncoder| {
+                e.set_libzstd_identical(false).unwrap();
+                e.set_window_log(window_log).unwrap();
+            };
+            let prepared = crate::Dictionary::new(dict).unwrap();
+            let mut back = crate::Decompressor::with_dictionary(prepared);
+            for (size, flush) in [(300, 0), (6000, 3), (700, 1)] {
+                let src = &d[3000..3000 + size];
+                new(&mut e);
+                let out = stream(&mut e, src, 450, flush);
+                assert!(back.decompress(&out).unwrap() == src, "L{level} {size}");
+                assert!(e.own_dictionary(), "L{level} {size}");
+                let mut fresh = StreamEncoder::with_dictionary(level, dict).unwrap();
+                new(&mut fresh);
+                assert!(stream(&mut fresh, src, 450, flush) == out, "a new encoder");
+            }
+        }
+    }
+
     /// A small frame's window doesn't make the finder serve a dictionary
-    /// whose own parameters it doesn't (level 13: btopt, for over 16 KiB).
+    /// whose own parameters it doesn't (level 18, for over 16 KiB: too deep a
+    /// search), and it serves those of level 13.
     #[test]
     fn dictionary_not_served() {
         let d = data(32_000);
         let dict = &d[..30_000];
-        let cd = crate::enc::cdict::CDict::new(dict, 13, false).unwrap();
-        assert!(!super::OwnFinder::serves(&cd.cparams));
-        let mut c = Compressor::with_dictionary(13, dict).unwrap();
-        c.set_libzstd_identical(false);
-        let out = c.compress(&d[30_000..]).unwrap();
-        assert!(!c.inner.as_ref().unwrap().own_frame);
-        let dict = crate::Dictionary::new(dict).unwrap();
-        let mut back = crate::Decompressor::with_dictionary(dict);
-        assert!(back.decompress(&out).unwrap() == d[30_000..]);
+        for (level, served) in [(13, true), (18, false)] {
+            let mut c = Compressor::with_dictionary(level, dict).unwrap();
+            c.set_libzstd_identical(false);
+            let out = c.compress(&d[30_000..]).unwrap();
+            assert!(c.inner.as_ref().unwrap().own_frame == served, "L{level}");
+            let dict = crate::Dictionary::new(dict).unwrap();
+            let mut back = crate::Decompressor::with_dictionary(dict);
+            assert!(back.decompress(&out).unwrap() == d[30_000..]);
+        }
     }
 
     /// A dictionary can be dropped after the numbers were lowered past it.
@@ -1711,12 +1808,17 @@ mod tests {
     fn dictionary_memory() {
         for len in [2000, 16 << 10, 110 << 10, 1 << 20, 4 << 20] {
             let d = data(len);
-            for level in 4..=13 {
+            for level in 4..=16 {
                 let cd = crate::enc::cdict::CDict::new(&d, level, false).unwrap();
-                if super::OwnFinder::serves(&cd.cparams) {
+                let cp = super::OwnFinder::dict_cparams(&cd.cparams);
+                if super::OwnFinder::serves(&cp) {
                     let n = cd.own_tables().bytes();
                     // (the parameters allow for a small frame)
-                    let max = 16 * (len + 513);
+                    let max = if super::OwnFinder::optimal(&cp).is_some() {
+                        32 * (len + 513) + (16 << 10)
+                    } else {
+                        16 * (len + 513)
+                    };
                     assert!(n <= max.min(10 << 20), "L{level} {len}: {n}");
                 }
             }

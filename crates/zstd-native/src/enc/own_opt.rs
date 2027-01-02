@@ -1,7 +1,8 @@
 //! Own mode's search for the optimal parser (levels 12 to 15 of inputs up
 //! to 16 KiB): libzstd's parser and prices ([`parse`]) with the matches of
 //! [`own`](super::own)'s row tables and a table of 3-byte matches in place
-//! of the binary tree.
+//! of the binary tree. With a dictionary ([`DictRows`]), also of levels 13 to
+//! 16 for dictionaries over 16 KiB.
 //!
 //! # Memory safety
 //!
@@ -12,7 +13,9 @@
 #![allow(unsafe_code)]
 
 use super::opt::{BITCOST_MULTIPLIER, FindMatches, Match, OptState, parse};
-use super::own::{NUM_BITS, OwnFinder, TAG_BITS, Tables, hits, key, tables};
+use super::own::{
+    DictHits, DictRows, NUM_BITS, OwnFinder, TAG_BITS, Tables, dict_rows, hits, key, tables,
+};
 use super::seq_store::{SeqStore, count, offset_to_offbase, read_le64};
 use core::hint::select_unpredictable;
 
@@ -34,13 +37,24 @@ const INDEX_ALL: usize = 384;
 const INDEX_STEP: usize = 16;
 const INDEX_TAIL: usize = 32;
 
+const NO_HITS: DictHits = DictHits {
+    short: core::ptr::null(),
+    long: core::ptr::null(),
+    smask: 0,
+    lmask: 0,
+};
+
 /// The search of one block (positions as numbers, see [`Tables`]).
-struct Rows<const WIDE: bool> {
+struct Rows<const WIDE: bool, const DICT: bool> {
     t: Tables<S, L>,
+    /// The dictionary's tables, with `DICT`.
+    dict: DictRows<S, L>,
     /// The last position of each hash of 3 bytes, as the rows' entries.
     third: *mut u32,
     /// The lowest number in the buffer.
     first: usize,
+    /// The lowest number in the tables (above `first` with `DICT`).
+    first_in: usize,
     window: usize,
     /// The next position to put into the tables.
     next: usize,
@@ -71,7 +85,7 @@ unsafe fn index_third(t: &Tables<S, L>, third: *mut u32, from: usize, to: usize)
     }
 }
 
-impl<const WIDE: bool> Rows<WIDE> {
+impl<const WIDE: bool, const DICT: bool> Rows<WIDE, DICT> {
     /// Puts the positions before `at` into the tables.
     ///
     /// # Safety
@@ -99,7 +113,7 @@ impl<const WIDE: bool> Rows<WIDE> {
     }
 }
 
-impl<const WIDE: bool> FindMatches for Rows<WIDE> {
+impl<const WIDE: bool, const DICT: bool> FindMatches for Rows<WIDE, DICT> {
     /// One bit, whatever the level: more skipping is faster but gives larger
     /// output (#195).
     const SKIP_WITHIN: i32 = BITCOST_MULTIPLIER as i32;
@@ -130,7 +144,12 @@ impl<const WIDE: bool> FindMatches for Rows<WIDE> {
             let look = self.t.look(at);
             let word = look.word;
             let (h3, tag3) = third_hash(word);
-            let low = at.saturating_sub(self.window).max(self.first);
+            let dict_low = at.saturating_sub(self.window).max(self.first);
+            let low = if DICT {
+                dict_low.max(self.first_in)
+            } else {
+                dict_low
+            };
             let reach = (at - low) as u32;
             let back = at - self.first;
             let srow = self.t.short.add(look.short >> TAG_BITS);
@@ -155,7 +174,17 @@ impl<const WIDE: bool> FindMatches for Rows<WIDE> {
                 rep[0].wrapping_sub(1)
             };
             let any_rep = rep_hit(first_rep) | rep_hit(rep[1]) | rep_hit(rep[2]);
+            let (d3, mut dict) = if DICT {
+                self.dict.ahead::<true>(self.t.base, at, self.end - 8);
+                (
+                    self.dict.third(h3, tag3, dict_low),
+                    self.dict.search::<true, WIDE>(word, dict_low),
+                )
+            } else {
+                (None, NO_HITS)
+            };
             let any = any_rep | (smask != 0) | (e3 < reach);
+            let any = any | (DICT && d3.is_some() | (dict.smask | dict.lmask != 0));
 
             let m = matches.as_mut_ptr();
             let mut n = 0usize;
@@ -229,6 +258,22 @@ impl<const WIDE: bool> FindMatches for Rows<WIDE> {
                     take((*lrow.cast::<u32>().add(way) & NUM) as usize);
                     lmask &= lmask - 1;
                 }
+                if DICT {
+                    // farther ones, taken when longer
+                    if let Some(num) = d3 {
+                        take(num);
+                    }
+                    while dict.smask != 0 {
+                        let way = dict.smask.trailing_zeros() as usize;
+                        take(self.dict.number(*dict.short.add(way)));
+                        dict.smask &= dict.smask - 1;
+                    }
+                    while dict.lmask != 0 {
+                        let way = dict.lmask.trailing_zeros() as usize;
+                        take(self.dict.number(*dict.long.add(way)));
+                        dict.lmask &= dict.lmask - 1;
+                    }
+                }
             }
             // (a position may be searched again: see `FindMatches::find`. The
             // entries of later ones are then not below `reach`.)
@@ -268,21 +313,30 @@ pub(super) fn block(
     if end - start < 8 {
         return end - start;
     }
-    match (wide, ultra) {
+    let dict = dict_rows::<S, L>(f, start).end != 0;
+    match (dict, wide, ultra) {
         // SAFETY: with `wide`, the CPU has these features (`cpu::avx2`).
         #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
-        (true, false) => unsafe { block_avx2::<0>(f, st, ss, rep, buf, start, end) },
-        // SAFETY: as above.
+        (false, true, false) => unsafe { block_avx2::<0, false>(f, st, ss, rep, buf, start, end) },
+        // SAFETY: with `wide`, the CPU has these features (`cpu::avx2`).
         #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
-        (true, true) => unsafe { block_avx2::<2>(f, st, ss, rep, buf, start, end) },
-        (_, false) => block_any::<0>(f, st, ss, rep, buf, start, end),
-        (_, true) => block_any::<2>(f, st, ss, rep, buf, start, end),
+        (false, true, true) => unsafe { block_avx2::<2, false>(f, st, ss, rep, buf, start, end) },
+        (false, _, false) => block_any::<0, false>(f, st, ss, rep, buf, start, end),
+        (false, _, true) => block_any::<2, false>(f, st, ss, rep, buf, start, end),
+        // SAFETY: with `wide`, the CPU has these features (`cpu::avx2`).
+        #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+        (true, true, false) => unsafe { block_avx2::<0, true>(f, st, ss, rep, buf, start, end) },
+        // SAFETY: with `wide`, the CPU has these features (`cpu::avx2`).
+        #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+        (true, true, true) => unsafe { block_avx2::<2, true>(f, st, ss, rep, buf, start, end) },
+        (true, _, false) => block_any::<0, true>(f, st, ss, rep, buf, start, end),
+        (true, _, true) => block_any::<2, true>(f, st, ss, rep, buf, start, end),
     }
 }
 
 /// [`block_impl`] for any CPU.
 #[inline(never)]
-fn block_any<const OPT_LEVEL: u32>(
+fn block_any<const OPT_LEVEL: u32, const DICT: bool>(
     f: &mut OwnFinder,
     st: &mut OptState,
     ss: &mut SeqStore,
@@ -292,7 +346,7 @@ fn block_any<const OPT_LEVEL: u32>(
     end: usize,
 ) -> usize {
     // SAFETY: not `WIDE`.
-    unsafe { block_impl::<OPT_LEVEL, false>(f, st, ss, rep, buf, start, end) }
+    unsafe { block_impl::<OPT_LEVEL, false, DICT>(f, st, ss, rep, buf, start, end) }
 }
 
 /// [`block_impl`] with AVX2, BMI1, BMI2 and LZCNT.
@@ -302,7 +356,7 @@ fn block_any<const OPT_LEVEL: u32>(
 #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
 #[inline(never)]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-unsafe fn block_avx2<const OPT_LEVEL: u32>(
+unsafe fn block_avx2<const OPT_LEVEL: u32, const DICT: bool>(
     f: &mut OwnFinder,
     st: &mut OptState,
     ss: &mut SeqStore,
@@ -312,13 +366,13 @@ unsafe fn block_avx2<const OPT_LEVEL: u32>(
     end: usize,
 ) -> usize {
     // SAFETY: per the caller.
-    unsafe { block_impl::<OPT_LEVEL, true>(f, st, ss, rep, buf, start, end) }
+    unsafe { block_impl::<OPT_LEVEL, true, DICT>(f, st, ss, rep, buf, start, end) }
 }
 
 /// # Safety
 /// With `WIDE`, the CPU has AVX2.
 #[inline(always)]
-unsafe fn block_impl<const OPT_LEVEL: u32, const WIDE: bool>(
+unsafe fn block_impl<const OPT_LEVEL: u32, const WIDE: bool, const DICT: bool>(
     f: &mut OwnFinder,
     st: &mut OptState,
     ss: &mut SeqStore,
@@ -336,11 +390,16 @@ unsafe fn block_impl<const OPT_LEVEL: u32, const WIDE: bool>(
     let origin = f.origin;
     let num = |pos: usize| pos.wrapping_sub(origin);
     let first = f.first as usize;
-    let mut s = Rows::<WIDE> {
+    let first_in = f.first_in as usize;
+    let dict = dict_rows::<S, L>(f, start);
+    assert!(DICT == (dict.end != 0));
+    let mut s = Rows::<WIDE, DICT> {
+        dict,
         first,
+        first_in,
         window: f.window as usize,
         // (the last positions of the previous block had no 8 bytes to hash)
-        next: num(f.next).max(first),
+        next: num(f.next).max(first_in),
         end: num(end),
         t: tables::<S, L>(f, buf),
         third: f.third.as_mut_ptr(),

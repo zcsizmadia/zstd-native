@@ -1203,8 +1203,12 @@ impl FrameCompressor {
             let (cp, own, src) = (&self.ms.cparams, &mut self.ms.own, &buf[start..end]);
             let mut prefix = start - self.own_prefix;
             if let Some((len, tables)) = self.own_dict_start.take() {
-                debug_assert!(len == start && self.pledged.is_some());
-                let size = self.pledged.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
+                debug_assert!(len == start);
+                let size = match self.pledged {
+                    Some(n) => n.min(usize::MAX as u64) as usize,
+                    None if last_chunk => end - start,
+                    None => usize::MAX,
+                };
                 prefix = if tables.is_some() { start } else { 0 };
                 own.start_with_dict(cp, src, len, size, tables);
             } else {
@@ -1299,33 +1303,28 @@ impl FrameCompressor {
         self.compress_block(dst, buf, start, end)
     }
 
-    /// Compresses `src` as one frame of the parameters `cp` with the
-    /// dictionary `cd`, using zstd-native's own match finder and, if `attach`,
-    /// the dictionary's tables (see [`own_dict_frame`]); returns the frame
-    /// size. The finder needs the dictionary's content right before the
-    /// frame's, so as much of `src` as can refer to it is copied behind it.
-    fn compress_own_dict(
-        slot: &mut Option<Box<FrameCompressor>>,
+    /// Starts a frame of `pledged` bytes (`None`: unknown) of the parameters
+    /// `cp` with the dictionary `cd`, using zstd-native's own match finder and,
+    /// if `attach`, the dictionary's tables (see [`own_dict_frame`]). The
+    /// finder needs the dictionary's content right before the frame's.
+    pub(super) fn start_own_dict_frame<'a>(
+        slot: &'a mut Option<Box<FrameCompressor>>,
         cp: CParams,
         attach: bool,
         cd: &Arc<CDict>,
-        src: &[u8],
-        dst: &mut [u8],
+        pledged: Option<u64>,
         fp: FrameParams,
-    ) -> Result<usize> {
-        let fc = Self::start_frame_for_prefix(slot, cp, Some(src.len() as u64), None, true);
+    ) -> &'a mut FrameCompressor {
+        let fc = Self::start_frame_for_prefix(slot, cp, pledged, None, true);
         debug_assert!(fc.own_frame);
         fc.take_block_state(cd);
         fc.dict_frame = true;
         fc.set_frame_params(fp);
-        let content = cd.own_content().unwrap_or_default();
-        let len = content.len();
         let mut d = match fc.own_dict.take() {
             Some(d) if Arc::ptr_eq(&d.cdict, cd) => d,
             d => {
                 let mut buf = d.map_or_else(Vec::new, |d| d.buf);
                 buf.clear();
-                buf.extend_from_slice(content);
                 OwnDict {
                     cdict: cd.clone(),
                     tables: None,
@@ -1334,23 +1333,62 @@ impl FrameCompressor {
             }
         };
         let tables = attach.then(|| d.tables.get_or_insert_with(|| cd.own_tables()).clone());
-        // Whole blocks, and at least the window.
-        let window = (1usize << cp.window_log).next_multiple_of(BLOCKSIZE_MAX);
-        let (head, rest) = src.split_at(src.len().min(window));
-        d.buf.truncate(len);
-        d.buf.extend_from_slice(head);
-        fc.own_dict_start = Some((len, tables));
-        let r = if rest.is_empty() {
-            fc.compress_end(dst, &d.buf, len, d.buf.len())
+        fc.own_dict_start = Some((cd.own_content().unwrap_or_default().len(), tables));
+        fc.own_dict = Some(d);
+        fc
+    }
+
+    /// The dictionary of the last such frame.
+    pub(super) fn own_cdict(&self) -> Option<&Arc<CDict>> {
+        self.own_dict.as_ref().map(|d| &d.cdict)
+    }
+
+    /// The input of a frame started with
+    /// [`start_own_dict_frame`](Self::start_own_dict_frame): as much of `src`,
+    /// its content or the first part, as can refer to the dictionary, copied
+    /// behind it. To be given back to [`own_dict`](Self::own_dict).
+    pub(super) fn own_dict_input(&mut self, src: &[u8], chunk: usize) -> OwnDictInput {
+        let d = self.own_dict.as_mut().expect("a dictionary frame");
+        let content = d.cdict.own_content().unwrap_or_default();
+        let mut buf = core::mem::take(&mut d.buf);
+        if buf.is_empty() {
+            buf.extend_from_slice(content);
+        }
+        buf.truncate(content.len());
+        // Whole chunks, and at least the window.
+        let head = (1usize << self.cp.window_log).next_multiple_of(chunk);
+        let head = head.min(src.len());
+        buf.extend_from_slice(&src[..head]);
+        OwnDictInput {
+            buf,
+            dict: content.len(),
+            head,
+        }
+    }
+
+    /// Keeps the buffer of `input` for the next frame.
+    pub(super) fn keep_own_dict_input(&mut self, input: OwnDictInput) {
+        if let Some(d) = &mut self.own_dict {
+            d.buf = input.buf;
+        }
+    }
+
+    /// Compresses `src` as the whole frame started with
+    /// [`start_own_dict_frame`](Self::start_own_dict_frame); returns the frame
+    /// size.
+    pub(super) fn compress_own_dict(&mut self, dst: &mut [u8], src: &[u8]) -> Result<usize> {
+        let d = self.own_dict_input(src, BLOCKSIZE_MAX);
+        let r = if d.head == src.len() {
+            self.compress_end(dst, &d.buf, d.dict, d.buf.len())
         } else {
-            fc.compress_continue(dst, &d.buf, len, d.buf.len(), false)
+            self.compress_continue(dst, &d.buf, d.dict, d.buf.len(), false)
                 .and_then(|n| {
                     // go on in `src` itself
-                    fc.ms.own.slide(len);
-                    Ok(n + fc.compress_end(&mut dst[n..], src, head.len(), src.len())?)
+                    self.ms.own.slide(d.dict);
+                    Ok(n + self.compress_end(&mut dst[n..], src, d.head, src.len())?)
                 })
         };
-        fc.own_dict = Some(d);
+        self.keep_own_dict_input(d);
         r
     }
 
@@ -1366,35 +1404,52 @@ struct OwnDict {
     cdict: Arc<CDict>,
     /// The dictionary's tables, when a frame has needed them.
     tables: Option<Arc<DictTables>>,
-    /// The dictionary's content, then that of a frame or its start.
+    /// The dictionary's content, then that of a frame or its start; empty
+    /// before the first use.
     buf: Vec<u8>,
+}
+
+/// See [`FrameCompressor::own_dict_input`].
+pub(super) struct OwnDictInput {
+    /// The dictionary's content, then the first `head` bytes of the frame's.
+    pub(super) buf: Vec<u8>,
+    /// The size of the dictionary's content.
+    pub(super) dict: usize,
+    pub(super) head: usize,
 }
 
 /// Frames of at least this many times the dictionary's size have it loaded
 /// into their tables; others search its own (measured: #195).
-const LOAD_DICT_RATIO: usize = 2;
+const LOAD_DICT_RATIO: u64 = 2;
 
-/// How a one-shot frame of `size` bytes with the parameters `frame_cp` and the
-/// dictionary `cd` uses zstd-native's own match finder in the own mode: its
-/// parameters, and whether it searches the dictionary's own tables. `None`:
-/// it doesn't, since the finder doesn't serve the parameters, or the content
-/// is too small or too large for it.
-fn own_dict_frame(cd: &CDict, frame_cp: CParams, size: usize) -> Option<(CParams, bool)> {
+/// How a frame of `size` bytes (`None`: unknown, and likely small) with the
+/// parameters `frame_cp` and the dictionary `cd` uses zstd-native's own match
+/// finder in the own mode: its parameters, and whether it searches the
+/// dictionary's own tables. `None`: it doesn't, since the finder doesn't serve
+/// the parameters, or the content is too small or too large for it.
+pub(super) fn own_dict_frame(
+    cd: &CDict,
+    frame_cp: CParams,
+    size: Option<u64>,
+) -> Option<(CParams, bool)> {
     let len = cd.own_content()?.len();
+    let dict_cp = OwnFinder::dict_cparams(&cd.cparams);
     // (with the dictionary's tables come its parameters: the level's for
     // another size, which the finder may serve when it doesn't the frame's)
-    let attach = size / LOAD_DICT_RATIO < len || !OwnFinder::serves_dict(&frame_cp);
+    let attach =
+        size.is_none_or(|n| n / LOAD_DICT_RATIO < len as u64) || !OwnFinder::serves(&frame_cp);
     let cp = if attach {
         CParams {
             window_log: frame_cp.window_log,
-            ..cd.cparams
+            ..dict_cp
         }
     } else {
         frame_cp
     };
-    let fits = !cd.prefix && len + size.min(1 << cp.window_log) <= MAX_WINDOW;
+    let reach = size.unwrap_or(u64::MAX).min(1 << cp.window_log) as usize;
+    let fits = !cd.prefix && len + reach <= MAX_WINDOW;
     // (the dictionary's tables are made with its own window)
-    let served = OwnFinder::serves_dict(&cp) && (!attach || OwnFinder::serves_dict(&cd.cparams));
+    let served = OwnFinder::serves(&cp) && (!attach || OwnFinder::serves(&dict_cp));
     (fits && served).then_some((cp, attach))
 }
 
@@ -1546,9 +1601,10 @@ pub(crate) fn compress_dict_to_slice_with(
     if fp.native
         && ldm.is_none()
         && let Some(cd) = &cd
-        && let Some((cp, attach)) = own_dict_frame(cd, frame_cp, src.len())
+        && let Some((cp, attach)) = own_dict_frame(cd, frame_cp, pledged)
     {
-        return FrameCompressor::compress_own_dict(fc, cp, attach, cd, src, dst, fp);
+        return FrameCompressor::start_own_dict_frame(fc, cp, attach, cd, pledged, fp)
+            .compress_own_dict(dst, src);
     }
     let fc = FrameCompressor::start_frame(fc, frame_cp, cd.as_ref(), pledged, ldm, fp.native);
     fc.set_frame_params(fp);
