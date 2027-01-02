@@ -9,26 +9,29 @@ section.
 
 ## [Unreleased]
 
+## [0.5.3+zstd.1.6.0]
+
+Faster compression in zstd-native's own mode: in multithreaded frames, with a
+dictionary, and at levels 11 to 15 for inputs of up to 16 KiB. The API and the
+default compressed output are those of 0.5.2.
+
 ### Changed
 - zstd-native's own mode (`set_libzstd_identical(false)`) uses its own match
   finder in multithreaded frames too, at the strategies `greedy` to `btlazy2`
   (levels 5 to 15 for large inputs; #195). With 4 workers, levels 5 to 12
   take 0.68-0.85x the time of the default levels at equal size (Silesia
   geomean, EPYC 7543). The default output is unchanged.
-
 - zstd-native's own mode uses its own match finder for one-shot frames with a
   dictionary too (`Compressor`, on one thread), at the same strategies
   (#195). Levels 5 to 12 take 0.44-0.83x the time of the default levels at
   equal size (Silesia geomeans for frames of 1 to 256 KiB with trained
   dictionaries of 16 and 110 KiB, EPYC 7543). The default output is unchanged.
-
 - zstd-native's own mode uses its own match finder at level 11 for inputs of up
   to 16 KiB too, with or without a dictionary and in streams of known size
   (#195). It takes 0.51x the time of the default level 11 at 512 bytes, 0.32x at
   4 KiB and 0.24x at 16 KiB, for the same size or up to 0.5% less on average
   (3.4% more on the worst file; Silesia, EPYC 7543). For such inputs, level 11
   now gives about the output of level 10. The default output is unchanged.
-
 - zstd-native's own mode runs the optimal parser on its own match finder at
   levels 12 to 15 for inputs of up to 16 KiB, without a dictionary, one-shot and
   in streams of known size (#195). It takes 0.60-0.75x the time of the default
@@ -559,7 +562,8 @@ compressed input.
   - MSRV 1.89
   - fuzzing, Miri, cargo-deny and OpenSSF Scorecard
 
-[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.5.3...HEAD
+[0.5.3+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.3
 [0.5.2+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.2
 [0.5.1+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.1
 [0.5.0+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.0
