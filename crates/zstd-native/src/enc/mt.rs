@@ -402,7 +402,7 @@ impl Buffers {
         let mut b = lock(&self.inputs)
             .pop()
             .filter(|b| b.capacity() >= capacity)
-            .unwrap_or_else(|| Vec::with_capacity(capacity));
+            .unwrap_or_else(|| super::table::input_buffer(capacity));
         b.clear();
         b
     }

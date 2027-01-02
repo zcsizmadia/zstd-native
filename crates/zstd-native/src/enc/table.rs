@@ -134,7 +134,24 @@ impl<T: fmt::Debug> fmt::Debug for Table<T> {
     }
 }
 
-/// Transparent huge pages for large tables (Linux x86-64).
+/// An empty buffer of at least `capacity` bytes, for a job's input in
+/// multithreaded compression. From 2 MiB on it is on huge pages, as large
+/// tables are (see the module docs): the calling thread fills these buffers
+/// while the workers wait for them, and in a new encoder 4 KiB page faults
+/// took most of its time. Up to 2 MiB more than `capacity` is allocated, so
+/// that the last bytes are on a huge page too.
+pub(crate) fn input_buffer(capacity: usize) -> Vec<u8> {
+    if !huge::ENABLED || capacity < huge::PAGE {
+        return Vec::with_capacity(capacity);
+    }
+    let b: Vec<u8> = Vec::with_capacity(capacity + huge::PAGE);
+    let skip = (b.as_ptr() as usize).wrapping_neg() % huge::PAGE;
+    let whole = (b.capacity() - skip) / huge::PAGE * huge::PAGE;
+    huge::advise(b.as_ptr().wrapping_add(skip), whole);
+    b
+}
+
+/// Transparent huge pages for large tables and job inputs (Linux x86-64).
 mod huge {
     /// The huge page size.
     pub(super) const PAGE: usize = 2 << 20;
@@ -233,6 +250,19 @@ mod tests {
         // below the threshold: cache-line aligned only
         let t = Table::<u32>::alloc(entries - 1);
         assert_eq!(t.as_ptr() as usize % TABLE_ALIGN, 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "fills 2-9 MiB buffers; huge pages are off under Miri")]
+    fn input_buffers() {
+        for capacity in [0, 1, huge::PAGE - 1, huge::PAGE, 9 * huge::PAGE / 2 + 3] {
+            let mut b = input_buffer(capacity);
+            assert!(b.is_empty() && b.capacity() >= capacity);
+            let p = b.as_ptr();
+            b.resize(capacity, 7);
+            assert_eq!(b.as_ptr(), p); // not reallocated
+            assert!(b.iter().all(|&v| v == 7));
+        }
     }
 
     #[test]
