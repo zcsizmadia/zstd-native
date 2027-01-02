@@ -69,6 +69,7 @@ pub(crate) mod literals;
 pub(crate) mod mt;
 pub(crate) mod opt;
 pub(crate) mod own;
+mod own_opt;
 pub(crate) mod params;
 pub(crate) mod presplit;
 pub(crate) mod row;
@@ -515,13 +516,15 @@ impl Compressor {
     ///
     /// The first is a match finder of zstd-native's own for the strategies
     /// `greedy` to `btlazy2` (levels 5 to 15 for inputs over 256 KiB, 4 to 10
-    /// up to 16 KiB) and for level 11 of inputs up to 16 KiB, on one thread
-    /// or several (with no long distance matching and a window of at most
-    /// 8 MiB): it gives the same or a slightly smaller size in less time at
-    /// most levels.
+    /// up to 16 KiB) and for levels 11 to 15 of inputs up to 16 KiB, on one
+    /// thread or several (with no long distance matching and a window of at
+    /// most 8 MiB): it gives about the same size in less time at most levels.
+    /// For inputs up to 16 KiB, level 11 gives about the output of level 10,
+    /// and levels 13 to 15 all give the same output.
     /// Levels 13 to 15 for inputs over 256 KiB all give the same output, up
     /// to 2% larger than libzstd's level 15 in a quarter to a third of its time.
-    /// With a dictionary, it serves the frames of this type (not those of a
+    /// With a dictionary, it serves (but for levels 12 to 15 of small
+    /// inputs) the frames of this type (not those of a
     /// [`StreamEncoder`] or with workers, nor a prefix); the first one makes
     /// the dictionary's tables for it, which take 8 to 16 times the
     /// dictionary's size in memory (at most 10 MiB) and, with `std`, are shared

@@ -203,9 +203,11 @@ third_party/zstd/     zstd 1.6.0 source (reference only)
    zstd-native's own mode (#65, `set_libzstd_identical(false)`): faster
    choices for the `fast` strategy at negative levels; valid zstd, but not
    libzstd's bytes. For `greedy` to `btlazy2` (levels 5-15 for large
-   inputs), and level 11 up to 16 KiB, it has a match finder of its own
-   (`enc/own.rs`, #195; with a dictionary one-shot only, searched in tables of its own; streams keep its window in one piece, multithreaded jobs
-   load the previous one's end), 0.47-0.93x the time of the default
+   inputs), and levels 11-15 up to 16 KiB, it has a match finder of its own
+   (`enc/own.rs`, #195; with a dictionary one-shot only, searched in tables
+   of its own; streams keep its window in one piece, multithreaded jobs
+   load the previous one's end; levels 12-15 up to 16 KiB run libzstd's
+   optimal parser on it, `enc/own_opt.rs`), 0.47-0.93x the time of the default
    levels at equal size. No change around libzstd's own finders had beaten
    the existing levels at 1-19 (#118).
    Speed (#17, #50, see BENCHMARK.md): faster than libzstd 1.6.0 at every

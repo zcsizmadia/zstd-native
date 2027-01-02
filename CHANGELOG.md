@@ -29,6 +29,14 @@ section.
   (3.4% more on the worst file; Silesia, EPYC 7543). For such inputs, level 11
   now gives about the output of level 10. The default output is unchanged.
 
+- zstd-native's own mode runs the optimal parser on its own match finder at
+  levels 12 to 15 for inputs of up to 16 KiB, without a dictionary, one-shot and
+  in streams of known size (#195). It takes 0.60-0.75x the time of the default
+  level at 12 and 13, 0.57-0.71x at 14 and 0.53-0.69x at 15. The size is the same
+  or up to 0.4% less on average at level 12, and up to 1.1% more at 16 KiB and
+  level 15 (4.1% more on the worst file; Silesia, EPYC 7543). For such inputs,
+  levels 13 to 15 now all give the same output. The default output is unchanged.
+
 ### Performance
 - zstd-native's own mode (`set_libzstd_identical(false)`) no longer allocates
   libzstd's match finder tables for the frames its own finder searches. A new

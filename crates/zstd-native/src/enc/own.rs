@@ -1,6 +1,7 @@
 //! The match finder of zstd-native's own mode for the strategies `greedy`
-//! to `btlazy2` (levels 5 to 15 for large inputs), and for level 11 of
-//! inputs up to 16 KiB, not a port of libzstd's:
+//! to `btlazy2` (levels 5 to 15 for large inputs), and for levels 11 to 15
+//! of inputs up to 16 KiB (12 to 15 with the optimal parser: see
+//! [`own_opt`]), not a port of libzstd's:
 //! see [`Compressor::set_libzstd_identical`](crate::Compressor::set_libzstd_identical).
 //!
 //! The design (two tagged row tables, a parse by estimated gain) follows
@@ -36,6 +37,8 @@
 #![allow(unsafe_code)]
 
 use super::fast::log2_fp8;
+use super::opt::OptState;
+use super::own_opt;
 use super::params::{BLOCKSIZE_MAX, CParams, Strategy};
 use super::seq_store::{REP_NUM, SeqStore, count, read_le64, read32};
 use super::table::Table;
@@ -44,8 +47,8 @@ use alloc::sync::Arc;
 use core::hint::select_unpredictable;
 
 /// Bits of an entry's position number, and of its tag.
-const NUM_BITS: u32 = 24;
-const TAG_BITS: u32 = 8;
+pub(super) const NUM_BITS: u32 = 24;
+pub(super) const TAG_BITS: u32 = 8;
 /// The largest window the 24-bit numbers serve.
 const MAX_WINDOW_LOG: u32 = 23;
 pub(crate) const MAX_WINDOW: usize = 1 << MAX_WINDOW_LOG;
@@ -137,30 +140,38 @@ pub(crate) struct OwnFinder {
     step: usize,
     /// Bits the short key's 8 bytes are shifted left by.
     short_shift: u32,
-    window: u32,
+    pub(super) window: u32,
     /// The lowest number a match may have (at least 1): the frame's first
     /// byte (or its dictionary's), or the first one still in the buffer.
-    first: u32,
+    pub(super) first: u32,
     /// The lowest number of the frame's in the tables: above `first` with
     /// `dict`.
     first_in: u32,
     /// The tables of the frame's dictionary, while they are of use.
     dict: Option<Arc<DictTables>>,
     /// The buffer position of number 0 (wrapping).
-    origin: usize,
+    pub(super) origin: usize,
     /// The first position not yet in the tables.
-    next: usize,
+    pub(super) next: usize,
     /// The number after the frame's last block.
     end_num: u32,
     /// The bytes of the frame before the next block.
     done: u64,
     /// Whether the next span uses the long table.
     use_long: bool,
+    /// The optimal parser searches the frame ([`own_opt`]), with btultra's
+    /// prices (`true`) or btopt's.
+    optimal: Option<bool>,
+    /// Its table of 3-byte matches.
+    pub(super) third: Table<u32>,
 }
 
 /// The shape of the search: (short ways, long ways, step). More ways gain
 /// next to nothing in small windows.
 fn shape(cp: &CParams) -> (u8, u8, usize) {
+    if OwnFinder::optimal(cp).is_some() {
+        return (own_opt::WAYS.0, own_opt::WAYS.1, 0);
+    }
     if cp.window_log <= 14 {
         return match (cp.strategy, cp.search_log) {
             (Strategy::Greedy | Strategy::Lazy, _) => (1, 2, 1),
@@ -219,9 +230,28 @@ impl OwnFinder {
             // In small windows the optimal parser with a search this weak
             // (level 11) finds no more than this finder. It does with
             // matches of 3 bytes (level 12 on) or a deeper search.
-            Strategy::BtOpt => cp.window_log <= 14 && cp.min_match >= 4 && cp.search_log <= 3,
-            _ => false,
+            Strategy::BtOpt if cp.min_match >= 4 => cp.window_log <= 14 && cp.search_log <= 3,
+            _ => Self::optimal(cp).is_some(),
         }
+    }
+
+    /// Whether the finder serves the optimal parser for frames with these
+    /// parameters: in small windows, with matches of 3 bytes and up to
+    /// level 15's search (the gain is gone at level 16 on, #195). If so,
+    /// whether with btultra's prices.
+    pub(crate) fn optimal(cp: &CParams) -> Option<bool> {
+        let ultra = match cp.strategy {
+            Strategy::BtOpt => false,
+            Strategy::BtUltra => true,
+            _ => return None,
+        };
+        (cp.window_log <= 14 && cp.min_match == 3 && cp.search_log <= 7).then_some(ultra)
+    }
+
+    /// Whether the finder serves frames with a dictionary and these
+    /// parameters.
+    pub(crate) fn serves_dict(cp: &CParams) -> bool {
+        Self::serves(cp) && Self::optimal(cp).is_none()
     }
 
     /// Starts a frame whose first byte is at `start` of the buffer; `src`
@@ -236,6 +266,10 @@ impl OwnFinder {
         let (s, l, step) = shape(cp);
         self.ways = (s, l);
         self.step = step;
+        self.optimal = Self::optimal(cp);
+        if self.optimal.is_some() && self.third.is_empty() {
+            self.third.reset_zeroed(1 << own_opt::THIRD_LOG);
+        }
         self.size_tables(cp.window_log, less);
         self.short_shift = 64 - 8 * short_key_len(cp.window_log, src);
         self.window = 1 << cp.window_log;
@@ -265,6 +299,7 @@ impl OwnFinder {
         if let Some(d) = dict {
             debug_assert!(d.len == len && len >= 8);
             (self.ways, self.step) = (d.ways, d.step);
+            self.optimal = None;
             self.short_shift = d.short_shift;
             self.size_tables(
                 (usize::BITS - size.leading_zeros()).clamp(6, cp.window_log.max(6)),
@@ -327,6 +362,14 @@ impl OwnFinder {
             (1, 2) => load::<1, 2>(self, buf, start, end),
             (2, 2) => load::<2, 2>(self, buf, start, end),
             (2, 4) => load::<2, 4>(self, buf, start, end),
+            own_opt::WAYS => {
+                load::<{ own_opt::WAYS.0 as usize }, { own_opt::WAYS.1 as usize }>(
+                    self, buf, start, end,
+                );
+                if end - start >= 8 {
+                    own_opt::load(self, buf, start, end - 8);
+                }
+            }
             (4, 8) => load::<4, 8>(self, buf, start, end),
             (4, 16) => load::<4, 16>(self, buf, start, end),
             (4, 32) => load::<4, 32>(self, buf, start, end),
@@ -364,7 +407,7 @@ impl OwnFinder {
         let num = start.wrapping_sub(self.origin) as u32;
         let new = (num - self.first).min(self.window) + 1;
         let delta = num - new;
-        for t in [&mut self.short, &mut self.long] {
+        for t in [&mut self.short, &mut self.long, &mut self.third] {
             for e in t.iter_mut() {
                 let n = *e & ((1 << NUM_BITS) - 1);
                 *e = if n > delta { *e - delta } else { 0 };
@@ -378,10 +421,12 @@ impl OwnFinder {
 
 /// Finds the sequences of the block `buf[start..end]`, the next one of the
 /// frame started with [`OwnFinder::start`]; updates all three repeat
-/// offsets and returns the number of trailing literals.
+/// offsets and returns the number of trailing literals. `opt`: the optimal
+/// parser's state, if the frame needs it ([`OwnFinder::optimal`]).
 #[inline(never)]
 pub(crate) fn compress_block(
     f: &mut OwnFinder,
+    opt: Option<&mut OptState>,
     ss: &mut SeqStore,
     rep: &mut [u32; 3],
     buf: &[u8],
@@ -392,6 +437,11 @@ pub(crate) fn compress_block(
     assert!(end - start <= super::params::BLOCKSIZE_MAX);
     f.make_room(start, end);
     let wide = crate::cpu::avx2();
+    if let Some(ultra) = f.optimal {
+        let st = opt.expect("optimal parser state");
+        f.done += (end - start) as u64;
+        return own_opt::block(f, st, ultra, ss, rep, buf, start, end, wide);
+    }
     let trailing = match f.ways {
         (1, 2) => block::<1, 2>(f, ss, rep, buf, start, end, wide),
         (2, 2) => block::<2, 2>(f, ss, rep, buf, start, end, wide),
@@ -406,7 +456,10 @@ pub(crate) fn compress_block(
 }
 
 /// The tables of `f` for a block in `buf`.
-fn tables<const S: usize, const L: usize>(f: &mut OwnFinder, buf: &[u8]) -> Tables<S, L> {
+pub(super) fn tables<const S: usize, const L: usize>(
+    f: &mut OwnFinder,
+    buf: &[u8],
+) -> Tables<S, L> {
     // These make the raw-pointer accesses of `Tables` sound.
     assert!(f.short.len() >= S << f.short_log && f.long.len() >= L << f.long_log);
     assert!((1..=31).contains(&f.short_log) && (1..=31).contains(&f.long_log));
@@ -563,19 +616,19 @@ struct Limits<const S: usize, const L: usize> {
 /// The bytes at a position and the hashes of its keys: a row number over
 /// the 8 bits of the tag.
 #[derive(Clone, Copy)]
-struct Look {
-    word: u64,
-    short: usize,
-    long: usize,
+pub(super) struct Look {
+    pub(super) word: u64,
+    pub(super) short: usize,
+    pub(super) long: usize,
 }
 
 /// The tables, for one block: `2^short_log` rows of `S` entries and
 /// `2^long_log` of `L`. The byte at number `n` is `base + n`.
 #[derive(Clone, Copy)]
-struct Tables<const S: usize, const L: usize> {
-    base: *const u8,
-    short: *mut [u32; S],
-    long: *mut [u32; L],
+pub(super) struct Tables<const S: usize, const L: usize> {
+    pub(super) base: *const u8,
+    pub(super) short: *mut [u32; S],
+    pub(super) long: *mut [u32; L],
     short_shr: u32,
     long_shr: u32,
     short_mul: u64,
@@ -584,16 +637,23 @@ struct Tables<const S: usize, const L: usize> {
 }
 
 impl<const S: usize, const L: usize> Tables<S, L> {
+    /// The long key is 7 bytes for the optimal parser ([`own_opt`]), else 8.
+    const LONG_MUL: u64 = if S == own_opt::WAYS.0 as usize {
+        PRIME8 << own_opt::LONG_SHIFT
+    } else {
+        PRIME8
+    };
+
     /// # Safety
     /// 8 bytes at number `at` must be readable.
     #[inline(always)]
-    unsafe fn look(&self, at: usize) -> Look {
+    pub(super) unsafe fn look(&self, at: usize) -> Look {
         // SAFETY: per the caller.
         let word = unsafe { read_le64(self.base.wrapping_add(at)) };
         Look {
             word,
             short: (word.wrapping_mul(self.short_mul) >> self.short_shr) as usize,
-            long: (word.wrapping_mul(PRIME8) >> self.long_shr) as usize,
+            long: (word.wrapping_mul(Self::LONG_MUL) >> self.long_shr) as usize,
         }
     }
 
@@ -602,7 +662,7 @@ impl<const S: usize, const L: usize> Tables<S, L> {
     /// # Safety
     /// `look` comes from [`look`](Self::look).
     #[inline(always)]
-    unsafe fn insert<const BOTH: bool>(&self, look: Look, at: usize) {
+    pub(super) unsafe fn insert<const BOTH: bool>(&self, look: Look, at: usize) {
         // SAFETY: a hash's bits over the tag are a row's number.
         unsafe {
             push(self.short.add(look.short >> TAG_BITS), key(look.short, at));
@@ -761,7 +821,7 @@ impl<const S: usize, const L: usize> DictRows<S, L> {
 
 /// The entry of number `at` under the tag of `hash`.
 #[inline(always)]
-fn key(hash: usize, at: usize) -> u32 {
+pub(super) fn key(hash: usize, at: usize) -> u32 {
     (hash as u32) << NUM_BITS | at as u32
 }
 
@@ -785,7 +845,7 @@ unsafe fn push<const W: usize>(row: *mut [u32; W], entry: u32) {
 /// # Safety
 /// `row` must be valid, and with `WIDE` the CPU must have AVX2.
 #[inline(always)]
-unsafe fn hits<const W: usize, const WIDE: bool>(
+pub(super) unsafe fn hits<const W: usize, const WIDE: bool>(
     row: *const [u32; W],
     low: u32,
     reach: u32,
@@ -1391,7 +1451,7 @@ mod tests {
         let d = data(3000);
         let mut c = own(5);
         // (1, 2), (2, 2), (2, 4) and (4, 8) ways for small windows
-        for level in [5, 6, 7, 9, 11] {
+        for level in [5, 6, 7, 9, 11, 12, 13] {
             for n in [7, 8, 9, 40, 3000] {
                 check(&mut c, level, &d[..n]);
             }
@@ -1399,22 +1459,47 @@ mod tests {
         check(&mut c, 5, &[0; 1500]);
     }
 
-    /// Of the optimal parser's levels, only 11 for small inputs.
+    /// Of the optimal parser's levels, only 11 to 15 for small inputs.
     #[test]
     fn serves_optimal() {
         let cp = crate::enc::params::one_shot_cparams;
         for (level, size, served) in [
             (11, 1000, true),
             (11, 16 << 10, true),
-            (12, 1000, false),
-            (12, 16 << 10, false),
-            (13, 16 << 10, false),
+            (12, 1000, true),
+            (15, 16 << 10, true),
+            (16, 16 << 10, false),
+            (14, 17 << 10, false),
             (16, 1 << 20, false),
         ] {
             let cp = cp(level, size);
             assert!(cp.strategy >= crate::Strategy::BtOpt, "L{level} {size}");
             assert_eq!(super::OwnFinder::serves(&cp), served, "L{level} {size}");
         }
+    }
+
+    /// The optimal parser over several blocks and windows, with matches
+    /// long enough to index only some of their positions, which also cross
+    /// blocks; with literals it must not count on compressing, too.
+    #[test]
+    fn optimal_blocks() {
+        let mut d = data(2500);
+        d.resize(3700, b'r');
+        d.extend_from_within(200..1900);
+        let mut c = own(5);
+        for (level, wlog) in [(12, 10), (13, 10), (15, 11)] {
+            c.set_window_log(wlog).unwrap();
+            c.set_level(level);
+            let got = c.compress(&d).unwrap();
+            assert!(c.inner.as_ref().unwrap().ms.own.optimal.is_some());
+            assert!(crate::decompress(&got).unwrap() == d);
+            let mut new = own(level);
+            new.set_window_log(wlog).unwrap();
+            assert!(new.compress(&d).unwrap() == got, "a new context");
+        }
+        c.set_literal_compression(LiteralCompression::Disabled);
+        let got = c.compress(&d).unwrap();
+        assert!(crate::decompress(&got).unwrap() == d);
     }
 
     /// Over 16 KiB: the key by the data, both ways.
@@ -1456,12 +1541,16 @@ mod tests {
         let d = data(9000);
         let mut e = StreamEncoder::new(5);
         e.set_libzstd_identical(false).unwrap();
-        for (level, flush) in [(5, 0), (9, 0), (6, 3)] {
+        for (level, flush) in [(5, 0), (9, 0), (6, 3), (13, 0), (12, 3)] {
             e.set_level(level);
+            // (the optimal parser is for small frames)
+            let size = (level > 11).then_some(d.len() as u64);
+            e.set_pledged_src_size(size).unwrap();
             e.set_window_log(10).unwrap();
             let a = stream(&mut e, &d, 700, flush);
             assert!(crate::decompress(&a).unwrap() == d);
             if flush == 0 {
+                e.set_pledged_src_size(size).unwrap();
                 assert!(stream(&mut e, &d, 5000, 0) == a, "other pieces");
             }
         }
@@ -1507,7 +1596,13 @@ mod tests {
         let mut d = data(4000);
         d.resize(6000, b'r'); // runs: a job starts in one
         d.extend_from_within(..1000);
-        for (level, job, prefix) in [(5, 1500, 1000), (7, 2000, 5), (9, 2500, 2500)] {
+        for (level, job, prefix) in [
+            (5, 1500, 1000),
+            (7, 2000, 5),
+            (9, 2500, 2500),
+            (13, 2500, 1000),
+            (12, 2000, 5),
+        ] {
             let cp = crate::enc::cdict::frame_cparams(
                 level,
                 None,
@@ -1632,11 +1727,21 @@ mod tests {
     #[test]
     fn rebase() {
         let d = data(2000);
-        let mut c = own(7);
-        check(&mut c, 7, &d);
-        let f = &mut c.inner.as_mut().unwrap().ms.own;
-        f.end_num = (1 << super::NUM_BITS) - 1000;
-        check(&mut c, 7, &d);
-        assert!(c.inner.as_ref().unwrap().ms.own.end_num < 10_000);
+        for level in [7, 13] {
+            let mut c = own(level);
+            check(&mut c, level, &d);
+            // before the first block, and (with a window of 1 KiB) later
+            for wlog in [0, 10] {
+                let f = &mut c.inner.as_mut().unwrap().ms.own;
+                f.end_num = (1 << super::NUM_BITS) - 1100;
+                c.set_window_log(wlog).unwrap();
+                let got = c.compress(&d).unwrap();
+                assert!(crate::decompress(&got).unwrap() == d);
+                let mut new = own(level);
+                new.set_window_log(wlog).unwrap();
+                assert!(new.compress(&d).unwrap() == got, "a new context");
+                assert!(c.inner.as_ref().unwrap().ms.own.end_num < 10_000);
+            }
+        }
     }
 }
