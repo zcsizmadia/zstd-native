@@ -115,7 +115,8 @@ impl<const WIDE: bool> FindMatches for Rows<WIDE> {
         min_match: u32,
     ) -> u32 {
         debug_assert!(min_match == 3);
-        let at = ip as usize - self.t.base as usize;
+        // (the base, the buffer less a number, may have wrapped around)
+        let at = (ip as usize).wrapping_sub(self.t.base as usize);
         debug_assert!(at >= self.first && at + 8 <= self.end);
         // At most one match for each repeat offset, 3-byte entry and way.
         assert!(matches.len() > 4 + S + L);
