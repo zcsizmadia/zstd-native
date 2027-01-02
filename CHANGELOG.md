@@ -9,6 +9,12 @@ section.
 
 ## [Unreleased]
 
+## [0.5.4+zstd.1.6.0]
+
+Faster compression with a dictionary in zstd-native's own mode: in streams, in
+multithreaded frames, and at levels 12 to 16 for small inputs. The API and the
+default compressed output are those of 0.5.3.
+
 ### Changed
 - zstd-native's own mode (`set_libzstd_identical(false)`) uses its own match
   finder with a dictionary in streams and in multithreaded frames too, and runs
@@ -27,6 +33,11 @@ section.
 
   A dictionary's tables now take up to 32 times its size for such small inputs
   at level 12 and up (at most 10 MiB). The default output is unchanged.
+
+### Documentation
+- BENCHMARK.md and the figures in the README and the crate docs are
+  re-measured with 0.5.3 (#206). The default mode is as fast as in 0.5.1, and
+  0.5.4 doesn't change it.
 
 ## [0.5.3+zstd.1.6.0]
 
@@ -581,7 +592,8 @@ compressed input.
   - MSRV 1.89
   - fuzzing, Miri, cargo-deny and OpenSSF Scorecard
 
-[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/zcsizmadia/zstd-native/compare/v0.5.4...HEAD
+[0.5.4+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.4
 [0.5.3+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.3
 [0.5.2+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.2
 [0.5.1+zstd.1.6.0]: https://github.com/zcsizmadia/zstd-native/releases/tag/v0.5.1
