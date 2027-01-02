@@ -32,9 +32,10 @@
 //! # zstd-native's own mode
 //!
 //! With [`set_libzstd_identical(false)`](crate::Compressor::set_libzstd_identical),
-//! the jobs of a frame without a dictionary or long distance matching may use
-//! zstd-native's own match finder (`enc/own.rs`), which indexes the overlap
-//! itself. The jobs and their independence of thread timing are the same.
+//! the jobs of a frame without long distance matching may use zstd-native's
+//! own match finder (`enc/own.rs`), which indexes the overlap itself; the first
+//! job searches the dictionary, if any, and copies its input behind it. The
+//! jobs and their independence of thread timing are the same.
 //!
 //! # Differences in timing only
 //!
@@ -58,7 +59,7 @@ use std::vec;
 use std::vec::Vec;
 
 use super::cdict::{CDict, load_prefix};
-use super::compress::{FrameCompressor, FrameParams, compress_bound};
+use super::compress::{FrameCompressor, FrameParams, compress_bound, own_dict_frame};
 use super::ldm::{LdmState, RawSeqStore};
 use super::params::{BLOCKSIZE_MAX, CParams, LdmTuning, Strategy, cycle_log};
 use super::stream::{CompressProgress, EndOp};
@@ -553,10 +554,25 @@ fn run_job(fc: &mut Option<Box<FrameCompressor>>, job: &Job) -> Result<(Vec<u8>,
     let buf = &job.data[job.base..];
     let src_start = job.prefix - job.base;
     let size = buf.len() - src_start;
-    // zstd-native's own match finder: in every job or, with a dictionary or
-    // long distance matching, in none
-    let native = f.fparams.native && f.cdict.is_none() && f.serial.is_none();
-    let fc = if job.id == 0 {
+    // zstd-native's own match finder: not with long distance matching, and
+    // in the first job with a dictionary only if it serves that
+    let native = f.fparams.native && f.serial.is_none();
+    let mut own_dict = None;
+    let first_size = if job.last {
+        Some(size as u64)
+    } else {
+        f.pledged.or(Some(u64::MAX))
+    };
+    let fc = if job.id == 0
+        && native
+        && let Some(cd) = &f.cdict
+        && let Some((cp, attach)) = own_dict_frame(cd, f.cp, first_size)
+    {
+        let fc = FrameCompressor::start_own_dict_frame(fc, cp, attach, cd, f.pledged, f.fparams);
+        debug_assert!(src_start == 0, "no prefix");
+        own_dict = Some(fc.own_dict_input(buf, CHUNK_SIZE));
+        fc
+    } else if job.id == 0 {
         // the frame's parameters and size, the dictionary
         let fc = FrameCompressor::start_frame(fc, f.cp, f.cdict.as_ref(), f.pledged, None, native);
         fc.set_frame_params(f.fparams);
@@ -585,11 +601,22 @@ fn run_job(fc: &mut Option<Box<FrameCompressor>>, job: &Job) -> Result<(Vec<u8>,
     let nb_chunks = size.div_ceil(CHUNK_SIZE);
     let mut ip = src_start;
     let mut op = 0;
+    // Where the chunk at `ip` is: its buffer, and its position in it less `ip`.
+    // (With a dictionary, the first ones are behind it in a buffer of its own.)
+    let place = |fc: &mut FrameCompressor, ip: usize| match &own_dict {
+        Some(d) if ip < d.head => (&d.buf[..], d.dict),
+        Some(d) if ip == d.head && ip != 0 => {
+            fc.ms.own.slide(d.dict);
+            (buf, 0)
+        }
+        _ => (buf, 0),
+    };
     for _ in 1..nb_chunks {
         if cancelled() {
             return Err(Error::StageWrong);
         }
-        op += fc.compress_continue(&mut dst[op..], buf, ip, ip + CHUNK_SIZE, false)?;
+        let (b, by) = place(fc, ip);
+        op += fc.compress_continue(&mut dst[op..], b, ip + by, ip + by + CHUNK_SIZE, false)?;
         ip += CHUNK_SIZE;
     }
     // last block
@@ -600,11 +627,16 @@ fn run_job(fc: &mut Option<Box<FrameCompressor>>, job: &Job) -> Result<(Vec<u8>,
         } else {
             last1
         };
+        let (b, by) = place(fc, ip);
+        let (start, end) = (ip + by, ip + by + last_size);
         op += if job.last {
-            fc.compress_end(&mut dst[op..], buf, ip, ip + last_size)?
+            fc.compress_end(&mut dst[op..], b, start, end)?
         } else {
-            fc.compress_continue(&mut dst[op..], buf, ip, ip + last_size, false)?
+            fc.compress_continue(&mut dst[op..], b, start, end, false)?
         };
+    }
+    if let Some(d) = own_dict {
+        fc.keep_own_dict_input(d);
     }
     Ok((out, op))
 }

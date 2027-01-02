@@ -9,6 +9,25 @@ section.
 
 ## [Unreleased]
 
+### Changed
+- zstd-native's own mode (`set_libzstd_identical(false)`) uses its own match
+  finder with a dictionary in streams and in multithreaded frames too, and runs
+  the optimal parser on it with a dictionary for inputs of up to 16 KiB at
+  levels 12 to 15 (16 too with a dictionary of 16 to 128 KiB) (#195).
+  Against the default level, with trained dictionaries of 16 and 110 KiB
+  (Silesia averages, EPYC 7543):
+  - Streams of unknown size take 0.29-1.01x the time at levels 7 to 12 (1.7x
+    on the worst file) for frames of 1 KiB to 4 MiB, for the same size or up to
+    7% less. Level 5 takes 0.92-1.19x the time for 3-9% less.
+  - Frames of 8 MiB with 4 workers take 0.24-0.86x the time at levels 7 to 12,
+    for 6-8% less.
+  - Frames of up to 16 KiB take 0.69-0.92x the time at level 13 for 2-5% less,
+    and 0.40-0.67x at levels 14 to 16 for 0.1-1.6% more (6.4% more on the worst
+    file).
+
+  A dictionary's tables now take up to 32 times its size for such small inputs
+  at level 12 and up (at most 10 MiB). The default output is unchanged.
+
 ## [0.5.3+zstd.1.6.0]
 
 Faster compression in zstd-native's own mode: in multithreaded frames, with a

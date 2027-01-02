@@ -586,7 +586,7 @@ fn own_finder_dictionary() {
                     &data[at..data.len().min(at + len)]
                 }
             };
-            let level = 5 + r.below(8) as i32;
+            let level = 5 + r.below(12) as i32;
             let wlog = [0, 0, 0, 10, 14, 17][r.below(6) as usize];
             let prepared = EncoderDictionary::new(dict, level).unwrap();
             if case % 2 == 0 {
@@ -646,6 +646,149 @@ fn own_finder_dictionary() {
         }
     }
     assert!(differs > 300, "{differs} differ, {same} are the same");
+}
+
+/// Decodes `got` with both libraries.
+#[track_caller]
+fn dict_round_trip(what: &str, got: &[u8], dict: &[u8], src: &[u8]) {
+    let back = zstd::bulk::Decompressor::with_dictionary(dict)
+        .unwrap()
+        .decompress(got, src.len().max(1));
+    assert!(back.as_deref().ok() == Some(src), "{what}: libzstd");
+    let d = Dictionary::new(dict).unwrap();
+    let back = zstd_native::Decompressor::with_dictionary(d).decompress(got);
+    assert!(back.as_deref().ok() == Some(src), "{what}: zstd-native");
+}
+
+/// The own match finder in streams with a dictionary: frames within and far
+/// past the window and the dictionary's reach, with flushes, with and without
+/// a pledged size, dictionaries in turn, and frames without one in between.
+#[test]
+fn own_finder_dictionary_streaming() {
+    let mut r = Rng::new(41);
+    let mut reused = StreamEncoder::new(5);
+    let mut differs = 0;
+    for (name, data) in inputs() {
+        let samples: Vec<&[u8]> = data.chunks(1000).take(300).collect();
+        let trained = zstd_native::train_dictionary(&samples, 20_000).ok();
+        for i in 0..16 {
+            let dict = match &trained {
+                Some(t) if i % 3 == 0 => &t[..],
+                _ => {
+                    let at = r.below(data.len() as u64 / 2) as usize;
+                    let bits = 3 + r.below(15);
+                    let len = 8 + r.below(1 << bits) as usize;
+                    &data[at..data.len().min(at + len)]
+                }
+            };
+            let level = 4 + r.below(12) as i32;
+            let wlog = [0, 0, 10, 12, 14, 17][r.below(6) as usize];
+            let prepared = EncoderDictionary::new(dict, level).unwrap();
+            for frame in 0..4 {
+                let chunk = [100, 3000, 70_000, 200_000][r.below(4) as usize];
+                let flush = [0, 0, 1, 7][r.below(4) as usize];
+                let room = [500, 5000, 1 << 18][r.below(3) as usize];
+                let pledge = r.below(2) == 0;
+                let bits = 3 + r.below(18);
+                let n = (r.below(1 << bits) as usize).min(data.len());
+                let at = r.below((data.len() - n) as u64 + 1) as usize;
+                let d = &data[at..at + n];
+                let what = format!(
+                    "{name} L{level} dict {} wlog {wlog} chunk {chunk} flush {flush} room {room} pledge {pledge} at {at} len {n}",
+                    dict.len()
+                );
+                let set = |e: &mut StreamEncoder, identical: bool| {
+                    e.set_prepared_dictionary(&prepared).unwrap();
+                    e.set_libzstd_identical(identical).unwrap();
+                    e.set_window_log(wlog).unwrap();
+                    e.set_pledged_src_size(pledge.then_some(n as u64)).unwrap();
+                };
+                set(&mut reused, false);
+                let got = stream(&mut reused, d, chunk, flush, room);
+                dict_round_trip(&what, &got, dict, d);
+                let mut fresh = StreamEncoder::new(1);
+                set(&mut fresh, false);
+                assert!(
+                    stream(&mut fresh, d, chunk, flush, room) == got,
+                    "{what}: a new encoder"
+                );
+                let mut default = StreamEncoder::new(1);
+                set(&mut default, true);
+                let want = stream(&mut default, d, chunk, flush, room);
+                differs += usize::from(want != got);
+                match frame {
+                    // all in one call: as one-shot
+                    0 => {
+                        set(&mut reused, false);
+                        let mut out = vec![0u8; zstd_native::compress_bound(n)];
+                        let p = reused.compress(d, &mut out, EndOp::End).unwrap();
+                        let mut c = Compressor::with_prepared_dictionary(&prepared);
+                        c.set_libzstd_identical(false);
+                        c.set_window_log(wlog).unwrap();
+                        assert!(
+                            c.compress(d).unwrap() == out[..p.written],
+                            "{what}: one-shot"
+                        );
+                    }
+                    1 => {
+                        set(&mut reused, true);
+                        assert!(
+                            stream(&mut reused, d, chunk, flush, room) == want,
+                            "{what}: libzstd's after an own frame"
+                        );
+                    }
+                    2 => {
+                        set(&mut reused, false);
+                        reused.set_dictionary(&[]).unwrap();
+                        reused.set_pledged_src_size(None).unwrap();
+                        let got = stream(&mut reused, d, chunk, flush, room);
+                        round_trip(&what, &got, d);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(differs > 150, "{differs} differ");
+}
+
+/// The own match finder in multithreaded frames with a dictionary, which the
+/// first job alone refers to: larger and smaller than it, with windows that
+/// leave it in the middle of the job.
+#[test]
+fn own_finder_dictionary_multithreaded() {
+    let data = log_corpus(1_700_000);
+    let other = source_corpus();
+    let mut reused = Compressor::new(5);
+    reused.set_workers(2);
+    for (i, level) in (5..=15).enumerate() {
+        let len = [8, 20_000, 110_000, 1_500_000][i % 4];
+        let dict = if i % 2 == 0 {
+            &data[..len]
+        } else {
+            &other[..len.min(other.len())]
+        };
+        for (size, wlog) in [(data.len(), 0), (1_048_577, 17), (600_000, 19)] {
+            let src = &data[data.len() - size..];
+            let set = |c: &mut Compressor| {
+                c.set_level(level);
+                c.set_dictionary(dict).unwrap();
+                c.set_libzstd_identical(false);
+                c.set_window_log(wlog).unwrap();
+                c.set_job_size(512 * 1024 + 1);
+            };
+            let what = format!("L{level} dict {} wlog {wlog} {size}", dict.len());
+            set(&mut reused);
+            let got = reused.compress(src).unwrap();
+            dict_round_trip(&what, &got, dict, src);
+            let mut fresh = Compressor::new(1);
+            fresh.set_workers(1);
+            set(&mut fresh);
+            assert!(fresh.compress(src).unwrap() == got, "{what}: new workers");
+            fresh.set_libzstd_identical(true);
+            assert!(fresh.compress(src).unwrap() != got, "{what}: own mode");
+        }
+    }
 }
 
 /// A frame with long distance matching after one whose last block had

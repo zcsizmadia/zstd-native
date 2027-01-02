@@ -58,10 +58,11 @@
 //! with libzstd.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::cdict::{DictSlot, EncoderDictionary, frame_cparams};
-use super::compress::{FrameCompressor, FrameParams, FrameStage, compress_bound};
+use super::cdict::{CDict, DictSlot, EncoderDictionary, frame_cparams};
+use super::compress::{FrameCompressor, FrameParams, FrameStage, compress_bound, own_dict_frame};
 use super::params::{
     CONTENTSIZE_UNKNOWN, CParam, CParamOverrides, LiteralCompression, LongDistanceMatching,
     Strategy,
@@ -183,6 +184,11 @@ pub struct StreamEncoder {
     /// The current frame uses zstd-native's own match finder: its window
     /// is kept in one piece in `in_buff`, which is then no ring.
     own: bool,
+    /// With it, the size of the dictionary's content, which is then before
+    /// the frame's in `in_buff`.
+    own_dict: usize,
+    /// The dictionary whose content `in_buff` starts with, if any.
+    in_buff_dict: Option<Arc<CDict>>,
     /// The dictionary of the next frames.
     dict: DictSlot,
     /// Multithreading parameters of the next frames.
@@ -227,6 +233,8 @@ impl StreamEncoder {
             out_flushed: 0,
             frame_ended: false,
             own: false,
+            own_dict: 0,
+            in_buff_dict: None,
             dict: DictSlot::None,
             #[cfg(feature = "std")]
             mt_params: super::mt::MtParams::default(),
@@ -819,31 +827,51 @@ impl StreamEncoder {
                 return Ok(());
             }
         }
-        let fc = FrameCompressor::start_frame(
-            &mut self.fc,
-            cp,
-            cd.as_ref(),
-            self.pledged,
-            ldm,
-            fp.native,
-        );
-        fc.set_frame_params(fp);
+        // zstd-native's own match finder with the dictionary
+        let own_dict = cd
+            .as_ref()
+            .filter(|_| fp.native && ldm.is_none())
+            .and_then(|cd| Some((cd, own_dict_frame(cd, cp, self.pledged)?)));
+        let fc = if let Some((cd, (cp, attach))) = own_dict {
+            self.own_dict = cd.own_content().unwrap_or_default().len();
+            if !self
+                .in_buff_dict
+                .as_ref()
+                .is_some_and(|d| Arc::ptr_eq(d, cd))
+            {
+                self.in_buff_dict = None;
+            }
+            FrameCompressor::start_own_dict_frame(&mut self.fc, cp, attach, cd, self.pledged, fp)
+        } else {
+            self.own_dict = 0;
+            self.in_buff_dict = None;
+            let fc = FrameCompressor::start_frame(
+                &mut self.fc,
+                cp,
+                cd.as_ref(),
+                self.pledged,
+                ldm,
+                fp.native,
+            );
+            fc.set_frame_params(fp);
+            fc
+        };
         self.own = fc.own_frame;
         let bsm = fc.block_size_max;
         let pledged = self.pledged.unwrap_or(CONTENTSIZE_UNKNOWN);
         let window_size = (1u64 << cp.window_log).min(pledged).max(1) as usize;
-        self.in_buff_size = window_size + bsm;
+        self.in_buff_size = self.own_dict + window_size + bsm;
         if self.own && window_size as u64 != pledged {
             // Room to move the window back less often (half a window is as
             // fast as more: #195). A frame within one window never comes to
             // the buffer's end.
             self.in_buff_size += window_size / 2;
         }
-        self.in_to_compress = 0;
-        self.in_buff_pos = 0;
+        self.in_to_compress = self.own_dict;
+        self.in_buff_pos = self.own_dict;
         // for small input: avoid automatic flush on reaching end of block,
         // since it would require to add a 3-bytes null block to end frame
-        self.in_buff_target = bsm + usize::from(bsm as u64 == pledged);
+        self.in_buff_target = self.own_dict + bsm + usize::from(bsm as u64 == pledged);
         self.out_content = 0;
         self.out_flushed = 0;
         self.stage = Stage::Load;
@@ -885,7 +913,8 @@ impl StreamEncoder {
             if self.stage == Stage::Load {
                 if op == EndOp::End
                     && output.len() - opos >= compress_bound(input.len() - ip)
-                    && self.in_buff_pos == 0
+                    && self.in_buff_pos == self.own_dict
+                    && (self.own_dict == 0 || self.at_frame_start())
                 {
                     // shortcut to compression pass directly into output buffer
                     opos += self.compress_end_direct(&mut output[opos..], &input[ip..])?;
@@ -898,6 +927,12 @@ impl StreamEncoder {
                 let need = self.in_buff_size + IN_BUFF_SLACK;
                 if self.in_buff.len() < need {
                     self.in_buff.resize(need, 0);
+                }
+                if self.own_dict != 0 && self.in_buff_dict.is_none() && self.at_frame_start() {
+                    let fc = self.fc.as_deref().expect("frame started");
+                    self.in_buff_dict = fc.own_cdict().cloned();
+                    let content = self.in_buff_dict.as_ref().and_then(|d| d.own_content());
+                    self.in_buff[..self.own_dict].copy_from_slice(content.unwrap_or_default());
                 }
                 let loaded = (self.in_buff_target - self.in_buff_pos).min(input.len() - ip);
                 self.in_buff[self.in_buff_pos..self.in_buff_pos + loaded]
@@ -944,6 +979,7 @@ impl StreamEncoder {
                     let keep = (1usize << fc.cp.window_log).min(self.in_buff_pos);
                     let by = self.in_buff_pos - keep;
                     self.in_buff.copy_within(by..self.in_buff_pos, 0);
+                    self.in_buff_dict = None;
                     fc.ms.own.slide(by);
                     self.in_buff_pos = keep;
                     self.in_buff_target = keep + bsm;
@@ -994,6 +1030,19 @@ impl StreamEncoder {
         })
     }
 
+    /// The last frame used its dictionary with zstd-native's own match finder.
+    #[cfg(test)]
+    pub(super) fn own_dictionary(&self) -> bool {
+        self.own && self.own_dict != 0
+    }
+
+    /// Nothing of the frame is compressed yet.
+    fn at_frame_start(&self) -> bool {
+        self.fc
+            .as_deref()
+            .is_some_and(|fc| fc.stage == FrameStage::Init)
+    }
+
     /// libzstd's `ZSTD_compressEnd` on the caller's input, the shortcut of
     /// `ZSTD_compressStream_generic`. At the start of a frame the window is
     /// empty and `src` is compressed in place; after a wrap of the input
@@ -1005,6 +1054,9 @@ impl StreamEncoder {
         debug_assert!(!self.own || fc.stage == FrameStage::Init, "no wrap");
         if fc.stage == FrameStage::Init {
             // nothing compressed in this frame yet: the window is empty
+            if self.own_dict != 0 {
+                return fc.compress_own_dict(dst, src);
+            }
             return fc.compress_end(dst, src, 0, src.len());
         }
         let start = self.in_buff.len().max(self.in_buff_size) + APPEND_GAP;
