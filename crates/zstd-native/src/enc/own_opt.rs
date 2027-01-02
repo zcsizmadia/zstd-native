@@ -267,16 +267,15 @@ pub(super) fn block(
     if end - start < 8 {
         return end - start;
     }
-    // SAFETY: the CPU has the features of the `wide` variants (`cpu::avx2`).
-    unsafe {
-        match (wide, ultra) {
-            #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
-            (true, false) => block_avx2::<0>(f, st, ss, rep, buf, start, end),
-            #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
-            (true, true) => block_avx2::<2>(f, st, ss, rep, buf, start, end),
-            (_, false) => block_any::<0>(f, st, ss, rep, buf, start, end),
-            (_, true) => block_any::<2>(f, st, ss, rep, buf, start, end),
-        }
+    match (wide, ultra) {
+        // SAFETY: with `wide`, the CPU has these features (`cpu::avx2`).
+        #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+        (true, false) => unsafe { block_avx2::<0>(f, st, ss, rep, buf, start, end) },
+        // SAFETY: as above.
+        #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+        (true, true) => unsafe { block_avx2::<2>(f, st, ss, rep, buf, start, end) },
+        (_, false) => block_any::<0>(f, st, ss, rep, buf, start, end),
+        (_, true) => block_any::<2>(f, st, ss, rep, buf, start, end),
     }
 }
 
