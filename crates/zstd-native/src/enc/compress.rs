@@ -1383,7 +1383,7 @@ fn own_dict_frame(cd: &CDict, frame_cp: CParams, size: usize) -> Option<(CParams
     let len = cd.own_content()?.len();
     // (with the dictionary's tables come its parameters: the level's for
     // another size, which the finder may serve when it doesn't the frame's)
-    let attach = size / LOAD_DICT_RATIO < len || !OwnFinder::serves(&frame_cp);
+    let attach = size / LOAD_DICT_RATIO < len || !OwnFinder::serves_dict(&frame_cp);
     let cp = if attach {
         CParams {
             window_log: frame_cp.window_log,
@@ -1394,7 +1394,7 @@ fn own_dict_frame(cd: &CDict, frame_cp: CParams, size: usize) -> Option<(CParams
     };
     let fits = !cd.prefix && len + size.min(1 << cp.window_log) <= MAX_WINDOW;
     // (the dictionary's tables are made with its own window)
-    let served = OwnFinder::serves(&cp) && (!attach || OwnFinder::serves(&cd.cparams));
+    let served = OwnFinder::serves_dict(&cp) && (!attach || OwnFinder::serves_dict(&cd.cparams));
     (fits && served).then_some((cp, attach))
 }
 

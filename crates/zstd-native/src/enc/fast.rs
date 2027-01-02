@@ -705,7 +705,10 @@ impl MatchState {
             self.row_hash_log = cparams.hash_log - row_log;
         }
         self.hash_log3 = hash_log3;
-        if cparams.strategy >= Strategy::BtOpt && self.opt.is_none() && !for_cdict {
+        let parser = cparams.strategy >= Strategy::BtOpt
+            && !for_cdict
+            && (!own || super::own::OwnFinder::optimal(&cparams).is_some());
+        if parser && self.opt.is_none() {
             self.opt = Some(alloc::boxed::Box::new(super::opt::OptState::new()));
         }
         self.cparams = cparams;
@@ -947,7 +950,7 @@ pub(crate) fn build_seq_store(
     }
     // ZSTD_selectBlockCompressor with ZSTD_matchState_dictMode()
     let last_ll_size = if ms.own.on {
-        super::own::compress_block(&mut ms.own, ss, rep, buf, start, end)
+        super::own::compress_block(&mut ms.own, ms.opt.as_deref_mut(), ss, rep, buf, start, end)
     } else if ms.window.has_ext_dict() {
         match ms.cparams.strategy {
             Strategy::Fast => compress_block_fast_ext_dict(ms, ss, rep, buf, start, end),

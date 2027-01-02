@@ -13,7 +13,7 @@ use zstd_bench::{
 };
 use zstd_native::{
     Compressor, Dictionary, EncoderDictionary, EndOp, LiteralCompression, LongDistanceMatching,
-    StreamEncoder,
+    Strategy, StreamEncoder,
 };
 
 /// Inputs from incompressible to highly repetitive, and mixes of them.
@@ -109,6 +109,75 @@ fn own_finder() {
         differs > 200,
         "the mode changes the output ({differs} differ)"
     );
+}
+
+/// The own match finder with the optimal parser: small inputs of all sizes
+/// at levels 11 to 15, and the strategies `btopt` and `btultra` with small
+/// windows for larger ones, also on several threads. The size stays near the
+/// default's.
+#[test]
+fn own_finder_optimal() {
+    let mut r = Rng::new(37);
+    let mut reused = Compressor::new(5);
+    reused.set_libzstd_identical(false);
+    for (name, data) in inputs() {
+        let (mut ours, mut default) = (0, 0);
+        for _ in 0..150 {
+            let level = 11 + r.below(5) as i32;
+            let at = r.below(data.len() as u64) as usize;
+            let bits = 3 + r.below(12);
+            let len = r.below(1 << bits) as usize;
+            let d = &data[at..data.len().min(at + len)];
+            let what = format!("{name} L{level} at {at} len {}", d.len());
+            reused.set_level(level);
+            let got = reused.compress(d).unwrap();
+            round_trip(&what, &got, d);
+            let mut c = Compressor::new(level);
+            c.set_libzstd_identical(false);
+            assert!(c.compress(d).unwrap() == got, "{what}: a new context");
+            ours += got.len();
+            default += c_compress(d, level).len();
+        }
+        assert!(
+            ours <= default + default / 25,
+            "{name}: {ours}, default {default}"
+        );
+        for strategy in [Strategy::BtOpt, Strategy::BtUltra] {
+            for (wlog, workers) in [(10, 0), (12, 0), (14, 0), (11, 2)] {
+                let what = format!("{name} {strategy:?} wlog {wlog} workers {workers}");
+                let long;
+                let d = if workers == 0 {
+                    &data[..]
+                } else {
+                    long = data.repeat(1_300_000 / data.len() + 1);
+                    &long
+                };
+                let make = || {
+                    let mut c = Compressor::new(13);
+                    c.set_libzstd_identical(false);
+                    c.set_strategy(Some(strategy));
+                    c.set_min_match(3).unwrap();
+                    c.set_window_log(wlog).unwrap();
+                    c.set_workers(workers);
+                    c.set_job_size(512 << 10);
+                    c
+                };
+                let mut c = make();
+                let got = c.compress(d).unwrap();
+                round_trip(&what, &got, d);
+                assert!(c.compress(d).unwrap() == got, "{what}: reused");
+                c.set_libzstd_identical(true);
+                let want = c.compress(d).unwrap().len();
+                // (btopt is 12% larger on the numbers with a window of 1 KiB,
+                // where its whole-bit prices settle on other matches)
+                assert!(
+                    got.len() <= want + want / 7,
+                    "{what}: {}, default {want}",
+                    got.len()
+                );
+            }
+        }
+    }
 }
 
 /// One compressor for frames of both modes, in any order of levels and
