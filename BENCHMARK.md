@@ -54,8 +54,8 @@ those against libzstd 1.5.7 are in
   within 0.07%. CPU 40 ran 0.2% slower than CPU 8, which leaves the ratio
   of the two libraries unchanged (0.01%).
 - **Against the previous release:** a build of zstd-native 0.5.1
-  (`c6af365`, with zstd-sys 2.2.0) ran interleaved in the same rounds: compression at levels 1-4, 9 and 19, and decompression at every
-  level.
+  (`c6af365`, with zstd-sys 2.2.0) ran interleaved in the same rounds:
+  compression at levels 1-4, 9 and 19, and decompression at every level.
 - **Why three copies:** speed can move several percent with where the
   binary's data and stack land in memory (see
   [#34](https://github.com/zcsizmadia/zstd-native/issues/34)). Some cells
