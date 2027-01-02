@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 
 use libfuzzer_sys::fuzz_target;
-use zstd_native_fuzz::{OUT_CAP, c_decompress, first_diff};
+use zstd_native_fuzz::{OUT_CAP, c_decompress, c_decompress_bound, first_diff};
 
 thread_local! {
     static BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; OUT_CAP]);
@@ -29,7 +29,7 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(zstd::zstd_safe::find_frame_compressed_size(data), Ok(n));
     }
     if let Ok(n) = bound {
-        assert_eq!(zstd::zstd_safe::decompress_bound(data), Ok(n));
+        assert_eq!(c_decompress_bound(data), Some(n));
     }
     if let Ok(n) = total {
         assert_eq!(zstd::zstd_safe::find_decompressed_size(data).ok(), Some(n));

@@ -24,6 +24,14 @@ use zstd_native::EndOp;
 /// to 128 KiB, so a 64 KiB input can legitimately mean gigabytes.
 pub const OUT_CAP: usize = 8 << 20;
 
+/// `ZSTD_decompressBound`: `None` on an error. (The `zstd-safe` wrapper also
+/// takes the largest sizes, from 2^64 - 120 on, for error codes.)
+pub fn c_decompress_bound(data: &[u8]) -> Option<u64> {
+    // SAFETY: a valid buffer of the length given.
+    let n = unsafe { zstd_sys::ZSTD_decompressBound(data.as_ptr().cast(), data.len()) };
+    (n != u64::MAX - 1).then_some(n) // ZSTD_CONTENTSIZE_ERROR
+}
+
 /// Longest dictionary taken from the fuzz input.
 pub const DICT_MAX: usize = 4 << 10;
 

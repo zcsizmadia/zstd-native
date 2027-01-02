@@ -77,6 +77,14 @@ fn frames() -> Vec<(Vec<u8>, usize, bool)> {
     v
 }
 
+/// `ZSTD_decompressBound`: `None` on an error. (The `zstd-safe` wrapper also
+/// takes the largest sizes, from 2^64 - 120 on, for error codes.)
+fn c_decompress_bound(src: &[u8]) -> Option<u64> {
+    // SAFETY: a valid buffer of the length given.
+    let n = unsafe { zstd_sys::ZSTD_decompressBound(src.as_ptr().cast(), src.len()) };
+    (n != u64::MAX - 1).then_some(n) // ZSTD_CONTENTSIZE_ERROR
+}
+
 /// The answers equal libzstd's; with `strict_ok`, zstd-native may reject
 /// what libzstd accepts.
 #[track_caller]
@@ -87,7 +95,7 @@ fn compare(src: &[u8], strict_ok: bool) -> bool {
     let c = zstd_safe::find_frame_compressed_size(src).ok();
     let n = frame_compressed_size(src).ok();
     assert!(n == c || (strict_ok && n.is_none()), "size {n:?} {c:?}");
-    let c = zstd_safe::decompress_bound(src).ok();
+    let c = c_decompress_bound(src);
     let b = decompress_bound(src).ok();
     assert!(b == c || (strict_ok && b.is_none()), "bound {b:?} {c:?}");
     let c = zstd_safe::find_decompressed_size(src).ok();
@@ -137,6 +145,23 @@ fn valid_frames() {
     assert_eq!(frame_compressed_size(&[]), Err(Error::Truncated));
     assert_eq!(decompress_bound(&[]), Ok(0));
     assert_eq!(decompressed_size(&[]), Ok(Some(0)));
+}
+
+/// Headers that claim sizes near 2^64, where libzstd's API has its error codes
+/// (the first one found by fuzzing).
+#[test]
+fn huge_content_sizes() {
+    let mut f = *b"\x28\xb5\x2f\xfd\xe0________\x01\x00\x00";
+    for below in [3u64, 4, 100, 120, 121, 200, 1 << 40] {
+        f[5..13].copy_from_slice(&(below.wrapping_neg()).to_le_bytes());
+        assert!(compare(&f, false));
+        assert_eq!(decompress_bound(&f), Ok(below.wrapping_neg()));
+    }
+    // the values of ZSTD_CONTENTSIZE_UNKNOWN and ZSTD_CONTENTSIZE_ERROR
+    for below in [1u64, 2] {
+        f[5..13].copy_from_slice(&(below.wrapping_neg()).to_le_bytes());
+        compare(&f, true);
+    }
 }
 
 #[test]
