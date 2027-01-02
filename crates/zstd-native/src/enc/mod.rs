@@ -515,9 +515,10 @@ impl Compressor {
     ///
     /// The first is a match finder of zstd-native's own for the strategies
     /// `greedy` to `btlazy2` (levels 5 to 15 for inputs over 256 KiB, 4 to 10
-    /// up to 16 KiB), on one thread or several (with no
-    /// long distance matching and a window of at most 8 MiB): it gives the
-    /// same or a slightly smaller size in less time at most levels.
+    /// up to 16 KiB) and for level 11 of inputs up to 16 KiB, on one thread
+    /// or several (with no long distance matching and a window of at most
+    /// 8 MiB): it gives the same or a slightly smaller size in less time at
+    /// most levels.
     /// Levels 13 to 15 for inputs over 256 KiB all give the same output, up
     /// to 2% larger than libzstd's level 15 in a quarter to a third of its time.
     /// With a dictionary, it serves the frames of this type (not those of a
