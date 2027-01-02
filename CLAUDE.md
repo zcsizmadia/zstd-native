@@ -55,7 +55,8 @@ On this Windows machine, cargo is in `~/.cargo/bin` (not on PATH in Bash).
   (`enc/seq_store.rs`, the BMI2 lazy parsers and searches in
   `enc/lazy.rs`, the extDict loops of `enc/fast.rs` and `enc/dfast.rs`
   and the dictMatchState loop of `enc/fast.rs`), the `madvise` syscall
-  that puts large match finder tables on huge pages (`enc/table.rs`),
+  that puts large match finder tables and job inputs on huge pages
+  (`enc/table.rs`),
   the output writes in `decoder.rs` and `stream.rs` (direct output into
   the caller's buffer or `Vec`, the window history copy), the
   `align_hot_loop!` macro in `lib.rs` (an `asm!` alignment directive

@@ -11,11 +11,18 @@ section.
 
 ## [0.5.4+zstd.1.6.0]
 
-Faster compression with a dictionary in zstd-native's own mode: in streams, in
-multithreaded frames, and at levels 12 to 16 for small inputs. The API and the
-default compressed output are those of 0.5.3.
+Faster multithreaded compression on x86-64 Linux, and faster compression with a
+dictionary in zstd-native's own mode: in streams, in multithreaded frames, and
+at levels 12 to 16 for small inputs. The API and the default compressed output
+are those of 0.5.3.
 
 ### Changed
+- Multithreaded compression puts its job input buffers of 2 MiB and more on
+  huge pages (x86-64 Linux, where transparent huge pages are available). In a
+  new encoder, page faults in those buffers kept the workers waiting. Streams of
+  200 MiB in a new encoder (Silesia, EPYC 7543) compress 1.18 times as fast at
+  level 3 with 8 workers and 1.49 times with 16, and 1.00 to 1.32 times as fast
+  at the other levels measured. Peak memory grows by up to 21% with 16 workers.
 - zstd-native's own mode (`set_libzstd_identical(false)`) uses its own match
   finder with a dictionary in streams and in multithreaded frames too, and runs
   the optimal parser on it with a dictionary for inputs of up to 16 KiB at
@@ -36,8 +43,8 @@ default compressed output are those of 0.5.3.
 
 ### Documentation
 - BENCHMARK.md and the figures in the README and the crate docs are
-  re-measured with 0.5.3 (#206). The default mode is as fast as in 0.5.1, and
-  0.5.4 doesn't change it.
+  re-measured with 0.5.3 (#206). The default mode is as fast as in 0.5.1. They
+  don't include the faster multithreaded compression of 0.5.4.
 
 ## [0.5.3+zstd.1.6.0]
 
